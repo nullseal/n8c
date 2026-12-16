@@ -896,3 +896,117 @@ test('resolveRefs: "__proto__" keys anywhere in the body survive, so an existing
   const r = resolveRefs(JSON.parse(text), envOpts({}, true, {}));
   assert.equal(JSON.stringify(r.body), text);
 });
+
+// ---- property: nothing listed is left unreported ----
+
+// A fixed-seed generator (mulberry32), so a failure can be reproduced:
+// rand(n) is an integer in [0, n).
+function rng(seed: number): (n: number) => number {
+  let a = seed >>> 0;
+  return (n) => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), a | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) % n;
+  };
+}
+
+// A random body for workflows `localIds` whose default-environment IDs are
+// `ids`, with those IDs (and tokens) in every place a workflow can hold them.
+function randomBody(rand: (n: number) => number, localIds: string[], ids: Record<string, string>): any {
+  const pick = <T>(xs: T[]): T => xs[rand(xs.length)];
+  const local = () => pick([...localIds, 'ghost']);
+  const raw = () => ids[pick(localIds)];
+  // How a reference is written: a raw ID, a token, a bare localId, or a broken token.
+  const ref = () => pick([raw, raw, () => `{{n8c:workflow:${local()}}}`, local, () => `{{n8c:workflow:${raw()}`])();
+  // Ordinary text around an ID: some contexts keep it a whole word, some do not.
+  const inText = () => pick([
+    () => `'${ref()}'`, () => `"x\\n${raw()}"`, () => `%2F${raw()}`, () => `x${raw()}`, () => `${raw()}9`,
+    () => `https://n8n.example.com/workflow/${raw()}?a=1`, () => `$('Call ${raw()}')`, () => `{{n8c:workflow:${local()}}}`,
+  ])();
+  const text = () => Array.from({ length: 1 + rand(3) }, inText).join(pick([' ', '\n', ', ', '']));
+  const idValue = () => pick([ref, ref, () => `=${raw()}`, () => `={{ '${raw()}' }}`, () => `=${local()}`])();
+  const loc = () => ({ __rl: true, mode: pick(['list', 'id']), value: idValue(), cachedResultName: text(), cachedResultUrl: `/workflow/${raw()}` });
+  const idField = () => (rand(2) ? idValue() : loc());
+  const source = () => pick([{}, { source: 'database' }, { source: '' }, { source: 'parameter' }, { source: 'url' }, { source: '={{ $json.s }}' }]);
+  const agent = () => ({
+    config: {
+      instructions: text(),
+      tools: [
+        { type: 'workflow', workflow: text(), workflowId: idValue() },
+        { type: 'node', name: text(), node: { nodeType: TOOL, nodeTypeVersion: 2, nodeParameters: { ...source(), workflowId: idField() }, credentials: { a: { id: 'cred-1', name: 'c' } } } },
+        { type: 'node', name: 'admin', node: { nodeType: 'n8n-nodes-base.n8n', nodeTypeVersion: 1, nodeParameters: { workflowId: raw(), note: text() } } },
+      ],
+      config: { guardrails: { tools: [{ id: 'g', kind: 'pii', tools: [{ type: 'workflow', workflowId: idValue() }] }] } },
+    },
+  });
+  const names: string[] = [];
+  const makers = [
+    () => node(text(), EXEC, { ...source(), workflowId: idField() }, rand(2) ? { disabled: true } : {}),
+    () => node(text(), pick([TOOL, RETRIEVER]), { ...source(), workflowId: idField() }),
+    () => node(text(), CODE, { jsCode: text(), [raw()]: text() }),
+    () => node(text(), 'n8n-nodes-base.set', { value: `={{ ${text()} }}`, nested: { [`k${raw()}`]: [text(), idValue()] } }),
+    () => node(`Get ${raw()}`, 'n8n-nodes-base.n8n', { workflowId: loc(), filters: { note: text() } }),
+    () => agentNode(text(), rand(2) ? agent() : JSON.stringify(agent(), null, rand(2) ? 2 : undefined), pick([AGENT, `${AGENT}Tool`])),
+    // Never to be touched, so never searched: node identities and credentials.
+    () => node(text(), CODE, { jsCode: '' }, { id: raw(), webhookId: raw(), credentials: { api: { id: raw(), name: text() } } }),
+  ];
+  const nodes = Array.from({ length: 1 + rand(6) }, () => {
+    const n = pick(makers)();
+    names.push(n.name);
+    return n;
+  });
+  return {
+    name: text(), description: text(), nodes,
+    connections: Object.fromEntries(names.map((nm) => [nm, { main: [[{ node: pick([...names, `Gone ${raw()}`]), type: 'main', index: 0 }]] }])),
+    settings: { errorWorkflow: idValue(), callerIds: Array.from({ length: rand(4) }, ref).join(pick([',', ', '])) },
+    pinData: { [pick(names)]: [{ json: { [raw()]: text() } }] },
+    staticData: { [`node:${pick(names)}`]: { last: text() }, [`node:Old ${raw()}`]: {} },
+    meta: { note: text(), templateId: raw() },
+  };
+}
+
+// The body without the parts that keep their IDs by design.
+function withoutKeptParts(body: any): any {
+  const out = structuredClone(body);
+  delete out.meta;
+  for (const n of out.nodes) { delete n.id; delete n.webhookId; delete n.credentials; }
+  return out;
+}
+
+test('resolveRefs: for another environment, no listed ID is left in a random body unless a problem or a notice names it', () => {
+  const rand = rng(7);
+  const alnum = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  const newId = (): string => Array.from({ length: 16 }, () => alnum[rand(alnum.length)]).join('');
+  let leftovers = 0;
+  let notices = 0;
+  let mapped = 0;
+  for (let round = 0; round < 300; round++) {
+    const localIds = ['w1', 'w2', 'w3', 'w4', 'w5'];
+    const defaultIds = Object.fromEntries(localIds.map((l) => [l, newId()]));
+    // w1 exists here with a new ID, w2 kept its default ID (a copied
+    // environment), w3 will be created, w4 and w5 are gone.
+    const here: Record<string, string> = { w1: newId(), w2: defaultIds.w2 };
+    const opts: RefOptions = {
+      isDefaultEnv: false,
+      idOf: (l) => (Object.hasOwn(here, l) ? here[l] : undefined),
+      willExist: (l) => l === 'w3',
+      listedIds: Object.fromEntries(localIds.map((l) => [defaultIds[l], l])),
+    };
+    const body = randomBody(rand, localIds, defaultIds);
+    const r = resolveRefs(body, opts);
+    const sent = JSON.stringify(withoutKeptParts(r.body));
+    const named = [...r.problems, ...r.notices].map((x) => x.ref);
+    for (const l of ['w1', 'w3', 'w4', 'w5']) {
+      const id = defaultIds[l];
+      if (sent.includes(id)) assert.ok(named.some((ref) => ref.includes(id)), `round ${round}: ${id} (${l}) is left in ${sent}`);
+    }
+    // w2's default ID is also its ID here, so it is never a leftover.
+    assert.ok(!r.problems.some((p) => p.kind === 'leftover-id' && p.ref === defaultIds.w2), `round ${round}: own ID reported`);
+    mapped += r.uses.length;
+    leftovers += r.problems.filter((p) => p.kind === 'leftover-id').length;
+    notices += r.notices.length;
+  }
+  // The bodies did exercise every outcome.
+  assert.ok(leftovers > 1000 && notices > 500 && mapped > 2000, `${leftovers} leftovers, ${notices} notices, ${mapped} uses`);
+});
