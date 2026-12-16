@@ -354,7 +354,7 @@ test('resolveRefs: an inline agent\'s workflow tools, node tools and tool guardr
   assert.deepEqual(out.inlineAgent.config.tools.map((t: any) => t.workflowId ?? t.node?.nodeParameters?.workflowId), [
     'StgOrders0000001', 'StgBilling000002', 'Unlisted00000099', { __rl: true, mode: 'list', value: 'StgAlerts0000003' }, 'Unlisted00000098', undefined,
   ]);
-  assert.deepEqual(out.inlineAgent.config.tools[3].node.credentials, agent.config.tools[3].node.credentials);
+  assert.deepEqual(out.inlineAgent.config.tools[3].node.credentials, (agent.config.tools[3] as any).node.credentials);
   assert.deepEqual(out.inlineAgent.config.config.guardrails.tools[0].tools, [{ type: 'workflow', workflowId: 'StgOrders0000001' }, { type: 'node', name: 'Alerts' }]);
   assert.equal(out.inlineAgent.config.instructions, 'Look orders up with StgOrders0000001.');
   // An agent is not a workflow.

@@ -8,6 +8,9 @@
 //
 // Pure: no files, no network, no store. The caller supplies the lookups.
 
+// leftover-id: a listed ID still in the body where whole-word replacing cannot
+// reach it (ref: the ID). duplicate-name: replacing gave a node the name of
+// another node (ref: that name).
 export interface RefProblem {
   path: string; node?: string; ref: string;
   kind: 'malformed-token' | 'unknown-workflow' | 'unlisted-id' | 'leftover-id' | 'duplicate-name';
@@ -16,7 +19,10 @@ export interface RefProblem {
 // itself counts too (blocksPublish: true); n8n accepts that call, and
 // publishOrder leaves self-calls out.
 export interface RefUse { localId: string; path: string; node?: string; blocksPublish: boolean; }
-// Worth telling, but never blocks a plan.
+// Worth telling, but never blocks a plan. n8n-api-node: a listed ID left in an
+// n8n API node, which may name another n8n's workflow (ref: the ID).
+// caller-dropped: a callerIds entry removed because its workflow is not in this
+// environment (ref: the entry as written).
 export interface RefNotice { path: string; node?: string; ref: string; kind: 'n8n-api-node' | 'caller-dropped'; }
 export interface RefOptions {
   isDefaultEnv: boolean;
@@ -32,7 +38,7 @@ const EXECUTE_WORKFLOW = 'n8n-nodes-base.executeWorkflow';
 // Nodes whose parameters.workflowId names a workflow of the same n8n.
 const WORKFLOW_ID_NODES = new Set([EXECUTE_WORKFLOW, '@n8n/n8n-nodes-langchain.toolWorkflow', '@n8n/n8n-nodes-langchain.retrieverWorkflow']);
 // The n8n API node talks to whichever n8n its credential points to, so an ID in
-// it may belong to another instance entirely: never rewrite it.
+// it may belong to another instance entirely: its IDs stay, with notices.
 const N8N_API_NODE = 'n8n-nodes-base.n8n';
 const OTHER_SOURCES = new Set<unknown>(['parameter', 'localFile', 'url']);
 // Message an Agent (typeVersion 2 on) and its tool form can define the agent
@@ -79,7 +85,7 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
   const pending = new Set<string>();
   const problems: RefProblem[] = [];
   const notices: RefNotice[] = [];
-  // This environment's IDs the walk wrote: never leftovers.
+  // This environment's own IDs: never leftovers.
   const own = new Set<string>();
   const isDefault = opts.isDefaultEnv;
 
@@ -162,7 +168,7 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
   // Outside the default environment every key and string the walk wrote is
   // searched for listed IDs as plain text, except this environment's own IDs.
   if (!isDefault) {
-    for (const localId of new Set(Object.values(opts.listedIds))) {
+    for (const localId of listedLocal) {
       const id = opts.idOf(localId);
       if (typeof id === 'string') own.add(id);
     }
@@ -423,8 +429,6 @@ function agentPayload(payload: Record<string, unknown>, at: Site, w: Walk): Reco
     }),
   });
 }
-
-
 
 // connections: { [source node name]: { [type]: [[{ node: target name, type, index }]] } }
 function renameConnections(c: unknown, renamed: Map<string, string>): unknown {
