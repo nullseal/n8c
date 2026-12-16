@@ -32,6 +32,9 @@ const WORKFLOW_ID_NODES = new Set([EXECUTE_WORKFLOW, '@n8n/n8n-nodes-langchain.t
 // it may belong to another instance entirely: never rewrite it.
 const N8N_API_NODE = 'n8n-nodes-base.n8n';
 const OTHER_SOURCES = new Set<unknown>(['parameter', 'localFile', 'url']);
+// Message an Agent (typeVersion 2 on) and its tool form can define the agent
+// inline, whose tools may call workflows by ID.
+const AGENT_NODES = new Set(['n8n-nodes-base.messageAnAgent', 'n8n-nodes-base.messageAnAgentTool']);
 // Node keys that are identities, not references: n8n's own node id and webhook
 // path, and credential bindings (another piece maps those).
 const FIXED_NODE_KEYS = new Set(['id', 'webhookId', 'credentials']);
@@ -257,10 +260,11 @@ const isIdValue = (v: unknown): v is string | number =>
 // A place in the body, for problems and notices.
 interface Spot { path: string; node?: string; }
 
-// Parts the walk copies as they are. The search for leftover IDs skips "kept"
-// parts (identities, credentials, meta) and reads "other-n8n" parts (the n8n
-// API node, whose IDs may belong to another n8n) for notices only.
-type Region = 'kept' | 'other-n8n';
+// Parts the walk copies as they are, and JSON text it read as JSON. The search
+// for leftover IDs skips "kept" parts (identities, credentials, meta), reads
+// "other-n8n" parts (the n8n API node, whose IDs may belong to another n8n) for
+// notices only, and reads "json" text as the value it holds.
+type Region = 'kept' | 'other-n8n' | 'json';
 
 // One walk over one body.
 interface Walk {
@@ -344,9 +348,60 @@ function walkParams(type: unknown, params: Record<string, unknown>, at: Site, w:
   // These nodes can also run a workflow given as JSON, a file or a URL, and
   // then ignore workflowId. Any other source, an expression included, may
   // name a workflow by ID.
-  const hasIdField = WORKFLOW_ID_NODES.has(type as string) && !OTHER_SOURCES.has(params.source);
-  return walkRecord(params, at, w, hasIdField ? { workflowId: (x, p) => idField(x, p, w) } : {});
+  const special: Record<string, Handler> = {};
+  if (WORKFLOW_ID_NODES.has(type as string) && !OTHER_SOURCES.has(params.source)) special.workflowId = (x, p) => idField(x, p, w);
+  // n8n checks no inline agent when publishing.
+  if (AGENT_NODES.has(type as string)) special.inlineAgent = (x, p) => inlineAgent(x, { ...p, blocks: false }, w);
+  return walkRecord(params, at, w, special);
 }
+
+// parameters.inlineAgent: { config: <agent>, skills? }, as an object or as JSON
+// text (n8n parses text that is not an expression). JSON text is written again
+// only where something in it changed, so unchanged text keeps its layout.
+function inlineAgent(x: unknown, at: Site, w: Walk): unknown {
+  const parsed = typeof x === 'string' && !x.startsWith('=') ? parseJson(x) : x;
+  if (!isRecord(parsed)) return walk(x, at.path, at.node, w);
+  if (parsed === x) return agentPayload(parsed, at, w);
+  w.regions.set(at.path, 'json');
+  const out = JSON.stringify(agentPayload(parsed, at, w));
+  return out === JSON.stringify(parsed) ? x : out;
+}
+
+const parseJson = (s: string): unknown => {
+  try { return JSON.parse(s); } catch { return undefined; }
+};
+
+// The agent calls workflows from config.tools[] ({ type: 'workflow', workflowId })
+// and runs node tools ({ type: 'node', node: { nodeType, nodeParameters,
+// credentials } }); config.config.guardrails.tools[].tools[] name the workflow
+// tools they guard by the same ID, so they must keep matching them.
+function agentPayload(payload: Record<string, unknown>, at: Site, w: Walk): Record<string, unknown> {
+  const other = (x: unknown, p: Site): unknown => walk(x, p.path, p.node, w);
+  const record = (special: Record<string, Handler>): Handler => (x, p) => (isRecord(x) ? walkRecord(x, p, w, special) : other(x, p));
+  const list = (item: Handler): Handler => (x, p) => (Array.isArray(x) ? x.map((y, i) => item(y, { ...p, path: `${p.path}[${i}]` })) : other(x, p));
+  const workflow: Handler = (x, p) => (isRecord(x) && x.type === 'workflow' ? walkRecord(x, p, w, { workflowId: (y, q) => idField(y, q, w) }) : undefined);
+  const nodeTool: Handler = (x, p) => {
+    if (!isRecord(x)) return other(x, p);
+    if (x.nodeType === N8N_API_NODE) {
+      w.regions.set(p.path, 'other-n8n');
+      return structuredClone(x);
+    }
+    return walkRecord(x, p, w, {
+      nodeParameters: (y, q) => (isRecord(y) ? walkParams(x.nodeType, y, q, w) : other(y, q)),
+      credentials: (y, q) => kept(y, q.path, w),
+    });
+  };
+  const tool: Handler = (x, p) => workflow(x, p) ?? (isRecord(x) && x.type === 'node' ? walkRecord(x, p, w, { node: nodeTool }) : other(x, p));
+  const guardrailRef: Handler = (x, p) => workflow(x, p) ?? other(x, p);
+  return walkRecord(payload, at, w, {
+    config: record({
+      tools: list(tool),
+      config: record({ guardrails: record({ tools: list(record({ tools: list(guardrailRef) })) }) }),
+    }),
+  });
+}
+
+
 
 // connections: { [source node name]: { [type]: [[{ node: target name, type, index }]] } }
 function renameConnections(c: unknown, renamed: Map<string, string>): unknown {
@@ -427,14 +482,17 @@ function eachString(x: unknown, path: string, node: string | undefined, other: b
   if (region === 'kept') return;
   const inOther = other || region === 'other-n8n';
   const name = w.names.get(path) ?? node;
-  const at: Spot = name === undefined ? { path } : { path, node: name };
-  if (typeof x === 'string') f(x, at, inOther);
-  else if (Array.isArray(x)) x.forEach((y, i) => eachString(y, `${path}[${i}]`, name, inOther, w, f));
-  else if (isRecord(x)) {
-    for (const [k, y] of Object.entries(x)) {
+  // The walk wrote "json" text from parsed JSON, so it parses.
+  const value = region === 'json' ? JSON.parse(x as string) : x;
+  if (typeof value === 'string') f(value, spot(path, name), inOther);
+  else if (Array.isArray(value)) value.forEach((y, i) => eachString(y, `${path}[${i}]`, name, inOther, w, f));
+  else if (isRecord(value)) {
+    for (const [k, y] of Object.entries(value)) {
       const p = childPath(path, k);
-      f(k, name === undefined ? { path: p } : { path: p, node: name }, inOther);
+      f(k, spot(p, name), inOther);
       eachString(y, p, name, inOther, w, f);
     }
   }
 }
+
+const spot = (path: string, node: string | undefined): Spot => (node === undefined ? { path } : { path, node });
