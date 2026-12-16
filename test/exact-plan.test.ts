@@ -9,6 +9,7 @@ import { applyFromState } from '../src/engine/apply-state.ts';
 import { readTree } from '../src/engine/apply.ts';
 import { checksum } from '../src/checksum.ts';
 import { MemoryStore } from '../src/store/memory.ts';
+import { SqliteStore } from '../src/store/sqlite.ts';
 import { createN8nClient } from '../src/n8n/index.ts';
 import { createVars } from '../src/vars.ts';
 import { fakeN8n, type FakeN8n } from './helpers/fake-n8n.ts';
@@ -259,6 +260,23 @@ test('a credential mapping of the old form, the bare n8n ID, still binds a node 
     assert.equal(row((await plan(p.root, def)).state, 'workflows', 'main').action, 'noop');
     const sent = await prepareWorkflow(def.ctx, 'main', { name: 'Main', nodes: [node('Call', {}, { credentials: { httpHeaderAuth: { id: 'api' } } })], connections: {} }, { api: id });
     assert.equal(sent.body.nodes[0].credentials.httpHeaderAuth.id, id);
+  } finally { p.done(); }
+});
+
+test('a prompt with an undefined, null or Date value is no change once applied, whatever the store keeps of it', async () => {
+  const p = project();
+  try {
+    p.write(join(p.root, 'prompts', 'ask', 'metadata.json'), '{"name":"ask"}');
+    p.write(join(p.root, 'prompts', 'ask', 'apply.ts'), "export default { key: 'ask', content: 'text', options: { temperature: undefined, top: null, since: new Date(0), list: [undefined, 1] } };\n");
+    const sqlite = new SqliteStore(':memory:');
+    await sqlite.init();
+    for (const store of [new MemoryStore(), sqlite]) {
+      const def = environment('default', 'Def');
+      def.store = store as MemoryStore;
+      def.ctx.getDefinitions = (k: string) => store.getDefinitions('default', k);
+      await deploy(p.root, def);
+      assert.equal(row((await plan(p.root, def)).state, 'prompts', 'ask').action, 'noop', store.constructor.name);
+    }
   } finally { p.done(); }
 });
 

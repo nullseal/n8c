@@ -204,7 +204,7 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
     const liveById = new Map((await store.getLive(dbKind)).map((d) => [d.localId, d]));
     for (const d of desired) {
       const prev = liveById.get(d.localId);
-      const same = prev !== undefined && prev.checksum === d.checksum && canonicalize(d.resolved ?? d.body) === canonicalize(prev.resolved ?? prev.body);
+      const same = prev !== undefined && prev.checksum === d.checksum && asStored(d.resolved ?? d.body) === asStored(prev.resolved ?? prev.body);
       const action: Action = !prev ? 'create' : same ? 'noop' : 'update';
       resources.push({ kind: dbKind, localId: d.localId, name: d.name, action, fromChecksum: prev?.checksum ?? null, toChecksum: d.checksum });
     }
@@ -324,6 +324,12 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
     serverListed: listed && serverFacts !== undefined,
     summary, resources, orphans, ignored, applied: null,
   };
+}
+
+// A prompt body as any store gives it back: SQLite keeps JSON, so a date becomes
+// text and an undefined value goes, and MongoDB turns undefined into null.
+function asStored(body: unknown): string {
+  return canonicalize(JSON.parse(JSON.stringify(body, (_k, v) => v ?? undefined) ?? 'null'));
 }
 
 // n8n refuses to publish a workflow whose enabled Execute Workflow node calls a
