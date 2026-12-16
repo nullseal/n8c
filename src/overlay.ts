@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -31,6 +32,9 @@ const CREDENTIAL_KEYS = ['name', 'data'];
 const NODE_KEYS = ['parameters', 'credentials'];
 
 function fileName(env: string): string {
+  if (/[/\\]|\.\./.test(env)) {
+    throw new Error(`environment name ${JSON.stringify(env)} holds "/", "\\" or "..", which could put its overlay file outside the project — use a plain name such as prod`);
+  }
   return `n8c.overlay.${env}.ts`;
 }
 
@@ -45,6 +49,52 @@ let importSeq = 0;
 // same millisecond apart. `windows` exists for the test; callers leave it out.
 export function importUrl(file: string, opts?: { windows?: boolean }): string {
   return `${pathToFileURL(file, opts).href}?t=${Date.now()}-${++importSeq}`;
+}
+
+// Extensions a misnamed overlay may have; n8c reads only .ts.
+const EXTENSIONS = ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs', '.tsx', '.jsx', '.json'];
+
+// Whether the environment has an overlay file. Decided by the folder's listing,
+// not by opening the name: macOS would open N8C.overlay.prod.ts for
+// n8c.overlay.prod.ts, Linux would not. A file that is almost the overlay — another
+// extension, other case — or a broken link would be ignored, and the shared files'
+// values, another environment's, deployed instead: each is an error.
+function present(cwd: string, env: string): boolean {
+  const name = fileName(env);
+  let entries: string[];
+  try {
+    entries = readdirSync(cwd);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw e;
+  }
+  if (entries.includes(name)) {
+    if (!existsSync(join(cwd, name))) throw new Error(`${name}: is a link to a file that does not exist, so the overlay would be ignored — fix the link, or remove it`);
+    return true;
+  }
+  const stem = `n8c.overlay.${env}`.toLowerCase();
+  const near = entries.filter((e) => EXTENSIONS.some((ext) => e.toLowerCase() === stem + ext)).sort()[0];
+  if (near) throw new Error(`${near}: n8c reads the overlay for ${env} only from ${name}, so this file would be ignored — rename it`);
+  return false;
+}
+
+const require = createRequire(import.meta.url);
+
+// The file's module, imported afresh, and whether it has a default export. Node
+// loads a file with no import or export as CommonJS, whose default reads as its
+// module.exports ({}): text that only looks like an export (a key named export,
+// a comment Node does not end) would pass a look at the text. Node's require
+// cache holds such a file, and only such a file; the entry is dropped, so an
+// edited file is read again.
+async function importFresh(file: string): Promise<{ ns: Record<string, unknown>; exportsDefault: boolean }> {
+  const real = realpathSync(file);
+  try {
+    const ns = await import(importUrl(file));
+    const commonjs = require.cache[real];
+    return { ns, exportsDefault: Object.hasOwn(ns, 'default') && !(commonjs && commonjs.exports === ns.default) };
+  } finally {
+    delete require.cache[real];
+  }
 }
 
 // Each loaded overlay's file name, for messages, and the values its variables
@@ -62,13 +112,17 @@ const checked = new WeakSet<object>();
 // Like apply.ts, the default export may be a value, a function or an async function.
 export async function loadOverlay(cwd: string, ctx: FileContext): Promise<EnvOverlay | undefined> {
   const file = overlayPath(cwd, ctx.env);
-  if (!existsSync(file)) return undefined;
+  if (!present(cwd, ctx.env)) return undefined;
   const name = basename(file);
-  const code = codeOnly(readFileSync(file, 'utf8'));
-  if (!code.trim()) return {};
-  // Node loads a file with no import or export as CommonJS, whose default export
-  // reads as {}: an overlay that would quietly change nothing.
-  if (!/(?<![\w$.])export\b/.test(code)) {
+  let mod: Awaited<ReturnType<typeof importFresh>>;
+  try {
+    mod = await importFresh(file);
+  } catch (e) {
+    throw evaluationError(name, e, []);
+  }
+  if (!mod.exportsDefault) {
+    // An empty or comment-only file is an overlay that changes nothing yet.
+    if (!codeOnly(readFileSync(file, 'utf8')).trim()) return {};
     throw new Error(`${name}: has no \`export default\`, so it would change nothing — export the overlay object, or a function that returns one`);
   }
   const seen: string[] = [];
@@ -83,7 +137,7 @@ export async function loadOverlay(cwd: string, ctx: FileContext): Promise<EnvOve
   const vars: Vars = { require: (n) => read(() => ctx.vars.require(n)), optional: (n) => read(() => ctx.vars.optional(n)) };
   let value: unknown;
   try {
-    const def = (await import(importUrl(file))).default;
+    const def = mod.ns.default;
     value = await (typeof def === 'function' ? def({ env: ctx.env, vars }) : def);
   } catch (e) {
     throw evaluationError(name, e, e === varsError ? [] : seen);

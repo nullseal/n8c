@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { overlayPath, loadOverlay, importUrl, isExcluded, applyOverlay, checkOverlay, nodesOf, findForbidden } from '../src/overlay.ts';
@@ -36,9 +36,61 @@ test('overlayPath: n8c.overlay.<env>.ts next to n8c.config.json', () => {
   assert.equal(overlayPath(join('proj'), 'staging'), join('proj', 'n8c.overlay.staging.ts'));
 });
 
+test('overlayPath: an environment name with "/", "\\" or ".." is refused', async () => {
+  for (const env of ['../prod', 'a/b', 'a\\b', '..', 'prod..old']) {
+    const message = `environment name ${JSON.stringify(env)} holds "/", "\\" or "..", which could put its overlay file outside the project — use a plain name such as prod`;
+    assert.throws(() => overlayPath('proj', env), (e: Error) => { assert.equal(e.message, message); return true; });
+    await assert.rejects(loadOverlay('proj', ctx(env)), (e: Error) => { assert.equal(e.message, message); return true; });
+  }
+});
+
 test('loadOverlay: no file means no overlay', async () => {
   await withOverlay(null, async (cwd) => {
     assert.equal(await loadOverlay(cwd, ctx('prod')), undefined);
+  });
+});
+
+test('loadOverlay: a project folder that does not exist has no overlay; one that is a file is an error', async () => {
+  await withOverlay(null, async (cwd) => {
+    assert.equal(await loadOverlay(join(cwd, 'missing'), ctx()), undefined);
+    writeFileSync(join(cwd, 'plain'), '');
+    await assert.rejects(loadOverlay(join(cwd, 'plain'), ctx()), { code: 'ENOTDIR' });
+  });
+});
+
+// Compared with the folder's listing, not by opening the name: macOS would open
+// N8C.overlay.prod.ts for n8c.overlay.prod.ts, Linux would not.
+test('loadOverlay: a file that is almost the overlay is an error naming it and the name expected', async () => {
+  for (const found of ['n8c.overlay.prod.js', 'n8c.overlay.prod.mts', 'n8c.overlay.prod.mjs', 'n8c.overlay.prod.cts', 'N8C.overlay.prod.ts', 'n8c.overlay.Prod.ts', 'n8c.overlay.prod.TS']) {
+    await withOverlay(null, async (cwd) => {
+      writeFileSync(join(cwd, found), "export default { exclude: ['x'] };\n");
+      await assert.rejects(loadOverlay(cwd, ctx()), (e: Error) => {
+        assert.equal(e.message, `${found}: n8c reads the overlay for prod only from n8c.overlay.prod.ts, so this file would be ignored — rename it`);
+        return true;
+      });
+    });
+  }
+});
+
+test('loadOverlay: other files, or a near name beside the real file, change nothing', async () => {
+  await withOverlay(null, async (cwd) => {
+    for (const f of ['n8c.overlay.staging.ts', 'n8c.overlay.prod.ts.bak', 'n8c.overlay.production.ts', 'n8c.config.json']) writeFileSync(join(cwd, f), '');
+    assert.equal(await loadOverlay(cwd, ctx()), undefined);
+  });
+  await withOverlay("export default { exclude: ['real'] };\n", async (cwd) => {
+    writeFileSync(join(cwd, 'n8c.overlay.prod.js'), "export default { exclude: ['near'] };\n");
+    assert.deepEqual(await loadOverlay(cwd, ctx()), { exclude: ['real'] });
+  });
+});
+
+test('loadOverlay: a link to the overlay is read; a broken link is an error', async () => {
+  await withOverlay(null, async (cwd) => {
+    writeFileSync(join(cwd, 'shared.ts'), "export default { exclude: ['linked'] };\n");
+    symlinkSync(join(cwd, 'shared.ts'), overlayPath(cwd, 'prod'));
+    assert.deepEqual(await loadOverlay(cwd, ctx()), { exclude: ['linked'] });
+    symlinkSync(join(cwd, 'gone.ts'), overlayPath(cwd, 'staging'));
+    await assert.rejects(loadOverlay(cwd, ctx('staging')),
+      /^Error: n8c\.overlay\.staging\.ts: is a link to a file that does not exist, so the overlay would be ignored — fix the link, or remove it$/);
   });
 });
 
@@ -120,13 +172,17 @@ test('loadOverlay: an empty or comment-only file is an empty overlay', async () 
 });
 
 // Node loads a file with no import or export as CommonJS, whose default export
-// reads as {}: an overlay that would quietly change nothing.
+// reads as {}: an overlay that would quietly change nothing. What decides is the
+// module Node loaded, not the text: a key named export is no export.
 test('loadOverlay: a file with code but no export default is an error', async () => {
   for (const src of [
     "const overlay = { exclude: ['dev-tools'] };\n",
     "import type { X } from './n8c.types.ts';\nconst overlay: X = { exclude: [] };\n",
     "module.exports = { exclude: ['dev-tools'] };\n",
     "const s = 'export default';\n",
+    'const o = { export: 1 };\n',
+    'const o = {\n  export: { default: { exclude: [] } },\n};\n',
+    'export const exclude = [];\n',
   ]) {
     await withOverlay(src, async (cwd) => {
       await assert.rejects(loadOverlay(cwd, ctx()),
@@ -138,13 +194,30 @@ test('loadOverlay: a file with code but no export default is an error', async ()
   });
 });
 
+test('loadOverlay: an unclosed comment is the syntax error it is, not an empty overlay', async () => {
+  await withOverlay("/* export default { exclude: ['dev-tools'] }\n", async (cwd) => {
+    await assert.rejects(loadOverlay(cwd, ctx()), /^Error: n8c\.overlay\.prod\.ts\b.*Unterminated block comment$/);
+  });
+});
+
+// In a folder whose package.json says "type": "module", every file is an ES module.
+test('loadOverlay: in an ES module folder, an empty file is an empty overlay and code without a default is an error', async () => {
+  for (const [src, expected] of [['', {}], ['// nothing yet\n', {}], ["export const exclude = ['x'];\n", null], ['const o = 1;\n', null]] as const) {
+    await withOverlay(src, async (cwd) => {
+      writeFileSync(join(cwd, 'package.json'), '{ "type": "module" }\n');
+      if (expected) assert.deepEqual(await loadOverlay(cwd, ctx()), expected);
+      else await assert.rejects(loadOverlay(cwd, ctx()), /has no `export default`/);
+    });
+  }
+});
+
 test('loadOverlay: the default export must be an object', async () => {
   for (const [src, got] of [
     ['export default [];\n', 'an array'],
     ['export default () => undefined;\n', 'undefined'],
     ["export default 'prod';\n", 'string'],
     ['export default null;\n', 'null'],
-    ['export const exclude = [];\n', 'undefined'],
+    ['export default undefined;\n', 'undefined'],
   ]) {
     await withOverlay(src, async (cwd) => {
       await assert.rejects(loadOverlay(cwd, ctx()), (e: Error) => {
