@@ -191,3 +191,16 @@ test('restore names the nodes a src/ unit overrides only for the workflows it re
   overlay(w, 'default', { exclude: ['main'] });
   assert.doesNotMatch(await w.cli('restore', 'r1'), /Main → Table/);
 });
+
+test('a prompt of a workflow that is gone: its raw ID is never turned into a token, and never leaves its environment', async (t) => {
+  const w = await workspace(t, { workflowRefs: 'token' });
+  await deployed(w, 'default');
+  await deployed(w, 'prod');
+  await release(w, 'default', 'd1', { prompts: { p1: promptBody('DefGone000000000', 'x') } });
+  await release(w, 'prod', 'r1', { prompts: { p2: promptBody('ProdGone00000000', 'x') } });
+  await w.cli('restore', 'd1');
+  assert.match(w.read('n8c/prompts/p1/apply.ts'), /"workflow": "DefGone000000000"/);
+  const out = await w.cli('-e', 'prod', 'restore', 'r1', '--force');
+  assert.deepEqual(list(w, 'prompts'), ['p1']);
+  assert.match(out, /prompt {2}p2: not written, because IDs of this environment's n8n would go into the shared files: "ProdGone00000000" in source\.workflow/);
+});

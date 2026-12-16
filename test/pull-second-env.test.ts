@@ -112,7 +112,7 @@ test('pull --force from prod leaves a workflow alone when one of prod\'s IDs wou
   await mainAndSub(w, 'prod', { nodes: [call('Call', 'ProdGone00000000', 'Deleted since'), node('Api', { workflowId: 'ProdSub000000000' }, { type: 'n8n-nodes-base.n8n' })] });
   const out = await w.cli('-e', 'prod', 'pull', '--force', '-y');
   assert.deepEqual(w.files('n8c/workflows'), before);
-  assert.match(out, /\[main\] {2}Main: not written; kept, because an ID of this environment's n8n would go into the shared files: "ProdGone00000000" in node "Call" \(nodes\[0\]\.parameters\.workflowId\.value\); "ProdSub000000000" in node "Api"/);
+  assert.match(out, /\[main\] {2}Main: not written, because IDs of this environment's n8n would go into the shared files: "ProdGone00000000" in node "Call" \(nodes\[0\]\.parameters\.workflowId\.value\); "ProdSub000000000" in node "Api"/);
 });
 
 test('a pull from prod without --force writes no types file and no tsconfig either', async (t) => {

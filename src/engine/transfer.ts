@@ -97,6 +97,7 @@ export async function readCurrent(root: string, kind: string, localId: string, c
   try {
     const { metadata, body: raw } = await readEntity(root, kind, localId, {}, watched);
     if (!isRecord(raw)) throw new Error('its export is not an object');
+    if (kind === 'workflows' && !Array.isArray(raw.nodes ?? [])) throw new Error('its nodes are not a list');
     const built = kind === 'workflows' ? withUnits(raw, units.codeByNode) : raw;
     if (kind === 'credentials') registerSecret(built.data);
     const { body, touched } = applyOverlay(kind, localId, built, overlay);
@@ -261,7 +262,7 @@ export async function planExport(desc: EntityDescriptor, root: string, docs: Doc
     if (verdict === 'same') { plan.holds.push(d.localId); if (isDefault) warn(); continue; }
     if (verdict !== 'write') { keep(d.localId, current?.name ?? d.name, verdict.what, verdict.why); continue; }
     const { body, stays } = inForm(d.body);
-    if (stays.length) { keep(d.localId, current?.name ?? d.name, 'not written', `an ID of this environment's n8n would go into the shared files: ${stays.join('; ')}`); continue; }
+    if (stays.length) { keep(d.localId, current?.name ?? d.name, `not written, because IDs of this environment's n8n would go into the shared files: ${stays.join('; ')}`); continue; }
     warn();
     plan.holds.push(d.localId);
     plan.writes.push({ localId: d.localId, write: renderEntity(kind, { ...d, body }, ctx, credDefs) });
@@ -324,20 +325,22 @@ export async function planExport(desc: EntityDescriptor, root: string, docs: Doc
     if (form === 'id' || kind === 'credentials') return { body, stays: [] };
     const notWorkflow = kind !== 'workflows';
     const stays: string[] = [];
+    const listedIds = { ...lookups.listedIds, ...ownIds };
+    const known = new Set([...listEntityIds(root, 'workflows'), ...Object.values(listedIds)]);
     let out: any;
     if (isDefault) out = toTokens(body, lookups.localIdOf, { notWorkflow });
     else {
       // The walk that resolves references, told that no workflow has an ID: it leaves
       // a token for each workflow it knows, and reports every other ID.
-      const listedIds = { ...lookups.listedIds, ...ownIds };
-      const known = new Set([...folders, ...Object.values(listedIds)]);
       const r = resolveRefs(body, { isDefaultEnv: false, notWorkflow, listedIds, idOf: () => undefined, willExist: (id) => known.has(id) && TOKENABLE.test(id) });
       out = r.body;
       for (const p of [...r.problems, ...r.notices]) stays.push(`"${p.ref}" in ${p.node === undefined ? p.path : `node "${p.node}" (${p.path})`}`);
     }
     if (kind === 'prompts' && isRecord(body.source)) {
-      const token = tokenOf(sourceWorkflow(body.source.workflow, lookups));
-      if (token) out = { ...out, source: { ...out.source, workflow: token } };
+      // A workflow that is gone may have left its raw ID here.
+      const from = sourceWorkflow(body.source.workflow, lookups);
+      if (known.has(from)) out = { ...out, source: { ...out.source, workflow: tokenOf(from) ?? from } };
+      else if (!isDefault) stays.push(`"${from}" in source.workflow`);
     }
     return { body: out, stays };
   }

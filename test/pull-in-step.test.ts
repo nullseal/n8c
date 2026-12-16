@@ -282,3 +282,16 @@ test('code from a src/ unit is no reason to replace the workflow that uses it', 
   await w.cli('pull', '-y', '--force');
   assert.match(w.read('n8c/workflows/main/apply.ts'), /return \[1\];/);
 });
+
+test('a workflow file that gives no workflow is kept and named, and the others are still written', async (t) => {
+  const w = await workspace(t);
+  await w.workflow('default', MAIN, { name: 'Main', nodes: [] }, 'main');
+  await w.workflow('default', SUB, { name: 'Sub', nodes: [] }, 'sub');
+  const source = "export default { name: 'Main', nodes: { a: 1 }, connections: {} };\n";
+  w.write('n8c/workflows/main/metadata.json', '{"name":"Main"}\n');
+  w.write('n8c/workflows/main/apply.ts', source);
+  const out = await w.cli('pull', '-y');
+  assert.equal(w.read('n8c/workflows/main/apply.ts'), source);
+  assert.ok(w.read('n8c/workflows/sub/apply.ts'));
+  assert.match(out, /\[main\] {2}Main: kept, because its files cannot be evaluated \(its nodes are not a list\)/);
+});

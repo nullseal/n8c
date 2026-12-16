@@ -117,12 +117,9 @@ async function given(root: string, kind: string, localId: string, ctx: EntityCon
 function firstDifference(a: unknown, b: unknown): string | undefined {
   const find = (x: any, y: any, path: string): string | undefined => {
     if (canonicalize(x) === canonicalize(y)) return undefined;
-    if (!x || !y || typeof x !== 'object' || typeof y !== 'object') return path;
-    for (const k of new Set([...Object.keys(x), ...Object.keys(y)])) {
-      const at = find(x[k], y[k], Array.isArray(x) ? `${path}[${k}]` : path ? `${path}.${k}` : k);
-      if (at !== undefined) return at;
-    }
-    return path;
+    const keys = x && y && typeof x === 'object' && typeof y === 'object' ? [...new Set([...Object.keys(x), ...Object.keys(y)])] : [];
+    const inner = keys.map((k) => find(x[k], y[k], Array.isArray(x) ? `${path}[${k}]` : path ? `${path}.${k}` : k));
+    return inner.find((at) => at !== undefined) ?? path;
   };
   const [x, y] = [a as unknown[], b as unknown[]];
   const i = x.findIndex((v, n) => canonicalize(v) !== canonicalize(y[n]));
