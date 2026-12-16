@@ -851,7 +851,7 @@ export function checkTriggers(overlay: EnvOverlay, tree: OverlayTree, workflows:
       const kind: TriggerKind | undefined = own(TRIGGERS, node.type);
       if (!kind) { say(path, `node ${q(name)} is a ${String(node.type)}, not a webhook, form, chat or MCP trigger — remove it from triggers`); continue; }
       if (node.disabled === true) continue; // answers nothing while disabled
-      if (rule === 'inactive' && own(body, 'active') === true) {
+      if (rule === 'inactive' && own(body, 'active')) {
         say(path, `workflow ${q(wf)} is active, and ${q(name)} is listed as inactive — set active: { ${q(wf)}: false } in the overlay, or list the trigger as signIn or open`);
       }
       const problem = rule === 'signIn' ? signInProblem(kind, node, wf, hide) : undefined;

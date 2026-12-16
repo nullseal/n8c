@@ -1465,6 +1465,13 @@ test('checkTriggers: open asks nothing; inactive asks that the workflow is not a
   }));
 });
 
+test('checkTriggers: inactive goes by what makes n8c activate a workflow, so active: "false" is active', () => {
+  const nodes = { a: [trigger('Hook', WEBHOOK, 2)] };
+  const overlay = { triggers: { a: { Hook: 'inactive' as const } } };
+  for (const value of ['false', 'true', 1]) assert.equal(checkTriggers(overlay, triggerTree(['a']), deployed(nodes, { a: value as any })).length, 1, String(value));
+  for (const value of ['', 0, null, undefined]) assert.deepEqual(checkTriggers(overlay, triggerTree(['a']), deployed(nodes, { a: value as any })), [], String(value));
+});
+
 // [typeVersion, parameters, credentials, problem after the node's path, or null when it signs in]
 type Case = [number, Record<string, unknown>, Record<string, unknown> | undefined, string | null];
 const BASIC = { httpBasicAuth: { id: 'basic', name: 'Basic' } };
