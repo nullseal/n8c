@@ -4,7 +4,7 @@ import type { Store, Doc } from '../store/store.ts';
 import type { EntityContext } from '../entities/types.ts';
 import { checksum } from '../checksum.ts';
 import { readServerFacts, type ServerFacts } from './verify.ts';
-import { buildDocs } from './apply.ts';
+import { buildDocs, activeKinds } from './apply.ts';
 import { buildSources } from './build.ts';
 import { planAgainstServer } from './plan.ts';
 import { validateAll } from './validate.ts';
@@ -81,14 +81,8 @@ export function readState(cwd: string, env: string): State {
   return JSON.parse(readFileSync(file, 'utf8'));
 }
 
-const ORDER = ['credentials', 'prompts', 'promptContents', 'workflows'];
-
-// The kinds this store/env actually processes. promptContents is Mongo-only —
-// skip it when the active store doesn't serve it (e.g. sqlite). Undefined means
-// enabled (backward compatible with hand-built contexts in tests).
-export function activeKinds(ctx: EntityContext): string[] {
-  return ctx.promptContentsEnabled === false ? ORDER.filter((k) => k !== 'promptContents') : ORDER;
-}
+// activeKinds lives with the tree reader, which needs it too; kept here for its callers.
+export { activeKinds };
 
 // Bundle checksum over ALL desired docs (every kind) — the staleness guard: apply
 // refuses to run if the files changed since plan.

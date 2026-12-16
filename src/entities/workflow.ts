@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { EntityDescriptor, EntityContext } from './types.ts';
 import type { Doc } from '../store/store.ts';
 import { checksum } from '../checksum.ts';
-import { readEntity, listEntityIds, WRITABLE, WRITABLE_SETTINGS, WRITABLE_NODE } from '../layout.ts';
+import { WRITABLE, WRITABLE_SETTINGS, WRITABLE_NODE } from '../layout.ts';
+import { readTree } from '../engine/apply.ts';
 
 // The n8c localId is carried inside the n8n workflow's `meta` on PULL so a pull
 // can recover the SAME env-neutral id. It is NOT sent back on push — n8n's
@@ -16,12 +17,12 @@ export { WRITABLE, WRITABLE_SETTINGS } from '../layout.ts';
 export const workflow: EntityDescriptor = {
   kind: 'workflows',
   hasServer: true,
-  async collectExtra(root: string, _ctx: EntityContext): Promise<{ kind: string; docs: Doc[] }[]> {
-    const ids = listEntityIds(root, 'workflows');
+  async collectExtra(root: string, ctx: EntityContext): Promise<{ kind: string; docs: Doc[] }[]> {
+    // The same reader as every other: this environment's files, overlay and exclusions.
+    const tree = await readTree(root, ctx, {}, ['workflows']);
     const docs: Doc[] = [];
     const seen = new Set<string>();
-    for (const id of ids) {
-      const { prompts } = await readEntity(root, 'workflows', id);
+    for (const { prompts } of tree.entries.workflows) {
       for (const p of prompts) {
         if (seen.has(p.localId)) throw new Error(`duplicate prompt key ${p.localId}`);
         seen.add(p.localId);

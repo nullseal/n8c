@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { inlineUnit } from './build/inline.ts';
 import { codeOnly } from './build/code-only.ts';
+import type { FileContext } from './vars.ts';
 
 // The ONLY fields the n8n Public API accepts on workflow create/update. Anything
 // else (id, meta, active, isArchived, tags, versionId, pinData, shared, …) is
@@ -26,7 +27,7 @@ function hasRealCode(src: string): boolean {
 
 // Folder name for a kind (kind === folder, except the camelCase promptContents
 // lives under the hyphenated `prompt-contents/`).
-function kindDir(kind: string): string {
+export function kindDir(kind: string): string {
   return kind === 'promptContents' ? 'prompt-contents' : kind;
 }
 
@@ -40,10 +41,14 @@ export function listEntityIds(root: string, kind: string): string[] {
   return readdirSync(dir).filter((n) => statSync(join(dir, n)).isDirectory());
 }
 
-async function runApply(file: string): Promise<unknown> {
+// A file's default export may be a value or a (possibly async) function, which is
+// called with { env, vars }. A caller with no environment (a bare readEntity) gives {}.
+type Files = FileContext | Record<string, never>;
+
+async function runApply(file: string, files: Files): Promise<unknown> {
   const mod = await import(pathToFileUrl(file));
   const def = mod.default;
-  return typeof def === 'function' ? await def({}) : def;
+  return typeof def === 'function' ? await def(files) : def;
 }
 
 // Import a companion file's default export, or undefined if the file is absent or
@@ -53,11 +58,9 @@ async function runApply(file: string): Promise<unknown> {
 // credentials object, or a prompt with no key.
 // Like apply.ts, the export may be a static value, a function, or an async
 // function — a function is called with a context and awaited.
-async function optionalImport(file: string): Promise<unknown> {
+async function optionalImport(file: string, files: Files): Promise<unknown> {
   if (!existsSync(file) || !hasRealCode(readFileSync(file, 'utf8'))) return undefined;
-  const mod = await import(pathToFileUrl(file));
-  const def = mod.default;
-  return typeof def === 'function' ? await def({}) : def;
+  return runApply(file, files);
 }
 
 let importSeq = 0;
@@ -79,7 +82,7 @@ export function stripManagedMarker(description: unknown): string {
   return typeof description === 'string' ? description.split(MANAGED_MARKER).join('').trim() : '';
 }
 
-export async function readEntity(root: string, kind: string, localId: string, codeByNode: Record<string, string> = {}): Promise<ReadEntityResult> {
+export async function readEntity(root: string, kind: string, localId: string, codeByNode: Record<string, string> = {}, files: Files = {}): Promise<ReadEntityResult> {
   const dir = entityDir(root, kind, localId);
   const metadata = JSON.parse(readFileSync(join(dir, 'metadata.json'), 'utf8'));
   const nodesDir = join(dir, 'nodes');
@@ -91,7 +94,7 @@ export async function readEntity(root: string, kind: string, localId: string, co
     const nodeConn: Record<string, unknown> = {}; // raw per-node connection.ts exports
     for (const nid of nodeIds) {
       const nmeta = JSON.parse(readFileSync(join(nodesDir, nid, 'metadata.json'), 'utf8'));
-      const params = await runApply(join(nodesDir, nid, 'apply.ts'));
+      const params = await runApply(join(nodesDir, nid, 'apply.ts'), files);
       idToName[nid] = nmeta.name;
       const parameters: any = (params && typeof params === 'object') ? params : {};
       // code.ts (reserved) → parameters.jsCode. Dual form:
@@ -101,7 +104,7 @@ export async function readEntity(root: string, kind: string, localId: string, co
       if (existsSync(codeFile)) {
         const src = readFileSync(codeFile, 'utf8');
         if (/(^|\n)\s*export\b/.test(codeOnly(src))) {
-          const val = await optionalImport(codeFile); // imports default, calls if fn
+          const val = await optionalImport(codeFile, files); // imports default, calls if fn
           if (typeof val === 'string' && hasRealCode(val)) parameters.jsCode = val;
         } else {
           const inlined = inlineUnit(join(nodesDir, nid));
@@ -110,16 +113,16 @@ export async function readEntity(root: string, kind: string, localId: string, co
       }
       if (codeByNode[nid] !== undefined) parameters.jsCode = codeByNode[nid];
       const node: any = { id: nid, name: nmeta.name, type: nmeta.type, typeVersion: nmeta.typeVersion, position: nmeta.position, parameters, notes: 'n8c@' + nid };
-      const creds = await optionalImport(join(nodesDir, nid, 'credentials.ts'));
+      const creds = await optionalImport(join(nodesDir, nid, 'credentials.ts'), files);
       if (creds) {
         node.credentials = {};
         for (const [t, cid] of Object.entries(creds as Record<string, string>)) node.credentials[t] = { id: cid };
       } else if (nmeta.credentials) {
         node.credentials = nmeta.credentials;
       }
-      const pr: any = await optionalImport(join(nodesDir, nid, 'prompt.ts'));
+      const pr: any = await optionalImport(join(nodesDir, nid, 'prompt.ts'), files);
       if (pr) prompts.push({ localId: pr.key, name: pr.key, body: pr });
-      const conn = await optionalImport(join(nodesDir, nid, 'connection.ts'));
+      const conn = await optionalImport(join(nodesDir, nid, 'connection.ts'), files);
       if (conn !== undefined) nodeConn[nid] = conn;
       nodes.push(node);
     }
@@ -140,7 +143,7 @@ export async function readEntity(root: string, kind: string, localId: string, co
     const description = desc.includes(MANAGED_MARKER) ? desc : (desc ? desc + '\n' + MANAGED_MARKER : MANAGED_MARKER);
     return { metadata, body: { ...rest, nodes, connections, description }, prompts };
   }
-  const body = await runApply(join(dir, 'apply.ts'));
+  const body = await runApply(join(dir, 'apply.ts'), files);
   if (kind === 'workflows' && body && typeof body === 'object') {
     const b = body as any;
     // Workflows with no nodes/ dir still get metadata.description passed through
