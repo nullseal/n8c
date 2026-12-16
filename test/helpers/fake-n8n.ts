@@ -10,7 +10,7 @@ import { isDeepStrictEqual } from 'node:util';
 // has no rule for answers 404 naming the method and path, so a missing rule shows
 // up as a failing test instead of a silent pass. Not modelled: projects, sharing
 // and transfers (any projectId or shared), folders, the credential schema endpoint,
-// and the keys allowed inside nodes, settings, nodeGroups and pinData.
+// and the keys allowed inside nodes, nodeGroups, pinData and settings.customTelemetryTags.
 
 export type FakeN8nVersion = '2.14' | '2.22' | '3.3';
 export type FakeFailure = { status: number; body?: unknown } | 'lost-before' | 'lost-after';
@@ -36,6 +36,25 @@ const WORKFLOW_KEYS = ['name', 'nodes', 'connections', 'settings', 'staticData',
 const WORKFLOW_REQUIRED = ['name', 'nodes', 'connections', 'settings'];
 // Marked read-only in the schema, so n8n refuses them by name; 3.3 adds activeVersionId.
 const READ_ONLY = ['id', 'active', 'createdAt', 'updatedAt', 'isArchived', 'versionId', 'triggerCount', 'meta', 'tags', 'activeVersion'];
+// What each settings key takes, in the order n8n's schema lists them: a type, or the
+// strings allowed. Both lines refuse any other key; 3.3 takes more keys than 2.x.
+type SettingRule = 'boolean' | 'number' | 'string' | 'string|null' | 'array' | string[];
+const SAVE_DATA = ['all', 'none'];
+const CALLER_POLICIES = ['any', 'none', 'workflowsFromAList', 'workflowsFromSameOwner'];
+const SETTINGS_2X: Record<string, SettingRule> = {
+  saveExecutionProgress: 'boolean', saveManualExecutions: 'boolean', saveDataErrorExecution: SAVE_DATA, saveDataSuccessExecution: SAVE_DATA,
+  executionTimeout: 'number', errorWorkflow: 'string', timezone: 'string', executionOrder: 'string',
+  callerPolicy: CALLER_POLICIES, callerIds: 'string', timeSavedPerExecution: 'number', availableInMCP: 'boolean',
+};
+const SETTINGS_33: Record<string, SettingRule> = {
+  saveExecutionProgress: 'boolean', saveManualExecutions: 'boolean', saveDataErrorExecution: SAVE_DATA, saveDataSuccessExecution: SAVE_DATA,
+  executionTimeout: 'number', errorWorkflow: 'string', timezone: 'string', executionOrder: 'string',
+  binaryMode: ['separate', 'combined'], engineType: 'string|null', callerPolicy: CALLER_POLICIES, callerIds: 'string',
+  timeSavedMode: ['fixed', 'dynamic'], timeSavedPerExecution: 'number', redactionPolicy: ['none', 'non-manual', 'manual-only', 'all'],
+  redactCallerExecutions: 'boolean', availableInMCP: 'boolean', customTelemetryTags: 'array', credentialResolverId: 'string',
+};
+// 3.3 checks these, then drops them before saving.
+const SETTINGS_DROPPED = ['binaryMode', 'engineType', 'credentialResolverId'];
 // Settings n8n stores only when they differ from its default, 'DEFAULT' meaning the
 // default; see removeDefaultValues.
 const DEFAULT_SETTINGS = ['errorWorkflow', 'timezone', 'saveDataErrorExecution', 'saveDataSuccessExecution', 'saveManualExecutions', 'saveExecutionProgress'];
@@ -50,8 +69,9 @@ const EXECUTE_WORKFLOW = 'n8n-nodes-base.executeWorkflow';
 // n8n publishes a workflow only if an enabled node can start it: one whose type has
 // a trigger, poll or webhook method. The fake cannot ask node types, so it counts
 // the types with webhooks above and any type whose name ends in Trigger (Execute
-// Workflow Trigger and Error Trigger included), except the manual ones n8n skips.
-// A poller named otherwise (IMAP's emailReadImap, say) is not counted.
+// Workflow Trigger and Error Trigger included), except the manual ones n8n skips,
+// plus the triggers named otherwise that it knows of: IMAP, and on 2.x Cron and
+// Interval, which 3.3 no longer has (n8n skips a type it does not know).
 const MANUAL_TRIGGERS = ['n8n-nodes-base.manualTrigger', '@n8n/n8n-nodes-langchain.manualChatTrigger'];
 const NO_TRIGGER = 'Workflow cannot be activated because it has no trigger node. At least one trigger, webhook, or polling node is required.';
 const ERROR_TRIGGER = 'n8n-nodes-base.errorTrigger';
@@ -68,6 +88,9 @@ const postNotAllowed = (): Reply => ({ status: 405, body: { message: 'POST metho
 const notModelled = (things: string, what: string): Reply => ({ status: 404, body: { message: `fake n8n has no rule for ${things} (${what}): it does not model them` } });
 const noProjects = (what: string): Reply => notModelled('projects', what);
 const isObject = (v: unknown): v is Record<string, any> => typeof v === 'object' && v !== null && !Array.isArray(v);
+// How zod names the type it received.
+const zodType = (v: unknown): string => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v);
+const unrecognized = (keys: string[]) => `Unrecognized key(s) in object: ${keys.map((k) => `'${k}'`).join(', ')}`;
 
 export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix: string }): FakeN8n {
   if (!VERSIONS.includes(opts.version)) throw new Error(`fake n8n: version "${opts.version}" is not one of ${VERSIONS.join(', ')}`);
@@ -121,15 +144,46 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     const unknown = Object.keys(body).filter((k) => !allowedKey(k, creating));
     if (unknown.length) {
       // 2.x validates with OpenAPI, 3.3 with zod, and they word it differently.
-      return badRequest(atLeast('3.3') ? `request/body Unrecognized key(s) in object: ${unknown.map((k) => `'${k}'`).join(', ')}` : 'request/body must NOT have additional properties');
+      return badRequest(atLeast('3.3') ? `request/body ${unrecognized(unknown)}` : 'request/body must NOT have additional properties');
     }
     for (const k of WORKFLOW_REQUIRED) if (!(k in body)) return badRequest(`request/body must have required property '${k}'`);
     if (!Array.isArray(body.nodes) || !body.nodes.every(isObject)) return badRequest('request/body/nodes must be array of objects');
+    const settingsRefused = checkSettings(body.settings);
+    if (settingsRefused) return settingsRefused;
     if ('description' in body && typeof body.description !== 'string') {
       return badRequest(`request/body/description Expected string, received ${body.description === null ? 'null' : typeof body.description}`);
     }
     return undefined;
   }
+  // What 2.x (ajv) or 3.3 (zod) says of a settings value its rule refuses.
+  function settingProblem(value: unknown, rule: SettingRule): string | undefined {
+    if (Array.isArray(rule)) {
+      if (typeof value === 'string' && rule.includes(value)) return undefined;
+      const expected = rule.map((r) => `'${r}'`).join(' | ');
+      if (!atLeast('3.3')) return typeof value === 'string' ? `must be equal to one of the allowed values: ${rule.join(', ')}` : 'must be string';
+      return typeof value === 'string' ? `Invalid enum value. Expected ${expected}, received '${value}'` : `Expected ${expected}, received ${zodType(value)}`;
+    }
+    if (rule === 'string|null' && value === null) return undefined;
+    const type = rule === 'string|null' ? 'string' : rule;
+    if (zodType(value) === type) return undefined;
+    return atLeast('3.3') ? `Expected ${type}, received ${zodType(value)}` : `must be ${type}`;
+  }
+  function checkSettings(settings: unknown): Reply | undefined {
+    const at = 'request/body/settings';
+    if (!isObject(settings)) return badRequest(atLeast('3.3') ? `${at} Expected object, received ${zodType(settings)}` : `${at} must be object`);
+    const rules = atLeast('3.3') ? SETTINGS_33 : SETTINGS_2X;
+    const unknown = Object.keys(settings).filter((k) => !Object.hasOwn(rules, k));
+    // ajv reports an unknown key before a wrong value; zod reports it after.
+    if (unknown.length && !atLeast('3.3')) return badRequest(`${at} must NOT have additional properties`);
+    for (const [k, rule] of Object.entries(rules)) {
+      const problem = k in settings ? settingProblem(settings[k], rule) : undefined;
+      if (problem) return badRequest(`${at}/${k} ${problem}`);
+    }
+    return unknown.length ? badRequest(`${at} ${unrecognized(unknown)}`) : undefined;
+  }
+  const keptSettings = (settings: Record<string, any>) =>
+    (atLeast('3.3') ? Object.fromEntries(Object.entries(settings).filter(([k]) => !SETTINGS_DROPPED.includes(k))) : settings);
+
   // n8n's WorkflowHelpers.removeDefaultValues, which an update runs on the merged
   // settings (a create does not): a value at n8n's default is not stored.
   function removeDefaultValues(settings: Record<string, any>): Record<string, any> {
@@ -156,8 +210,9 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     const id = typeof v === 'string' ? v : typeof v?.value === 'string' ? v.value : undefined;
     return id && !id.startsWith('=') ? id : undefined;
   };
+  const startTypes = [...WEBHOOK_TYPES, 'n8n-nodes-base.emailReadImap', ...(atLeast('3.3') ? [] : ['n8n-nodes-base.cron', 'n8n-nodes-base.interval'])];
   const canStart = (node: any) => node.disabled !== true && !MANUAL_TRIGGERS.includes(node.type)
-    && (WEBHOOK_TYPES.includes(node.type) || String(node.type).endsWith('Trigger'));
+    && (startTypes.includes(node.type) || String(node.type).endsWith('Trigger'));
 
   // A fixed workflow ID in settings.errorWorkflow: not '', 'DEFAULT' or an expression.
   const errorWorkflowId = (v: unknown): string | undefined =>
@@ -271,7 +326,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     // A new workflow is never published, whatever the body says.
     const row = {
       id: newId(), name: body.name, active: false, activeVersionId: null, isArchived: false,
-      nodes: withServerIds(body.nodes), connections: body.connections, settings: body.settings,
+      nodes: withServerIds(body.nodes), connections: body.connections, settings: keptSettings(body.settings),
       staticData: body.staticData ?? null, pinData: body.pinData ?? null, description: body.description ?? null,
       ...(atLeast('3.3') ? { nodeGroups: body.nodeGroups ?? [] } : {}),
       createdAt: t, updatedAt: t, versionId: randomUUID(),
@@ -297,7 +352,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     Object.assign(row, {
       name: body.name, nodes: withServerIds(body.nodes), connections: body.connections,
       // The sent settings are merged into the saved ones, so a key left out is kept.
-      settings: removeDefaultValues({ ...row.settings, ...body.settings }),
+      settings: removeDefaultValues({ ...row.settings, ...keptSettings(body.settings) }),
       versionId: newVersion ? randomUUID() : row.versionId, updatedAt: now(),
     });
     if (newVersion) saveVersion(row);

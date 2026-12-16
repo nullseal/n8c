@@ -290,6 +290,110 @@ test('staticData is accepted, kept, and null when never sent', async () => {
   assert.equal((await create(n8n, wf('B'))).staticData, null);
 });
 
+// ---- What workflow settings may hold
+
+test('each settings key must have the type n8n gives it, on create and update, on every version', async () => {
+  // [key, a value n8n refuses, the 2.x message, the 3.3 message]
+  const refused: [string, unknown, string, string][] = [
+    ['saveExecutionProgress', 'DEFAULT', 'must be boolean', 'Expected boolean, received string'],
+    ['saveManualExecutions', 'DEFAULT', 'must be boolean', 'Expected boolean, received string'],
+    ['saveDataErrorExecution', 'DEFAULT', 'must be equal to one of the allowed values: all, none', "Invalid enum value. Expected 'all' | 'none', received 'DEFAULT'"],
+    ['saveDataSuccessExecution', true, 'must be string', "Expected 'all' | 'none', received boolean"],
+    ['executionTimeout', '3600', 'must be number', 'Expected number, received string'],
+    ['errorWorkflow', 5, 'must be string', 'Expected string, received number'],
+    ['timezone', null, 'must be string', 'Expected string, received null'],
+    ['executionOrder', 1, 'must be string', 'Expected string, received number'],
+    ['callerPolicy', 'everyone', 'must be equal to one of the allowed values: any, none, workflowsFromAList, workflowsFromSameOwner',
+      "Invalid enum value. Expected 'any' | 'none' | 'workflowsFromAList' | 'workflowsFromSameOwner', received 'everyone'"],
+    ['callerIds', ['a'], 'must be string', 'Expected string, received array'],
+    ['timeSavedPerExecution', '5', 'must be number', 'Expected number, received string'],
+    ['availableInMCP', {}, 'must be boolean', 'Expected boolean, received object'],
+  ];
+  for (const v of VERSIONS) {
+    const n8n = one(v);
+    const a = await create(n8n, wf('A'));
+    for (const [key, value, old, zod] of refused) {
+      for (const [method, path] of [['POST', W], ['PUT', `${W}/${a.id}`]]) {
+        const r = await call(n8n, method, path, wf('A2', { settings: { [key]: value } }));
+        assert.equal(r.status, 400, `${v} ${method} ${key}`);
+        assert.equal(r.body.message, `request/body/settings/${key} ${v === '3.3' ? zod : old}`);
+      }
+    }
+    assert.equal(n8n.workflows.size, 1, v);
+    assert.deepEqual(n8n.workflows.get(a.id), a, `${v}: nothing was saved`);
+  }
+});
+
+test('every settings key takes the values n8n allows, DEFAULT included for errorWorkflow and timezone', async () => {
+  const settings = {
+    saveExecutionProgress: true, saveManualExecutions: false, saveDataErrorExecution: 'all', saveDataSuccessExecution: 'none',
+    executionTimeout: 3600, errorWorkflow: 'DEFAULT', timezone: 'DEFAULT', executionOrder: 'v1', callerPolicy: 'workflowsFromAList',
+    callerIds: 'a, b', timeSavedPerExecution: 2.5, availableInMCP: true,
+  };
+  const only33 = { timeSavedMode: 'fixed', redactionPolicy: 'non-manual', redactCallerExecutions: false, customTelemetryTags: [] };
+  for (const v of VERSIONS) {
+    const n8n = one(v);
+    const sent = v === '3.3' ? { ...settings, ...only33 } : settings;
+    const a = await create(n8n, wf('A', { settings: sent }));
+    assert.deepEqual(a.settings, sent, v);
+    const u = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { settings: { saveDataErrorExecution: 'none' } }));
+    assert.equal(u.status, 200, v);
+    assert.equal(u.body.settings.saveDataErrorExecution, 'none', v);
+  }
+});
+
+test('an unknown settings key is 400: "must NOT have additional properties" on 2.x, "Unrecognized key" on 3.3', async () => {
+  for (const v of VERSIONS) {
+    const n8n = one(v);
+    const a = await create(n8n, wf('A'));
+    // 3.3 takes these and 2.x does not.
+    const keys = v === '3.3' ? ['color'] : ['color', 'timeSavedMode', 'redactionPolicy', 'redactCallerExecutions', 'customTelemetryTags', 'binaryMode', 'engineType', 'credentialResolverId'];
+    for (const key of keys) {
+      for (const [method, path] of [['POST', W], ['PUT', `${W}/${a.id}`]]) {
+        const r = await call(n8n, method, path, wf('A', { settings: { [key]: 'x' } }));
+        assert.equal(r.status, 400, `${v} ${method} ${key}`);
+        assert.equal(r.body.message, v === '3.3' ? `request/body/settings Unrecognized key(s) in object: '${key}'` : 'request/body/settings must NOT have additional properties');
+      }
+    }
+    // 2.x reports the unknown key first; 3.3 a known key with the wrong type.
+    const both = await call(n8n, 'POST', W, wf('A', { settings: { color: 'x', timezone: 5 } }));
+    assert.equal(both.body.message, v === '3.3' ? 'request/body/settings/timezone Expected string, received number' : 'request/body/settings must NOT have additional properties');
+  }
+});
+
+test('settings that are not an object is 400', async () => {
+  for (const v of VERSIONS) {
+    const n8n = one(v);
+    for (const [value, type] of [['x', 'string'], [null, 'null'], [[], 'array']] as const) {
+      const r = await call(n8n, 'POST', W, wf('A', { settings: value }));
+      assert.equal(r.status, 400, `${v} ${type}`);
+      assert.equal(r.body.message, v === '3.3' ? `request/body/settings Expected object, received ${type}` : 'request/body/settings must be object');
+    }
+  }
+});
+
+test('3.3 checks binaryMode, engineType and credentialResolverId, then does not store them', async () => {
+  const n8n = one('3.3');
+  const dropped = { binaryMode: 'separate', engineType: null, credentialResolverId: 'resolver1' };
+  const a = await create(n8n, wf('A', { settings: { timezone: 'UTC', ...dropped } }));
+  assert.deepEqual(a.settings, { timezone: 'UTC' });
+  const u = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { settings: { executionOrder: 'v1', ...dropped, binaryMode: 'combined', engineType: 'v2' } }));
+  assert.deepEqual(u.body.settings, { timezone: 'UTC', executionOrder: 'v1' });
+  for (const [key, value, message] of [
+    ['binaryMode', 'mixed', "Invalid enum value. Expected 'separate' | 'combined', received 'mixed'"],
+    ['engineType', 5, 'Expected string, received number'],
+    ['credentialResolverId', null, 'Expected string, received null'],
+    ['timeSavedMode', 'always', "Invalid enum value. Expected 'fixed' | 'dynamic', received 'always'"],
+    ['redactionPolicy', 'some', "Invalid enum value. Expected 'none' | 'non-manual' | 'manual-only' | 'all', received 'some'"],
+    ['redactCallerExecutions', 'yes', 'Expected boolean, received string'],
+    ['customTelemetryTags', {}, 'Expected array, received object'],
+  ] as const) {
+    const r = await call(n8n, 'POST', W, wf('B', { settings: { [key]: value } }));
+    assert.equal(r.status, 400, key);
+    assert.equal(r.body.message, `request/body/settings/${key} ${message}`);
+  }
+});
+
 // ---- description, which n8n versions treat differently
 
 test('2.14 refuses description on create and update', async () => {
@@ -378,25 +482,26 @@ test('update merges the sent settings into the saved ones, then drops those at t
     const a = await create(n8n, wf('A', { settings: { timezone: 'Europe/Paris', saveManualExecutions: true, executionTimeout: 60 } }));
     const merged = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { settings: { executionOrder: 'v1' } }));
     assert.deepEqual(merged.body.settings, { timezone: 'Europe/Paris', saveManualExecutions: true, executionTimeout: 60, executionOrder: 'v1' }, v);
-    const defaults = {
-      errorWorkflow: 'DEFAULT', timezone: 'DEFAULT', saveDataErrorExecution: 'DEFAULT', saveDataSuccessExecution: 'DEFAULT',
-      saveManualExecutions: 'DEFAULT', saveExecutionProgress: 'DEFAULT', executionTimeout: -1, credentialResolverId: '',
-    };
+    // The API takes 'DEFAULT' only for errorWorkflow and timezone; a stored row can
+    // hold it for the others, and an empty credentialResolverId, so a test seeds them.
+    Object.assign(n8n.workflows.get(a.id).settings, {
+      saveDataErrorExecution: 'DEFAULT', saveDataSuccessExecution: 'DEFAULT', saveManualExecutions: 'DEFAULT',
+      saveExecutionProgress: 'DEFAULT', credentialResolverId: '',
+    });
+    const defaults = { errorWorkflow: 'DEFAULT', timezone: 'DEFAULT', executionTimeout: -1 };
     const cleared = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { settings: defaults }));
     assert.deepEqual(cleared.body.settings, { executionOrder: 'v1' }, v);
     assert.deepEqual(n8n.workflows.get(a.id).settings, { executionOrder: 'v1' }, v);
   }
 });
 
-test('redactCallerExecutions: true is a default 3.3 drops on update; 2.14 and 2.22 keep it', async () => {
-  for (const v of VERSIONS) {
-    const n8n = one(v);
-    const a = await create(n8n, wf('A'));
-    const on = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { settings: { redactCallerExecutions: true } }));
-    assert.deepEqual(on.body.settings, v === '3.3' ? {} : { redactCallerExecutions: true }, v);
-    const off = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { settings: { redactCallerExecutions: false } }));
-    assert.deepEqual(off.body.settings, { redactCallerExecutions: false }, v);
-  }
+test('redactCallerExecutions: true is a default 3.3 drops on update; false is kept', async () => {
+  const n8n = one('3.3');
+  const a = await create(n8n, wf('A'));
+  const on = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { settings: { redactCallerExecutions: true } }));
+  assert.deepEqual(on.body.settings, {});
+  const off = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { settings: { redactCallerExecutions: false } }));
+  assert.deepEqual(off.body.settings, { redactCallerExecutions: false });
 });
 
 test('create keeps the settings as sent, defaults included', async () => {
@@ -561,10 +666,13 @@ test('publish needs an enabled node that can start the workflow, on every versio
     'n8n-nodes-base.scheduleTrigger', 'n8n-nodes-base.executeWorkflowTrigger', 'n8n-nodes-base.errorTrigger',
     'n8n-nodes-base.webhook', 'n8n-nodes-base.wait', 'n8n-nodes-base.form', 'n8n-nodes-base.formTrigger',
     '@n8n/n8n-nodes-langchain.chatTrigger', '@n8n/n8n-nodes-langchain.mcpTrigger', 'n8n-nodes-base.githubTrigger',
+    'n8n-nodes-base.emailReadImap',
   ];
+  // Cron and Interval start runs on 2.x; 3.3 no longer has them, and skips a type it does not know.
+  const only2x = ['n8n-nodes-base.cron', 'n8n-nodes-base.interval'];
   for (const v of VERSIONS) {
     const n8n = one(v);
-    for (const nodes of refused) {
+    for (const nodes of [...refused, ...(v === '3.3' ? only2x.map((type) => [node('Old', type)]) : [])]) {
       const a = await create(n8n, wf('A', { nodes }));
       for (const verb of v === '3.3' ? ['activate', 'publish'] : ['activate']) {
         const r = await publish(n8n, a.id, verb);
@@ -573,7 +681,7 @@ test('publish needs an enabled node that can start the workflow, on every versio
       }
       assert.equal(n8n.workflows.get(a.id).activeVersionId, null);
     }
-    for (const type of accepted) {
+    for (const type of v === '3.3' ? accepted : [...accepted, ...only2x]) {
       const a = await create(n8n, wf('A', { nodes: [node('Start', type, { disabled: false })] }));
       assert.equal((await publish(n8n, a.id)).status, 200, `${v} ${type}`);
     }
@@ -830,7 +938,7 @@ test('3.3 checks only a changed reference to a fixed workflow: the stored value,
   await publish(n8n, e.id, 'unpublish');
   assert.equal((await setErrorWorkflow(n8n, a.id, e.id)).status, 200, 'the value already stored');
   assert.equal((await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { settings: { timezone: 'UTC' } }))).status, 200, 'left out');
-  for (const value of ['DEFAULT', '', '={{ $json.id }}', 5]) {
+  for (const value of ['DEFAULT', '', '={{ $json.id }}']) {
     assert.equal((await setErrorWorkflow(n8n, a.id, value)).status, 200, String(value));
   }
 });
