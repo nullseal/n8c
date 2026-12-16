@@ -99,17 +99,57 @@ test('resolveRefs: Call n8n Workflow Tool and Workflow Retriever IDs resolve in 
   assert.deepEqual(r.problems, []);
 });
 
-test('resolveRefs: Execute Workflow counts as an ID field only when its source is missing or database', () => {
+test('resolveRefs: workflowId is an ID field unless the source is a parameter, a local file or a URL', () => {
+  for (const type of [EXEC, TOOL, RETRIEVER]) {
+    const elsewhere = ['parameter', 'localFile', 'url'].map((source) => node(`From ${source}`, type, { source, workflowId: 'Unlisted00000099' }));
+    const r = resolveRefs(wf(elsewhere), STAGING);
+    // n8n ignores workflowId then, so a stale one is no problem.
+    assert.deepEqual(r.body.nodes.map((n: any) => n.parameters.workflowId), ['Unlisted00000099', 'Unlisted00000099', 'Unlisted00000099'], type);
+    assert.deepEqual([r.uses, r.problems], [[], []], type);
+    for (const source of [undefined, '', 'database', '={{ $json.source }}', 'other', null]) {
+      const byId = resolveRefs(wf([node('By ID', type, { source, workflowId: 'DefOrders0000001' })]), STAGING);
+      assert.equal(byId.body.nodes[0].parameters.workflowId, 'StgOrders0000001', `${type} ${source}`);
+      const unlisted = resolveRefs(wf([node('By ID', type, { source, workflowId: 'Unlisted00000099' })]), STAGING);
+      assert.deepEqual(unlisted.problems.map((p) => p.kind), ['unlisted-id'], `${type} ${source}`);
+    }
+  }
+});
+
+test('resolveRefs: only an enabled Execute Workflow node reading from the database blocks publishing', () => {
+  const blocks = (n: any) => resolveRefs(wf([n]), STAGING).uses.map((u) => u.blocksPublish);
+  assert.deepEqual(blocks(exec('Call', 'DefOrders0000001')), [true]);
+  for (const source of ['', 'database', null]) assert.deepEqual(blocks(exec('Call', 'DefOrders0000001', { source })), [true], String(source));
+  assert.deepEqual(blocks(exec('Call', 'DefOrders0000001', { source: '={{ $json.source }}' })), [false]);
+  assert.deepEqual(blocks({ ...exec('Call', 'DefOrders0000001'), disabled: 1 }), [false]);
+  assert.deepEqual(blocks(node('Tool', TOOL, { source: 'database', workflowId: 'DefOrders0000001' })), [false]);
+});
+
+test('resolveRefs: an expression that is a constant ID (= without {{) is an ID field, and keeps its =', () => {
   const body = wf([
-    exec('From JSON', 'Unlisted00000099', { source: 'parameter', workflowJson: '{}' }),
-    exec('From file', 'Unlisted00000099', { source: 'localFile' }),
-    exec('From database', 'DefOrders0000001', { source: 'database' }),
+    exec('Raw', '=DefOrders0000001'),
+    exec('Bare', '=billing'),
+    exec('Short', '=12'),
+    exec('Locator', { __rl: true, mode: 'id', value: '=DefAlerts0000003', cachedResultName: 'Alerts' }),
+    exec('Unlisted', '=Unlisted00000099'),
+    exec('Empty', '='),
   ]);
   const r = resolveRefs(body, STAGING);
-  assert.equal(r.body.nodes[0].parameters.workflowId, 'Unlisted00000099');
-  assert.equal(r.body.nodes[1].parameters.workflowId, 'Unlisted00000099');
-  assert.equal(r.body.nodes[2].parameters.workflowId, 'StgOrders0000001');
-  assert.deepEqual(r.problems, []);
+  assert.deepEqual(r.body.nodes.map((n: any) => n.parameters.workflowId), [
+    '=StgOrders0000001', '=StgBilling000002', '=StgLegacy0000004', { __rl: true, mode: 'id', value: '=StgAlerts0000003' }, '=Unlisted00000099', '=',
+  ]);
+  // n8n does not check an expression when publishing.
+  assert.deepEqual(r.uses.map((u) => [u.localId, u.path, u.blocksPublish]), [
+    ['orders', 'nodes[0].parameters.workflowId', false],
+    ['billing', 'nodes[1].parameters.workflowId', false],
+    ['legacy', 'nodes[2].parameters.workflowId', false],
+    ['alerts', 'nodes[3].parameters.workflowId.value', false],
+  ]);
+  assert.deepEqual(r.problems, [{ path: 'nodes[4].parameters.workflowId', node: 'Unlisted', kind: 'unlisted-id', ref: 'Unlisted00000099' }]);
+  // The default environment keeps its raw IDs; a bare localId resolves everywhere.
+  const dflt = resolveRefs(body, DEFAULT);
+  assert.deepEqual(dflt.body.nodes.map((n: any) => n.parameters.workflowId), body.nodes.map((n: any, i: number) => (i === 1 ? '=DefBilling000002' : n.parameters.workflowId)));
+  assert.deepEqual(dflt.problems, []);
+  assert.equal(resolveRefs(wf([exec('Token', '={{n8c:workflow:orders}}')]), FRESH).body.nodes[0].parameters.workflowId, '={{n8c:workflow:orders}}');
 });
 
 test('resolveRefs: settings.errorWorkflow resolves a token, a raw ID or a bare localId, and leaves DEFAULT alone', () => {
@@ -595,6 +635,11 @@ test('toTokens: raw IDs in ordinary text become tokens as whole words of 8 chara
     .replace('"DefBilling000002"', '"{{n8c:workflow:billing}}"')
     .replace('`DefAlerts0000003`', '`{{n8c:workflow:alerts}}`')
     .replace('/workflow/DefOrders0000001?', '/workflow/{{n8c:workflow:orders}}?') + "\nif (id === 12) return '12';");
+});
+
+test('toTokens: a constant ID written as an expression becomes a token after its =', () => {
+  const t = toTokens(wf([exec('Raw', '=DefOrders0000001'), exec('Short', '=12'), exec('Unknown', '=Unknown000000099')]), FROM_DEFAULT);
+  assert.deepEqual(t.nodes.map((n: any) => n.parameters.workflowId), ['={{n8c:workflow:orders}}', '={{n8c:workflow:legacy}}', '=Unknown000000099']);
 });
 
 test('toTokens: an expression in an ID field is converted as text, and tokens or broken tokens in text stay', () => {

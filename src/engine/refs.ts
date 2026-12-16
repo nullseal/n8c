@@ -31,6 +31,7 @@ const WORKFLOW_ID_NODES = new Set([EXECUTE_WORKFLOW, '@n8n/n8n-nodes-langchain.t
 // The n8n API node talks to whichever n8n its credential points to, so an ID in
 // it may belong to another instance entirely: never rewrite it.
 const N8N_API_NODE = 'n8n-nodes-base.n8n';
+const OTHER_SOURCES = new Set<unknown>(['parameter', 'localFile', 'url']);
 // Node keys that are identities, not references: n8n's own node id and webhook
 // path, and credential bindings (another piece maps those).
 const FIXED_NODE_KEYS = new Set(['id', 'webhookId', 'credentials']);
@@ -319,8 +320,10 @@ function walkNode(n: unknown, path: string, w: Walk): unknown {
   const name = typeof n.name === 'string' ? n.name : undefined;
   if (name !== undefined) w.names.set(path, name);
   // n8n checks, when publishing, that a sub-workflow an enabled Execute Workflow
-  // node calls by fixed ID is published.
-  const blocks = n.type === EXECUTE_WORKFLOW && n.disabled !== true;
+  // node calls by fixed ID from the database is published. It counts any source
+  // but a non-empty string other than "database" as the database.
+  const source = isRecord(n.parameters) ? n.parameters.source : undefined;
+  const blocks = n.type === EXECUTE_WORKFLOW && !n.disabled && !(typeof source === 'string' && source !== '' && source !== 'database');
   const out = Object.fromEntries(Object.entries(n).map(([k, x]) => {
     const p = childPath(path, k);
     if (FIXED_NODE_KEYS.has(k)) return [k, kept(x, p, w)];
@@ -338,10 +341,10 @@ function walkNode(n: unknown, path: string, w: Walk): unknown {
 }
 
 function walkParams(type: unknown, params: Record<string, unknown>, at: Site, w: Walk): Record<string, unknown> {
-  // Execute Workflow can also run a workflow given as JSON, a file or a URL;
-  // only "database" (the default) names a workflow by ID.
-  const hasIdField = WORKFLOW_ID_NODES.has(type as string)
-    && (type !== EXECUTE_WORKFLOW || params.source === undefined || params.source === 'database');
+  // These nodes can also run a workflow given as JSON, a file or a URL, and
+  // then ignore workflowId. Any other source, an expression included, may
+  // name a workflow by ID.
+  const hasIdField = WORKFLOW_ID_NODES.has(type as string) && !OTHER_SOURCES.has(params.source);
   return walkRecord(params, at, w, hasIdField ? { workflowId: (x, p) => idField(x, p, w) } : {});
 }
 
@@ -372,19 +375,39 @@ function walkSettings(s: Record<string, unknown>, path: string, w: Walk): Record
 
 // A string or a resource locator { __rl, mode, value, cachedResultName, cachedResultUrl }.
 function idField(x: unknown, at: Site, w: Walk): unknown {
-  if (isIdValue(x)) return keep(x, w.v.id(x, at).value);
-  if (isRecord(x) && isIdValue(x.value)) {
-    const r = w.v.id(x.value, { ...at, path: childPath(at.path, 'value') });
-    return Object.fromEntries(Object.entries(x).flatMap(([k, y]) => {
-      if (k === 'value') return [[k, keep(y, r.value)]];
-      // The cache only echoes the value, so it is not a reference of its own:
-      // kept as written, or dropped where it would show another environment.
-      if (k === 'cachedResultName' || k === 'cachedResultUrl') return r.dropCache ? [] : [[k, y]];
-      return [[k, walk(y, childPath(at.path, k), at.node, w)]];
-    }));
+  const direct = fixedId(x, at, w);
+  if (direct) return direct.value;
+  if (isRecord(x)) {
+    const r = fixedId(x.value, { ...at, path: childPath(at.path, 'value') }, w);
+    if (r) {
+      return Object.fromEntries(Object.entries(x).flatMap(([k, y]) => {
+        if (k === 'value') return [[k, r.value]];
+        // The cache only echoes the value, so it is not a reference of its own:
+        // kept as written, or dropped where it would show another environment.
+        if (k === 'cachedResultName' || k === 'cachedResultUrl') return r.dropCache ? [] : [[k, y]];
+        return [[k, walk(y, childPath(at.path, k), at.node, w)]];
+      }));
+    }
   }
   return walk(x, at.path, at.node, w);
 }
+
+// An ID field's value mapped, or undefined when it names no fixed workflow.
+function fixedId(x: unknown, at: Site, w: Walk): { value: unknown; dropCache: boolean } | undefined {
+  if (isIdValue(x)) {
+    const r = w.v.id(x, at);
+    return { value: keep(x, r.value), dropCache: r.dropCache };
+  }
+  // "=ID" is an expression whose value is that ID. n8n does not check an
+  // expression when publishing.
+  const id = constantId(x);
+  if (id === undefined) return undefined;
+  const r = w.v.id(id, { ...at, blocks: false });
+  return { value: `=${r.value}`, dropCache: r.dropCache };
+}
+
+const constantId = (v: unknown): string | undefined =>
+  (typeof v === 'string' && v.length > 1 && v.startsWith('=') && !v.includes('{{') ? v.slice(1) : undefined);
 
 // callerIds: "id1, id2,id3". Each entry is an ID field; the spacing around it stays.
 function idList(list: string, at: Site, w: Walk): string {
