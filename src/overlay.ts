@@ -4,17 +4,13 @@ import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { codeOnly } from './build/code-only.ts';
-import { WRITABLE_SETTINGS } from './entities/workflow.ts';
+import { WRITABLE_SETTINGS } from './layout.ts';
+import type { Vars, FileContext } from './vars.ts';
 
 // The per-environment overlay: n8c.overlay.<env>.ts next to n8c.config.json holds
 // everything that differs in one environment, so the shared files stay the same
 // for every environment. Its default export is evaluated with { env, vars } like
 // any other file, then applied to each body after its src/<unit> code is put in.
-
-// The same shapes as src/vars.ts, which owns them; declared here so this module
-// stands alone until the two are joined.
-export interface Vars { require(name: string): string; optional(name: string): string | undefined; }
-export interface FileContext { env: string; vars: Vars; }
 
 export interface EnvOverlay {
   exclude?: string[];
@@ -26,9 +22,15 @@ export interface EnvOverlay {
   // workflow localId → node name → patch. A patch's credentials map a credential
   // type to a credential localId, or to null to remove the node's binding for that type.
   nodes?: Record<string, Record<string, { parameters?: Record<string, unknown>; credentials?: Record<string, string | null> }>>;
+  // workflow localId → trigger node name → who may call it. With the key, every
+  // enabled webhook, form, chat or MCP trigger this environment deploys is listed:
+  // see checkTriggers.
+  triggers?: Record<string, Record<string, TriggerRule>>;
 }
+export type TriggerRule = 'signIn' | 'inactive' | 'open';
 
-const KEYS = ['exclude', 'active', 'settings', 'replace', 'forbid', 'credentials', 'nodes'];
+const KEYS = ['exclude', 'active', 'settings', 'replace', 'forbid', 'credentials', 'nodes', 'triggers'];
+const RULES: readonly TriggerRule[] = ['signIn', 'inactive', 'open'];
 const CREDENTIAL_KEYS = ['name', 'data'];
 const NODE_KEYS = ['parameters', 'credentials'];
 
@@ -360,6 +362,15 @@ function checkShape(value: unknown, file: string, hide: (key: string) => boolean
             if (id !== null) string(id, [...path, 'credentials', type], 'a credential localId (a string), or null to remove the binding');
           }
         }
+      }
+    }
+  }
+  if ('triggers' in o) {
+    for (const [wf, byName] of Object.entries(object(o.triggers, ['triggers']))) {
+      for (const [node, rule] of Object.entries(object(byName, ['triggers', wf]))) {
+        if (RULES.includes(rule)) continue;
+        const after = typeof rule !== 'string' ? `, got ${typeOf(rule)}` : hide(rule) ? '' : ` — did you mean "${nearest(rule, RULES)}"?`;
+        fail(`${where(['triggers', wf, node])} must be "signIn", "inactive" or "open"${after}`);
       }
     }
   }
@@ -720,6 +731,135 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
       }
     }
   }
+  return problems;
+}
+
+// ---- triggers ------------------------------------------------------------------
+
+// The triggers that answer calls from outside n8n, and the sign-in each accepts at
+// n8n 2.49.0 (n8n-nodes-base and @n8n/n8n-nodes-langchain), by typeVersion: an
+// `authentication` value → the credential type it needs, or null for one that signs
+// in with an n8n account and needs none. 'none', the default, signs nobody in, and
+// n8n runs any value it does not know as no sign-in at all: a value missing here is
+// an error, never a pass.
+interface TriggerKind {
+  label: string;
+  versions: Array<{ versions: number[]; auth: Record<string, string | null> }>;
+  // The chat trigger answers outside the editor only when public is true (false is
+  // its default); then, and only then, its authentication applies.
+  public?: true;
+}
+const TRIGGERS: Record<string, TriggerKind> = {
+  'n8n-nodes-base.webhook': { label: 'webhook', versions: [
+    { versions: [1, 1.1, 2, 2.1, 2.2], auth: { basicAuth: 'httpBasicAuth', headerAuth: 'httpHeaderAuth', jwtAuth: 'jwtAuth', n8nOAuth2: null } },
+  ] },
+  'n8n-nodes-base.formTrigger': { label: 'form trigger', versions: [
+    { versions: [1], auth: {} }, // no authentication parameter: anyone with the address
+    { versions: [2, 2.1, 2.2, 2.3, 2.4, 2.5], auth: { basicAuth: 'httpBasicAuth' } },
+    { versions: [2.6], auth: { basicAuth: 'httpBasicAuth', n8nUserAuth: null } },
+  ] },
+  '@n8n/n8n-nodes-langchain.chatTrigger': { label: 'chat trigger', public: true, versions: [
+    { versions: [1, 1.1, 1.2, 1.3, 1.4, 1.5], auth: { basicAuth: 'httpBasicAuth', n8nUserAuth: null } },
+  ] },
+  '@n8n/n8n-nodes-langchain.mcpTrigger': { label: 'MCP trigger', versions: [
+    // n8nOAuth2 is hidden below 2: n8n drops it from the node, which is then open.
+    { versions: [1, 1.1], auth: { bearerAuth: 'httpBearerAuth', headerAuth: 'httpHeaderAuth' } },
+    { versions: [2, 2.1], auth: { bearerAuth: 'httpBearerAuth', headerAuth: 'httpHeaderAuth', n8nOAuth2: null } },
+  ] },
+};
+
+function nodeList(body: unknown): Record<string, any>[] {
+  const nodes: unknown[] = isPlainObject(body) && Array.isArray(body.nodes) ? body.nodes : [];
+  return nodes.filter((n): n is Record<string, any> => isPlainObject(n) && typeof n.name === 'string');
+}
+
+// Why a node listed as signIn may not sign its callers in, or undefined when it does.
+function signInProblem(kind: TriggerKind, node: Record<string, any>, wf: string, hide: (key: string) => boolean): string | undefined {
+  const q = (s: string): string => hide(s) ? '<hidden>' : `"${s}"`;
+  const name = `${kind.label} ${q(node.name)}`;
+  const next = 'or list it as inactive or open';
+  const tv = node.typeVersion;
+  const at_ = kind.versions.findIndex((v) => v.versions.includes(tv));
+  if (at_ < 0) return `${name} is typeVersion ${tv}, and n8c knows the sign-in of typeVersion ${list(kind.versions.flatMap((v) => v.versions).map(String))} only — ${next}`;
+  const { auth: ways } = kind.versions[at_];
+  const options = list(Object.keys(ways), 'or');
+  if (!options) return `${name} is typeVersion ${tv}, which has no sign-in — move it to typeVersion ${kind.versions[at_ + 1].versions[0]} or later in n8n, ${next}`;
+  const params = isPlainObject(node.parameters) ? node.parameters : {};
+  let notPublic = '';
+  if (kind.public) {
+    const pub = own(params, 'public');
+    // Not public: only the editor's test chat, which needs an n8n sign-in, reaches it.
+    if (pub === undefined || pub === false) return undefined;
+    if (pub !== true) return `${name} has public of type ${typeof pub}, so n8c cannot tell who reaches it — set public to true or false, ${next}`;
+    notPublic = ', or make it not public';
+  }
+  const given = own(params, 'authentication');
+  const auth = given ?? 'none';
+  if (typeof auth !== 'string') return `${name} has authentication of type ${typeof auth}, which n8c does not know — use ${options}, ${next}`;
+  if (auth.startsWith('=')) return `${name} has authentication set by an expression, so n8c cannot tell whether it signs in — give a fixed value, ${next}`;
+  if (auth === 'none') {
+    return `${name} has no sign-in: authentication is "none"${given === undefined ? ', the default' : ''} — set it to ${options} in ${at(['nodes', wf, node.name, 'parameters'], hide)}${notPublic}, ${next}`;
+  }
+  if (!Object.hasOwn(ways, auth)) return `${name} has authentication ${q(auth)}, which n8c does not know for typeVersion ${tv} — use ${options}, ${next}`;
+  const type = ways[auth];
+  if (type === null) return undefined;
+  const bound = own(node.credentials, type);
+  if (isPlainObject(bound) && typeof bound.id === 'string' && bound.id !== '') return undefined;
+  return `${name} signs in with ${auth}, which needs ${/^(http|[aeiou])/i.test(type) ? 'an' : 'a'} ${type} credential, and the node has none — bind one in ${at(['nodes', wf, node.name, 'credentials', type], hide)}`;
+}
+
+// With `triggers` in the overlay, who may call each webhook, form, chat and MCP
+// trigger: signIn (n8n asks for a sign-in), inactive (its workflow is not active, so
+// it answers nothing) or open (anyone with the address). Every enabled trigger of
+// a deployed workflow must be listed, so a new one is not left open by default.
+// `workflows`: each workflow this environment deploys (excluded ones left out),
+// localId → its body after the whole overlay, so a patch that adds a sign-in or
+// turns a workflow off counts. Every problem at once; the caller must stop on any.
+export function checkTriggers(overlay: EnvOverlay, tree: OverlayTree, workflows: Record<string, unknown>): string[] {
+  valid(overlay);
+  const rules = overlay.triggers;
+  if (!rules) return [];
+  const file = fileName(tree.env);
+  const problems: string[] = [];
+  const { values, source } = origin(overlay);
+  const hide = hider(values, source);
+  const say = (path: Seg[], msg: string): void => { problems.push(`${file}: ${at(path, hide)}: ${msg}`); };
+  const q = (s: string): string => hide(s) ? '<hidden>' : `"${s}"`;
+  const hint = (name: string, candidates: readonly string[], otherwise: string): string =>
+    hide(name) ? ` — ${otherwise}` : nearHint(name, candidates, otherwise);
+  const ids = tree.ids.workflows ?? [];
+  const excluded = new Set(overlay.exclude ?? []);
+
+  const unlisted = (wf: string): void => {
+    for (const node of nodeList(own(workflows, wf))) {
+      const kind: TriggerKind | undefined = own(TRIGGERS, node.type);
+      if (!kind || node.disabled === true || own(own(rules, wf), node.name) !== undefined) continue;
+      say(['triggers', wf, node.name], `${kind.label} ${q(node.name)} in workflow ${q(wf)} is not listed — list it as signIn, inactive or open`);
+    }
+  };
+  for (const [wf, byName] of Object.entries(rules)) {
+    if (!ids.includes(wf)) { say(['triggers', wf], `there is no workflow ${q(wf)}${hint(wf, ids, "use a workflow's folder name")}`); continue; }
+    if (excluded.has(wf)) { say(['triggers', wf], `workflow ${q(wf)} is excluded, so it is not deployed — remove one of the two`); continue; }
+    const body = own(workflows, wf);
+    const nodes = nodeList(body);
+    for (const [name, rule] of Object.entries(byName)) {
+      const path = ['triggers', wf, name];
+      const hits = nodes.filter((n) => n.name === name);
+      if (!hits.length) { say(path, `workflow ${q(wf)} has no node ${q(name)}${hint(name, nodes.map((n) => n.name), 'use the name n8n shows on the node')}`); continue; }
+      if (hits.length > 1) { say(path, `workflow ${q(wf)} has ${hits.length} nodes named ${q(name)} — rename one, so the rule has a single target`); continue; }
+      const [node] = hits;
+      const kind: TriggerKind | undefined = own(TRIGGERS, node.type);
+      if (!kind) { say(path, `node ${q(name)} is a ${String(node.type)}, not a webhook, form, chat or MCP trigger — remove it from triggers`); continue; }
+      if (node.disabled === true) continue; // answers nothing while disabled
+      if (rule === 'inactive' && own(body, 'active') === true) {
+        say(path, `workflow ${q(wf)} is active, and ${q(name)} is listed as inactive — set active: { ${q(wf)}: false } in the overlay, or list the trigger as signIn or open`);
+      }
+      const problem = rule === 'signIn' ? signInProblem(kind, node, wf, hide) : undefined;
+      if (problem) say(path, problem);
+    }
+    unlisted(wf);
+  }
+  for (const wf of Object.keys(workflows)) if (!Object.hasOwn(rules, wf)) unlisted(wf);
   return problems;
 }
 

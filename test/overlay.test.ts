@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { overlayPath, loadOverlay, importUrl, isExcluded, applyOverlay, checkOverlay, nodesOf, findForbidden } from '../src/overlay.ts';
+import { overlayPath, loadOverlay, importUrl, isExcluded, applyOverlay, checkOverlay, checkTriggers, nodesOf, findForbidden } from '../src/overlay.ts';
 
 // A stand-in for src/vars.ts: require() throws without the value, like the real one.
 function ctx(env = 'prod', values: Record<string, string> = {}) {
@@ -131,6 +131,7 @@ test('loadOverlay: an overlay using every key loads as written', async () => {
   forbid: ['old.example.com'],
   credentials: { mongo: { name: 'MongoDB prod', data: { connectionString: vars.require('MONGODB_URI') } } },
   nodes: { 'wf-1': { 'Call API': { parameters: { url: vars.require('API_URL') }, credentials: { httpHeaderAuth: 'api-prod' } } } },
+  triggers: { 'wf-1': { Hook: 'signIn', Form: 'inactive', Chat: 'open' } },
 });
 `;
   await withOverlay(src, async (cwd) => {
@@ -143,6 +144,7 @@ test('loadOverlay: an overlay using every key loads as written', async () => {
       forbid: ['old.example.com'],
       credentials: { mongo: { name: 'MongoDB prod', data: { connectionString: 'mongodb://db.example.com/app' } } },
       nodes: { 'wf-1': { 'Call API': { parameters: { url: 'https://api.example.com' }, credentials: { httpHeaderAuth: 'api-prod' } } } },
+      triggers: { 'wf-1': { Hook: 'signIn', Form: 'inactive', Chat: 'open' } },
     });
   });
 });
@@ -335,6 +337,10 @@ test('loadOverlay: each key must have its documented shape', async () => {
     ["{ nodes: { w1: { A: 'x' } } }", /nodes\.w1\.A must be an object, got string/],
     ['{ nodes: { w1: { A: { parameters: [] } } } }', /nodes\.w1\.A\.parameters must be an object, got an array/],
     ['{ nodes: { w1: { A: { credentials: { httpHeaderAuth: 2 } } } } }', /nodes\.w1\.A\.credentials\.httpHeaderAuth must be a credential localId \(a string\), or null to remove the binding, got number/],
+    ['{ triggers: [] }', /triggers must be an object, got an array/],
+    ["{ triggers: { w1: 'open' } }", /triggers\.w1 must be an object, got string/],
+    ['{ triggers: { w1: { Hook: true } } }', /triggers\.w1\.Hook must be "signIn", "inactive" or "open", got boolean$/],
+    ["{ triggers: { w1: { Hook: 'signin' } } }", /triggers\.w1\.Hook must be "signIn", "inactive" or "open" — did you mean "signIn"\?$/],
   ];
   for (const [value, re] of cases) {
     await withOverlay(`export default ${value};\n`, async (cwd) => {
@@ -1392,4 +1398,155 @@ test('checkOverlay: a localId made from a variable is not printed, whatever its 
     ]);
     for (const p of problems) for (const v of Object.values(values)) assert.ok(!p.includes(`"${v}"`) && !p.includes(` ${v} `), p);
   });
+});
+
+// ---- checkTriggers -------------------------------------------------------------
+
+const WEBHOOK = 'n8n-nodes-base.webhook';
+const FORM = 'n8n-nodes-base.formTrigger';
+const CHAT = '@n8n/n8n-nodes-langchain.chatTrigger';
+const MCP = '@n8n/n8n-nodes-langchain.mcpTrigger';
+
+function trigger(name: string, type: string, typeVersion: number, parameters: Record<string, unknown> = {}, credentials?: Record<string, unknown>): any {
+  return { name, type, typeVersion, parameters, ...(credentials ? { credentials } : {}) };
+}
+// Bodies after the overlay, one per workflow this environment deploys.
+function deployed(nodes: Record<string, any[]>, active: Record<string, boolean> = {}): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(nodes).map(([id, n]) => [id, { name: id, active: active[id] ?? false, nodes: n, connections: {} }]));
+}
+const triggerTree = (ids: string[]) => tree({ ids: { workflows: ids, credentials: ['basic'], prompts: [], promptContents: [] } });
+const PFX = 'n8c.overlay.prod.ts: ';
+
+test('checkTriggers: without a triggers key nothing is checked', () => {
+  const wfs = deployed({ hooks: [trigger('Hook', WEBHOOK, 2), trigger('Form', FORM, 1)] }, { hooks: true });
+  assert.deepEqual(checkTriggers({}, triggerTree(['hooks']), wfs), []);
+});
+
+test('checkTriggers: with the key, even empty, every enabled trigger of a deployed workflow must be listed', () => {
+  const wfs = deployed({
+    hooks: [trigger('Hook', WEBHOOK, 2), trigger('Form', FORM, 2.6), trigger('Chat', CHAT, 1.5), trigger('MCP', MCP, 2.1),
+      { ...trigger('Old hook', WEBHOOK, 2), disabled: true }, trigger('Schedule', 'n8n-nodes-base.scheduleTrigger', 1.2), trigger('Wait', 'n8n-nodes-base.wait', 1.1)],
+  });
+  assert.deepEqual(checkTriggers({ triggers: {} }, triggerTree(['hooks', 'dev']), wfs), [
+    PFX + 'triggers.hooks.Hook: webhook "Hook" in workflow "hooks" is not listed — list it as signIn, inactive or open',
+    PFX + 'triggers.hooks.Form: form trigger "Form" in workflow "hooks" is not listed — list it as signIn, inactive or open',
+    PFX + 'triggers.hooks.Chat: chat trigger "Chat" in workflow "hooks" is not listed — list it as signIn, inactive or open',
+    PFX + 'triggers.hooks.MCP: MCP trigger "MCP" in workflow "hooks" is not listed — list it as signIn, inactive or open',
+  ]);
+  // An excluded workflow is not deployed, so it is not passed in, and its triggers need no entry.
+  assert.deepEqual(checkTriggers({ exclude: ['hooks'], triggers: {} }, triggerTree(['hooks']), {}), []);
+});
+
+test('checkTriggers: a listed workflow or node that does not exist, is excluded, or is not such a trigger', () => {
+  const wfs = deployed({ hooks: [trigger('Hook', WEBHOOK, 2), trigger('Set', 'n8n-nodes-base.set', 3.4), trigger('Twin', WEBHOOK, 2), trigger('Twin', WEBHOOK, 2)] });
+  const problems = checkTriggers({
+    exclude: ['dev'],
+    triggers: { hoks: { Hook: 'open' }, dev: { Hook: 'open' }, hooks: { Hook: 'open', Hok: 'open', Set: 'open', Twin: 'open' } },
+  }, triggerTree(['hooks', 'dev']), wfs);
+  assert.deepEqual(problems, [
+    PFX + 'triggers.hoks: there is no workflow "hoks" — did you mean "hooks"?',
+    PFX + 'triggers.dev: workflow "dev" is excluded, so it is not deployed — remove one of the two',
+    PFX + 'triggers.hooks.Hok: workflow "hooks" has no node "Hok" — did you mean "Hook"?',
+    PFX + 'triggers.hooks.Set: node "Set" is a n8n-nodes-base.set, not a webhook, form, chat or MCP trigger — remove it from triggers',
+    PFX + 'triggers.hooks.Twin: workflow "hooks" has 2 nodes named "Twin" — rename one, so the rule has a single target',
+  ]);
+});
+
+test('checkTriggers: open asks nothing; inactive asks that the workflow is not active', () => {
+  const nodes = { a: [trigger('Hook', WEBHOOK, 2)], b: [trigger('Form', FORM, 2.6)], c: [trigger('Chat', CHAT, 1.5)], d: [trigger('MCP', MCP, 2.1)] };
+  const all = (rule: 'open' | 'inactive') => ({ triggers: { a: { Hook: rule }, b: { Form: rule }, c: { Chat: rule }, d: { MCP: rule } } });
+  const ids = triggerTree(['a', 'b', 'c', 'd']);
+  const active = { a: true, b: true, c: true, d: true };
+  assert.deepEqual(checkTriggers(all('open'), ids, deployed(nodes, active)), []);
+  assert.deepEqual(checkTriggers(all('inactive'), ids, deployed(nodes)), []);
+  assert.deepEqual(checkTriggers(all('inactive'), ids, deployed(nodes, active)), ['a Hook', 'b Form', 'c Chat', 'd MCP'].map((s) => {
+    const [wf, node] = s.split(' ');
+    return PFX + `triggers.${wf}.${node}: workflow "${wf}" is active, and "${node}" is listed as inactive — set active: { "${wf}": false } in the overlay, or list the trigger as signIn or open`;
+  }));
+});
+
+// [typeVersion, parameters, credentials, problem after the node's path, or null when it signs in]
+type Case = [number, Record<string, unknown>, Record<string, unknown> | undefined, string | null];
+const BASIC = { httpBasicAuth: { id: 'basic', name: 'Basic' } };
+
+function signInCases(type: string, cases: Case[]): void {
+  cases.forEach(([version, parameters, credentials, problem], i) => {
+    const wfs = deployed({ wf: [trigger('T', type, version, parameters, credentials)] });
+    const got = checkTriggers({ triggers: { wf: { T: 'signIn' } } }, triggerTree(['wf']), wfs);
+    assert.deepEqual(got, problem === null ? [] : [PFX + 'triggers.wf.T: ' + problem], `${type} case ${i}`);
+  });
+}
+
+const NEXT = 'or list it as inactive or open';
+
+test('checkTriggers: signIn on a webhook', () => {
+  signInCases(WEBHOOK, [
+    [2, {}, undefined, `webhook "T" has no sign-in: authentication is "none", the default — set it to basicAuth, headerAuth, jwtAuth or n8nOAuth2 in nodes.wf.T.parameters, ${NEXT}`],
+    [1, { authentication: 'none' }, undefined, `webhook "T" has no sign-in: authentication is "none" — set it to basicAuth, headerAuth, jwtAuth or n8nOAuth2 in nodes.wf.T.parameters, ${NEXT}`],
+    [2.2, { authentication: 'basicAuth' }, BASIC, null],
+    [1.1, { authentication: 'headerAuth' }, { httpHeaderAuth: { id: 'h' } }, null],
+    [2.1, { authentication: 'jwtAuth' }, { jwtAuth: { id: 'j' } }, null],
+    [2, { authentication: 'n8nOAuth2' }, undefined, null],
+    [2, { authentication: 'basicAuth' }, undefined, `webhook "T" signs in with basicAuth, which needs an httpBasicAuth credential, and the node has none — bind one in nodes.wf.T.credentials.httpBasicAuth`],
+    [2, { authentication: 'headerAuth' }, BASIC, `webhook "T" signs in with headerAuth, which needs an httpHeaderAuth credential, and the node has none — bind one in nodes.wf.T.credentials.httpHeaderAuth`],
+    [2, { authentication: 'basicAuth' }, { httpBasicAuth: { id: '' } }, `webhook "T" signs in with basicAuth, which needs an httpBasicAuth credential, and the node has none — bind one in nodes.wf.T.credentials.httpBasicAuth`],
+    [2, { authentication: 'digestAuth' }, undefined, `webhook "T" has authentication "digestAuth", which n8c does not know for typeVersion 2 — use basicAuth, headerAuth, jwtAuth or n8nOAuth2, ${NEXT}`],
+    [2, { authentication: "={{ 'basicAuth' }}" }, BASIC, `webhook "T" has authentication set by an expression, so n8c cannot tell whether it signs in — give a fixed value, ${NEXT}`],
+    [2, { authentication: 7 }, undefined, `webhook "T" has authentication of type number, which n8c does not know — use basicAuth, headerAuth, jwtAuth or n8nOAuth2, ${NEXT}`],
+    [3, { authentication: 'basicAuth' }, BASIC, `webhook "T" is typeVersion 3, and n8c knows the sign-in of typeVersion 1, 1.1, 2, 2.1 and 2.2 only — ${NEXT}`],
+  ]);
+});
+
+test('checkTriggers: signIn on a form trigger', () => {
+  signInCases(FORM, [
+    [1, {}, undefined, `form trigger "T" is typeVersion 1, which has no sign-in — move it to typeVersion 2 or later in n8n, ${NEXT}`],
+    [2, {}, undefined, `form trigger "T" has no sign-in: authentication is "none", the default — set it to basicAuth in nodes.wf.T.parameters, ${NEXT}`],
+    [2.5, { authentication: 'basicAuth' }, BASIC, null],
+    [2.5, { authentication: 'n8nUserAuth' }, undefined, `form trigger "T" has authentication "n8nUserAuth", which n8c does not know for typeVersion 2.5 — use basicAuth, ${NEXT}`],
+    [2.6, { authentication: 'n8nUserAuth' }, undefined, null],
+    [2.6, { authentication: 'basicAuth' }, undefined, `form trigger "T" signs in with basicAuth, which needs an httpBasicAuth credential, and the node has none — bind one in nodes.wf.T.credentials.httpBasicAuth`],
+    [2.6, {}, undefined, `form trigger "T" has no sign-in: authentication is "none", the default — set it to basicAuth or n8nUserAuth in nodes.wf.T.parameters, ${NEXT}`],
+    [2.7, {}, undefined, `form trigger "T" is typeVersion 2.7, and n8c knows the sign-in of typeVersion 1, 2, 2.1, 2.2, 2.3, 2.4, 2.5 and 2.6 only — ${NEXT}`],
+  ]);
+});
+
+test('checkTriggers: signIn on a chat trigger: not public, or public with a sign-in', () => {
+  signInCases(CHAT, [
+    [1.5, {}, undefined, null],
+    [1, { public: false, authentication: 'none' }, undefined, null],
+    [1.5, { public: true }, undefined, `chat trigger "T" has no sign-in: authentication is "none", the default — set it to basicAuth or n8nUserAuth in nodes.wf.T.parameters, or make it not public, ${NEXT}`],
+    [1.3, { public: true, authentication: 'basicAuth' }, BASIC, null],
+    [1.4, { public: true, authentication: 'n8nUserAuth' }, undefined, null],
+    [1.1, { public: true, authentication: 'basicAuth' }, undefined, `chat trigger "T" signs in with basicAuth, which needs an httpBasicAuth credential, and the node has none — bind one in nodes.wf.T.credentials.httpBasicAuth`],
+    [1.2, { public: 'yes' }, undefined, `chat trigger "T" has public of type string, so n8c cannot tell who reaches it — set public to true or false, ${NEXT}`],
+    [1.6, {}, undefined, `chat trigger "T" is typeVersion 1.6, and n8c knows the sign-in of typeVersion 1, 1.1, 1.2, 1.3, 1.4 and 1.5 only — ${NEXT}`],
+  ]);
+});
+
+test('checkTriggers: signIn on an MCP trigger', () => {
+  signInCases(MCP, [
+    [1, {}, undefined, `MCP trigger "T" has no sign-in: authentication is "none", the default — set it to bearerAuth or headerAuth in nodes.wf.T.parameters, ${NEXT}`],
+    [1, { authentication: 'bearerAuth' }, { httpBearerAuth: { id: 'b' } }, null],
+    [1.1, { authentication: 'headerAuth' }, { httpHeaderAuth: { id: 'h' } }, null],
+    [1.1, { authentication: 'n8nOAuth2' }, undefined, `MCP trigger "T" has authentication "n8nOAuth2", which n8c does not know for typeVersion 1.1 — use bearerAuth or headerAuth, ${NEXT}`],
+    [2, { authentication: 'n8nOAuth2' }, undefined, null],
+    [2.1, { authentication: 'bearerAuth' }, undefined, `MCP trigger "T" signs in with bearerAuth, which needs an httpBearerAuth credential, and the node has none — bind one in nodes.wf.T.credentials.httpBearerAuth`],
+    [2.1, {}, undefined, `MCP trigger "T" has no sign-in: authentication is "none", the default — set it to bearerAuth, headerAuth or n8nOAuth2 in nodes.wf.T.parameters, ${NEXT}`],
+  ]);
+});
+
+test('checkTriggers: a disabled trigger may be listed, and its rule is not checked', () => {
+  const wfs = deployed({ wf: [{ ...trigger('T', WEBHOOK, 2), disabled: true }] }, { wf: true });
+  assert.deepEqual(checkTriggers({ triggers: { wf: { T: 'signIn' } } }, triggerTree(['wf']), wfs), []);
+  assert.deepEqual(checkTriggers({ triggers: { wf: { T: 'inactive' } } }, triggerTree(['wf']), wfs), []);
+});
+
+test('checkTriggers: every problem at once, and a node name the shared files hold in an own-key lookup', () => {
+  const wfs = deployed({ a: [trigger('constructor', WEBHOOK, 2), trigger('Open', WEBHOOK, 2)], b: [trigger('Form', FORM, 1)] }, { a: true });
+  const problems = checkTriggers({ triggers: { a: { constructor: 'inactive' }, b: { Form: 'signIn' } } }, triggerTree(['a', 'b']), wfs);
+  assert.deepEqual(problems, [
+    PFX + 'triggers.a.constructor: workflow "a" is active, and "constructor" is listed as inactive — set active: { "a": false } in the overlay, or list the trigger as signIn or open',
+    PFX + 'triggers.a.Open: webhook "Open" in workflow "a" is not listed — list it as signIn, inactive or open',
+    PFX + `triggers.b.Form: form trigger "Form" is typeVersion 1, which has no sign-in — move it to typeVersion 2 or later in n8n, ${NEXT}`,
+  ]);
 });
