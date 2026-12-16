@@ -246,6 +246,7 @@ test('init stops on a config file that is not valid JSON, instead of setting up 
 // n8n: undefined = succeeds, a pattern = the command's own error, met only after the
 // env check passed and the database was opened.
 const COMMANDS: { args: string[]; outcome?: RegExp }[] = [
+  { args: ['apply', '--force'] },
   { args: ['list'] },
   { args: ['pull', '-y'] },
   { args: ['types'] },
@@ -277,5 +278,27 @@ for (const { args, outcome } of COMMANDS) {
     process.env.SQLITE_PATH = 'staging.sqlite';
     await assert.rejects(runCli(['-e', 'prod', ...args]), /SQLITE_PATH is set in the shell and in \.env\.prod, with different values/);
     assert.ok(!existsSync(join(cwd, 'staging.sqlite')), 'the shell\'s database was opened');
+  });
+}
+
+// --allow-shell-env reaches every one of them: under -e it is what lets a command run
+// without its env file, on the shell's values (CI).
+for (const { args, outcome } of COMMANDS) {
+  const name = args.slice(0, args[0] === 'db' ? 2 : 1).join(' ');
+  test(`--allow-shell-env on ${name}: -e runs without its env file, on the shell's database`, async (t) => {
+    quiet(t);
+    const n8n = await echoingN8n();
+    t.after(() => n8n.close());
+    write('n8c.config.json', '{}');
+    write('backup.json', '{}');
+    process.env.SQLITE_PATH = join(cwd, 'ci.sqlite');
+    process.env.N8N_BASE = `http://127.0.0.1:${n8n.port}`;
+    process.env.N8N_API_KEY = 'k';
+
+    await assert.rejects(runCli(['-e', 'ci', ...args]), /-e ci: env file \.env\.ci not found/);
+    await runCli(['-e', 'ci', '--allow-shell-env', 'init']);
+    const run = runCli(['-e', 'ci', '--allow-shell-env', ...args]);
+    if (outcome) await assert.rejects(run, outcome); else await run;
+    assert.ok(!existsSync(join(cwd, 'n8c.sqlite')), 'the default database was opened');
   });
 }
