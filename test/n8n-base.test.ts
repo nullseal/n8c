@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { N8nClientBase } from '../src/n8n/base.ts';
+import { N8nClientV2 } from '../src/n8n/v2.ts';
+import { N8nClientV3 } from '../src/n8n/v3.ts';
+import { registerSecret, maskSecrets } from '../src/mask.ts';
+import { setDebug } from '../src/debug.ts';
 
 class TestClient extends N8nClientBase {
   async createWorkflow(body: unknown): Promise<{ id: string }> { return this.req('POST', '/api/v1/workflows', body); }
@@ -164,4 +168,87 @@ test('transferCredential PUTs destinationProjectId and resolves on 204', async (
   const client = new TestClient('https://n8n.test', 'K', (async (u: string, init: any) => { calls.push([init.method, u, JSON.parse(init.body)]); return fetchImpl(); }) as any);
   assert.equal(await client.transferCredential('9', 'DEST'), undefined);
   assert.deepEqual(calls, [['PUT', 'https://n8n.test/api/v1/credentials/9/transfer', { destinationProjectId: 'DEST' }]]);
+});
+
+// --- secrets in n8n's answers ------------------------------------------------------
+// n8n repeats what it was sent in some error messages. Each test uses values of its own:
+// the secret registry is process-wide.
+
+// A fake n8n that rejects every call with a 400 repeating the request body.
+function echoing() {
+  const fetchImpl = async (_u: string, init: any) => ({
+    ok: false, status: 400, text: async () => JSON.stringify({ message: `request/body is invalid: ${init.body}` }),
+  }) as any;
+  return fetchImpl as any;
+}
+
+function captureDebug(): { lines: string[]; stop: () => void } {
+  const lines: string[] = [];
+  const orig = console.error;
+  console.error = (...a: unknown[]) => { lines.push(a.join(' ')); };
+  setDebug(true);
+  return { lines, stop: () => { console.error = orig; setDebug(false); } };
+}
+
+for (const [label, Client] of [['v2', N8nClientV2], ['v3', N8nClientV3]] as const) {
+  test(`${label}: a credential create that n8n rejects with the secret in its answer shows it neither in the error nor in --debug`, async () => {
+    const secret = `base-create-${label}-s3cr3t"x`;
+    const client = new Client('https://n8n.example.com', 'KEY', echoing());
+    const dbg = captureDebug();
+    let message = '';
+    try {
+      await client.createCredential({ name: 'Qdrant', type: 'httpHeaderAuth', data: { name: 'Authorization', value: secret } })
+        .catch((e: any) => { message = e.message; e.status === 400 || assert.fail('status kept'); });
+    } finally { dbg.stop(); }
+    assert.match(message, /n8n POST \/api\/v1\/credentials -> 400/);
+    assert.match(message, /\*\*\*/, 'the echoed value is masked');
+    assert.ok(!message.includes('s3cr3t'), message);
+    assert.ok(dbg.lines.length > 0, 'debug printed something');
+    for (const l of dbg.lines) assert.ok(!l.includes('s3cr3t'), l);
+  });
+}
+
+test('a credential update registers its data the moment it is sent', async () => {
+  const client = new N8nClientV3('https://n8n.example.com', 'KEY', echoing());
+  await assert.rejects(client.updateCredential('7', { data: { password: 'base-update-pass', nested: ['base-update-list'] } }), (e: any) => {
+    assert.ok(!e.message.includes('base-update'), e.message);
+    return true;
+  });
+  assert.equal(maskSecrets('base-update-pass base-update-list'), '*** ***');
+});
+
+test('a workflow body is not registered: its names and parameters stay readable in errors', async () => {
+  const client = new N8nClientV3('https://n8n.example.com', 'KEY', echoing());
+  await assert.rejects(client.createWorkflow({ name: 'base-visible-workflow', nodes: [], connections: {}, settings: {} }), /base-visible-workflow/);
+});
+
+test('an error from fetch itself is masked in place, keeping its class', async () => {
+  registerSecret('base-fetch-pass');
+  const fetchImpl = async () => { throw new TypeError('Request cannot be constructed from a URL that includes credentials: https://u:base-fetch-pass@n8n.example.com/api/v1/workflows'); };
+  const client = new N8nClientV3('https://u:base-fetch-pass@n8n.example.com', 'KEY', fetchImpl as any);
+  await assert.rejects(client.listWorkflows(), (e: any) => {
+    assert.ok(e instanceof TypeError);
+    assert.equal(e.message, 'Request cannot be constructed from a URL that includes credentials: https://u:***@n8n.example.com/api/v1/workflows');
+    assert.ok(!String(e.stack).includes('base-fetch-pass'), 'the stack repeats the message');
+    return true;
+  });
+});
+
+test('something thrown that is not an Error becomes a masked Error', async () => {
+  registerSecret('base-thrown-string');
+  const fetchImpl = async () => { throw 'gave up on base-thrown-string'; }; // eslint-disable-line no-throw-literal
+  const client = new N8nClientV3('https://n8n.example.com', 'KEY', fetchImpl as any);
+  await assert.rejects(client.listWorkflows(), (e: any) => e instanceof Error && e.message === 'gave up on ***');
+});
+
+test('a success answer n8n could not have meant as JSON is masked in the parse error', async () => {
+  // V8 quotes the first 10 characters of the text: the secret must fit in them.
+  registerSecret('bjs1x');
+  const fetchImpl = async () => new Response('bjs1x', { status: 200 });
+  const client = new N8nClientV3('https://n8n.example.com', 'KEY', fetchImpl as any);
+  await assert.rejects(client.listWorkflows(), (e: any) => {
+    assert.ok(e instanceof SyntaxError);
+    assert.ok(!e.message.includes('bjs1x'), e.message);
+    return true;
+  });
 });

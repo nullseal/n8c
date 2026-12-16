@@ -1,4 +1,12 @@
 import { debugRequest, debugResponse } from '../debug.ts';
+import { registerSecret, maskSecrets } from '../mask.ts';
+
+function masked(e: unknown): Error {
+  if (!(e instanceof Error)) return new Error(maskSecrets(String(e)));
+  e.message = maskSecrets(e.message);
+  e.stack = maskSecrets(String(e.stack)); // V8 copies the message into the stack
+  return e;
+}
 
 // How many GET /workflows/{id} listWorkflows({ descriptions: true }) runs at once.
 const DESCRIPTION_FETCHES = 8;
@@ -18,8 +26,19 @@ export abstract class N8nClientBase {
     this.projectId = projectId || undefined;
   }
 
+  // Every error leaving here is masked (see mask.ts): n8n repeats what it was sent in
+  // some error messages, fetch puts a URL's credentials in its own, and a JSON parse
+  // error quotes the text. Masked in place, so callers still read class, status and cause.
   protected async req(method: string, path: string, body?: unknown): Promise<any> {
-    debugRequest(method, path, body); // secrets are redacted in there, never printed
+    // A credential's secret values are registered the moment they are sent (create
+    // and update alike, whichever client version sends them).
+    if (path.startsWith('/api/v1/credentials')) registerSecret((body as any)?.data);
+    try { return await this.send(method, path, body); }
+    catch (e) { throw masked(e); }
+  }
+
+  private async send(method: string, path: string, body?: unknown): Promise<any> {
+    debugRequest(method, path, body); // secrets are redacted and masked in there, never printed
     const res = await this.fetchImpl(this.baseUrl + path, {
       method,
       headers: { 'X-N8N-API-KEY': this.apiKey, 'Content-Type': 'application/json', accept: 'application/json' },
