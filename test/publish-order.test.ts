@@ -33,13 +33,23 @@ test('publishOrder: ties between ready workflows are broken by ID', () => {
   assert.deepEqual(plan.order, ['b', 'm', 'z', 'a']);
 });
 
-// A fixed-seed shuffle, so a failure can be reproduced.
+// A fixed-seed generator (mulberry32), so a failure can be reproduced:
+// rand(n) is an integer in [0, n).
+function rng(seed: number): (n: number) => number {
+  let a = seed >>> 0;
+  return (n) => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), a | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) % n;
+  };
+}
+
 function shuffled<T>(items: T[], seed: number): T[] {
+  const rand = rng(seed);
   const out = [...items];
-  let s = seed;
   for (let i = out.length - 1; i > 0; i--) {
-    s = (s * 1103515245 + 12345) % 2147483648;
-    const j = s % (i + 1);
+    const j = rand(i + 1);
     [out[i], out[j]] = [out[j], out[i]];
   }
   return out;
@@ -113,13 +123,14 @@ test('publishOrder: separate circles are reported separately, in publish order',
 });
 
 test('publishOrder: a circle too large to search exhaustively still closes a ring with one edge', () => {
-  const ids = Array.from({ length: 20 }, (_, i) => `w${String(i).padStart(2, '0')}`);
-  const edges = ids.map((id, i) => e(id, ids[(i + 1) % ids.length]));
+  const ring = Array.from({ length: 20 }, (_, i) => `w${String(i).padStart(2, '0')}`);
+  const ids = [...ring, 'leaf'];
+  const edges = ring.map((id, i) => e(id, ring[(i + 1) % ring.length])).concat(e('w05', 'leaf'));
   const plan = publishOrder(ids, edges);
   assert.equal(plan.cycles.length, 1);
-  assert.deepEqual(plan.cycles[0].members, ids);
+  assert.deepEqual(plan.cycles[0].members, ring);
   assert.deepEqual(plan.cycles[0].closing, [e('w00', 'w01')]);
-  assert.deepEqual(plan.order, ['w00', ...ids.slice(1).reverse()]);
+  assert.deepEqual(plan.order, ['leaf', 'w00', ...ring.slice(1).reverse()]);
   assertPublishable(plan, ids, edges);
 });
 
@@ -149,8 +160,7 @@ function bruteForceMinimum(members: string[], edges: Edge[]): number {
 }
 
 test('publishOrder: on random small graphs each circle is closed by the fewest possible edges', () => {
-  let seed = 42;
-  const rand = (n: number): number => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 65536) % n; };
+  const rand = rng(42);
   let circles = 0;
   for (let round = 0; round < 150; round++) {
     const ids = Array.from({ length: 2 + rand(6) }, (_, i) => `w${i}`);
@@ -164,4 +174,61 @@ test('publishOrder: on random small graphs each circle is closed by the fewest p
     }
   }
   assert.ok(circles > 30, 'the random graphs did produce circles');
+});
+
+test('publishOrder: closing edges do not depend on edge order when a circle member also calls outside it', () => {
+  const ids = ['a', 'b', 'c', 'z'];
+  const back = [e('b', 'a'), e('c', 'a')];
+  const one = publishOrder(ids, [e('a', 'c'), e('a', 'z'), e('a', 'b'), ...back]);
+  const two = publishOrder(ids, [e('a', 'b'), e('a', 'z'), e('a', 'c'), ...back]);
+  assert.deepEqual(one, two);
+});
+
+// A ring of n workflows plus extra calls that all agree with one publish order,
+// so exactly one call (cut -> cut+1) has to be left out.
+function ringNeedingOneCut(n: number, cut: number, extra: number, seed: number): { ids: string[]; edges: Edge[] } {
+  const ids = Array.from({ length: n }, (_, i) => `w${String(i).padStart(2, '0')}`);
+  const order = [...Array.from({ length: cut + 1 }, (_, i) => cut - i), ...Array.from({ length: n - cut - 1 }, (_, i) => n - 1 - i)];
+  const pos = new Map(order.map((m, i) => [m, i]));
+  const edges = ids.map((id, i) => e(id, ids[(i + 1) % n]));
+  const rand = rng(seed);
+  while (edges.length < n + extra) {
+    const u = rand(n);
+    const v = rand(n);
+    if (pos.get(v)! < pos.get(u)!) edges.push(e(ids[u], ids[v]));
+  }
+  return { ids, edges };
+}
+
+test('publishOrder: a 13-workflow ring with extra calls is closed by one edge', () => {
+  const ids = Array.from({ length: 13 }, (_, i) => `w${String(i).padStart(2, '0')}`);
+  const edges = ids.map((id, i) => e(id, ids[(i + 1) % 13])).concat([e('w08', 'w10'), e('w12', 'w03'), e('w12', 'w10')]);
+  const plan = publishOrder(ids, edges);
+  assert.equal(plan.cycles[0].closing.length, 1);
+  assertPublishable(plan, ids, edges);
+});
+
+test('publishOrder: rings too large to search exhaustively are still closed by one edge when one is enough', () => {
+  for (let round = 0; round < 80; round++) {
+    const n = 17 + (round % 24);
+    const { ids, edges } = ringNeedingOneCut(n, (round * 7) % n, Math.floor(n / 2) + (round % 3) * Math.floor(n / 2), round + 1);
+    const plan = publishOrder(ids, edges);
+    assert.equal(plan.cycles.length, 1);
+    assert.equal(plan.cycles[0].closing.length, 1, `round ${round}: ${JSON.stringify(edges)}`);
+    assertPublishable(plan, ids, edges);
+  }
+});
+
+test('publishOrder: a 17-workflow circle gets the fewest closing edges an exhaustive search finds', () => {
+  // Found by search: the heuristic's best start alone cuts 7 calls; moving
+  // members afterwards reaches 6, the minimum (checked over all 2^17 states).
+  const calls = 'w00>w01 w01>w02 w02>w03 w03>w04 w04>w05 w05>w06 w06>w07 w07>w08 w08>w09 w09>w10 w10>w11 w11>w12 w12>w13 '
+    + 'w13>w14 w14>w15 w15>w16 w16>w00 w08>w16 w11>w04 w11>w02 w01>w12 w12>w09 w04>w12 w02>w05 w08>w05 w15>w03 w12>w02 '
+    + 'w16>w08 w10>w04 w09>w00 w06>w13 w11>w16 w16>w12 w03>w13 w00>w06 w10>w01 w16>w04 w03>w11 w05>w13 w14>w13 w00>w14';
+  const edges = calls.split(' ').map((c) => e(c.slice(0, 3), c.slice(4)));
+  const ids = Array.from({ length: 17 }, (_, i) => `w${String(i).padStart(2, '0')}`);
+  const plan = publishOrder(ids, edges);
+  assert.equal(plan.cycles.length, 1);
+  assert.equal(plan.cycles[0].closing.length, 6);
+  assertPublishable(plan, ids, edges);
 });
