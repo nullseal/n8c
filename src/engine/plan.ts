@@ -218,15 +218,16 @@ function refsOf(uses: RefUse[]): Refs | undefined {
 export async function planAgainstServer(store: Store, desc: EntityDescriptor, root: string, ctx: EntityContext, codeByNode: Record<string, string> = {}, tree?: Tree): Promise<PlanRow[]> {
   if (!ctx.n8n) throw new Error('--plan needs an n8n connection (set N8N_BASE + N8N_API_KEY)');
   if (!desc.pullFromServer) throw new Error(`--plan is not supported for ${desc.kind} (no server state to compare)`);
-  const entries = (tree ?? await readTree(root, ctx, codeByNode, [desc.kind])).entries[desc.kind];
+  const { entries, excluded } = tree ?? await readTree(root, ctx, codeByNode, [desc.kind]);
   const server = await desc.pullFromServer(ctx);
   const credDefs = await ctx.getDefinitions('credentials');
   const lastById = new Map((await store.getLive(desc.kind)).map((d) => [d.localId, d.body]));
   const serverByLocal = new Map(server.map((s: any) => [s.localId, s.body]));
   const archivedByLocal = new Map(server.map((s: any) => [s.localId, !!s.archived]));
-  const seen = new Set<string>();
+  // What the overlay excludes gets no row, whether or not n8n has it.
+  const seen = new Set<string>(excluded[desc.kind]);
   const rows: PlanRow[] = [];
-  for (const e of entries) {
+  for (const e of entries[desc.kind]) {
     seen.add(e.localId);
     const theirs = serverByLocal.get(e.localId);
     const last: any = lastById.get(e.localId);

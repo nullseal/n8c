@@ -165,20 +165,51 @@ test('a tree with raw IDs and no overlay plans as before: the same rows, checksu
   } finally { p.done(); }
 });
 
-test('an excluded workflow is not read, not compared, and is on n8n only as an orphan — or a delete with --destroy', async () => {
+test('what the overlay excludes is left out of the plan entirely, also with --destroy: workflows, credentials, prompts and prompt contents', async () => {
   const p = project();
+  const leaf = (dir: string, id: string) => {
+    p.write(join(p.root, dir, id, 'metadata.json'), JSON.stringify({ name: id }));
+    p.write(join(p.root, dir, id, 'apply.ts'), `export default { key: '${id}', content: 'text' };\n`);
+  };
+  // Every kind gets three entities, all deployed: one kept, one whose folder goes, one excluded.
+  const ids = (what: string) => [`wf-${what}`, `cred-${what}`, `prompt-${what}`, `content-${what}`] as const;
+  const dirs = ['workflows', 'credentials', 'prompts', 'prompt-contents'];
   try {
     const stg = environment('staging', 'Stg');
-    p.workflow('main', { name: 'Main', nodes: [node('Set')], connections: {} });
-    p.workflow('debug', { name: 'Debug', nodes: [node('Set')], connections: {} });
+    for (const what of ['kept', 'gone', 'excluded', 'archived']) {
+      const [wf, cred, prompt, content] = ids(what);
+      p.workflow(wf, { name: wf, nodes: [node('Set')], connections: {} });
+      p.credential(cred, { name: cred, type: 'httpHeaderAuth', data: { name: 'X-Api-Key', value: `${cred}-token` } });
+      leaf('prompts', prompt);
+      leaf('prompt-contents', content);
+    }
     await deploy(p.root, stg);
-    p.overlay('staging', "export default { exclude: ['debug'] };\n");
-    p.write(join(p.root, 'workflows', 'debug', 'apply.ts'), "throw new Error('excluded files are not evaluated');\n");
+    for (const [i, id] of ids('gone').entries()) rmSync(join(p.root, dirs[i], id), { recursive: true });
+    Object.assign(onServer(stg, 'wf-archived'), { isArchived: true });
+    const out = [...ids('excluded'), ...ids('archived')];
+    p.overlay('staging', `export default { exclude: ${JSON.stringify(out)} };\n`);
+    for (const [i, id] of ids('excluded').entries()) p.write(join(p.root, dirs[i], id, 'apply.ts'), "throw new Error('excluded files are not evaluated');\n");
+
+    const rows = (state: State) => state.resources.map((r) => [r.kind, r.localId, r.action]);
+    const kinds = ['workflows', 'credentials', 'prompts', 'promptContents'];
+    const order = ['prompts', 'promptContents', 'credentials', 'workflows'];
+    const expected = (what: string, action: string) => order.map((k) => [k, ids(what)[kinds.indexOf(k)], action]);
     const { state } = await plan(p.root, stg);
-    assert.deepEqual(state.resources.map((r) => [r.localId, r.action]), [['main', 'noop']]);
-    assert.deepEqual(state.orphans, [{ kind: 'workflows', localId: 'debug', name: 'Debug', archived: false }]);
+    assert.deepEqual(rows(state), expected('kept', 'noop'));
+    assert.deepEqual(state.orphans!.map((o) => [o.kind, o.localId]), expected('gone', '').map(([k, id]) => [k, id]), 'a folder that is gone is still reported');
     const destroy = (await plan(p.root, stg, { destroy: true })).state;
-    assert.deepEqual(destroy.resources.map((r) => [r.localId, r.action]), [['main', 'noop'], ['debug', 'delete']]);
+    assert.deepEqual(rows(destroy).sort(), [...expected('kept', 'noop'), ...expected('gone', 'delete')].sort(), 'and it alone is deleted');
+    assert.deepEqual(destroy.summary, { create: 0, update: 0, noop: 4, delete: 4 });
+    for (const s of [state, destroy]) {
+      const { resources, orphans, ignored } = s;
+      assert.doesNotMatch(JSON.stringify({ resources, orphans, ignored }), /excluded|wf-archived/, 'no row of any kind names them');
+    }
+    await applyFromState(stg.store, p.root, stg.ctx, destroy);
+    assert.deepEqual([...stg.fake.credentials.values()].map((c) => c.name).sort(), ['cred-archived', 'cred-excluded', 'cred-kept']);
+    assert.deepEqual([onServer(stg, 'wf-excluded').isArchived, !!onServer(stg, 'wf-archived'), onServer(stg, 'wf-gone').isArchived], [false, true, true]);
+    for (const [kind, i] of [['prompts', 2], ['promptContents', 3]] as const) {
+      assert.deepEqual((await stg.store.getLive(kind)).map((d) => d.localId).sort(), [ids('archived')[i], ids('excluded')[i], ids('kept')[i]]);
+    }
   } finally { p.done(); }
 });
 

@@ -185,10 +185,10 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
 
   const resources: Resource[] = [];
   // Entities that exist in the DB/on n8n but no longer have a file — i.e. you
-  // deleted the directory, or this environment's overlay excludes it. Deletes are
-  // only PLANNED with --destroy (the instance is shared); without it they're
-  // collected as `orphans` so the plan can still say they exist instead of
-  // silently ignoring them.
+  // deleted the directory. Deletes are only PLANNED with --destroy (the instance is
+  // shared); without it they're collected as `orphans` so the plan can still say
+  // they exist instead of silently ignoring them. What this environment's overlay
+  // excludes is neither: n8c leaves it as it is here, so the plan has no row for it.
   const orphans: Orphan[] = [];
   const ignored: Orphan[] = [];
 
@@ -205,9 +205,9 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
       const action: Action = !prev ? 'create' : same ? 'noop' : 'update';
       resources.push({ kind: dbKind, localId: d.localId, name: d.name, action, fromChecksum: prev?.checksum ?? null, toChecksum: d.checksum });
     }
-    const desiredIds = new Set(desired.map((d) => d.localId));
+    const known = new Set([...desired.map((d) => d.localId), ...tree.excluded[dbKind]]);
     for (const [localId, live] of liveById) {
-      if (desiredIds.has(localId)) continue;
+      if (known.has(localId)) continue;
       if (!opts.destroy) { orphans.push({ kind: dbKind, localId, name: live.name }); continue; }
       resources.push({ kind: dbKind, localId, name: live.name, action: 'delete', fromChecksum: live.checksum, toChecksum: null });
     }
@@ -262,9 +262,9 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
     }
     // A credential is "known" if it has a live doc OR an env mapping; either way,
     // no file means you deleted it.
-    const desiredIds = new Set(desired.map((d) => d.localId));
+    const known = new Set([...desired.map((d) => d.localId), ...tree.excluded.credentials]);
     for (const localId of new Set([...liveById.keys(), ...Object.keys(credDefs)])) {
-      if (desiredIds.has(localId)) continue;
+      if (known.has(localId)) continue;
       const name = liveById.get(localId)?.name ?? (credDefs[localId] as any)?.name ?? localId;
       if (!opts.destroy) { orphans.push({ kind: 'credentials', localId, name }); continue; }
       resources.push({ kind: 'credentials', localId, name, action: 'delete', fromChecksum: liveById.get(localId)?.checksum ?? null, toChecksum: null });
