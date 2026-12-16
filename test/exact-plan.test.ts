@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { removedFromFiles, prepareWorkflow } from '../src/entities/workflow.ts';
-import { computePlan, type State } from '../src/engine/state.ts';
+import { computePlan, desiredBundleChecksum, type State } from '../src/engine/state.ts';
 import { applyFromState } from '../src/engine/apply-state.ts';
 import { readTree } from '../src/engine/apply.ts';
 import { checksum } from '../src/checksum.ts';
@@ -210,6 +210,24 @@ test('what the overlay excludes is left out of the plan entirely, also with --de
     for (const [kind, i] of [['prompts', 2], ['promptContents', 3]] as const) {
       assert.deepEqual((await stg.store.getLive(kind)).map((d) => d.localId).sort(), [ids('archived')[i], ids('excluded')[i], ids('kept')[i]]);
     }
+  } finally { p.done(); }
+});
+
+test('excluding an entity after the plan makes the plan stale, so its saved delete is not run', async () => {
+  const p = project();
+  try {
+    const stg = environment('staging', 'Stg');
+    const debug = { name: 'Debug', nodes: [node('Set')], connections: {} };
+    p.workflow('debug', debug);
+    const before = await desiredBundleChecksum(p.root, stg.ctx);
+    await deploy(p.root, stg);
+    rmSync(join(p.root, 'workflows', 'debug'), { recursive: true });
+    const { state } = await plan(p.root, stg, { destroy: true });
+    assert.equal(row(state, 'workflows', 'debug').action, 'delete');
+    p.workflow('debug', debug);
+    assert.equal(await desiredBundleChecksum(p.root, stg.ctx), before, 'nothing excluded: the checksum is the documents\' alone');
+    p.overlay('staging', "export default { exclude: ['debug'] };\n");
+    assert.notEqual(await desiredBundleChecksum(p.root, stg.ctx), state.desiredChecksum);
   } finally { p.done(); }
 });
 

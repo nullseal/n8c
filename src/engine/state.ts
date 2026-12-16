@@ -97,7 +97,9 @@ export function readState(cwd: string, env: string): State {
 export { activeKinds };
 
 // Bundle checksum over ALL desired docs (every kind) — the staleness guard: apply
-// refuses to run if the files changed since plan.
+// refuses to run if the files changed since plan. What the overlay excludes counts
+// too: a plan made before may hold a delete for it. With nothing excluded the
+// checksum is the documents' alone, so saved plans without an overlay stay valid.
 // `tree`: every active kind, already read with the built units, so not read again.
 export async function desiredBundleChecksum(root: string, ctx: EntityContext, tree?: Tree): Promise<string> {
   const t = tree ?? await readTree(root, ctx, (await buildSources(dirname(root))).codeByNode, activeKinds(ctx));
@@ -105,6 +107,7 @@ export async function desiredBundleChecksum(root: string, ctx: EntityContext, tr
   for (const kind of activeKinds(ctx)) {
     const docs = await buildDocs(entityByKind[kind], root, ctx, {}, t);
     for (const d of docs) parts.push(`${kind}:${d.localId}:${d.checksum}`);
+    for (const localId of t.excluded[kind]) parts.push(`${kind}:${localId}:excluded`);
   }
   return checksum(parts.sort());
 }
