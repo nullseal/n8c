@@ -508,3 +508,90 @@ test('update of a published workflow whose check fails is 400, with the new cont
   assert.equal(row.activeVersionId, on.versionId, 'the previous version stays published');
   assert.equal(row.active, true);
 });
+
+// ---- Archive and delete
+
+test('archive is 405 on 2.14, whether or not the workflow exists', async () => {
+  const n8n = one('2.14');
+  const a = await create(n8n, wf('A'));
+  for (const id of [a.id, 'one0000000000999']) {
+    const r = await call(n8n, 'POST', `${W}/${id}/archive`);
+    assert.equal(r.status, 405, id);
+    assert.equal(r.body.message, 'POST method not allowed');
+  }
+  assert.equal(n8n.workflows.get(a.id).isArchived, false);
+});
+
+test('archive works from 2.22: the workflow is archived and unpublished', async () => {
+  for (const version of ['2.22', '3.3'] as const) {
+    const n8n = one(version);
+    const a = await create(n8n, wf('A'));
+    const on = (await publish(n8n, a.id)).body;
+    const r = await call(n8n, 'POST', `${W}/${a.id}/archive`);
+    assert.equal(r.status, 200, version);
+    assert.equal(r.body.isArchived, true);
+    assert.equal(r.body.activeVersionId, null);
+    assert.equal(r.body.active, false);
+    assert.notEqual(r.body.updatedAt, on.updatedAt);
+    assert.deepEqual(n8n.workflows.get(a.id), r.body);
+    assert.equal((await call(n8n, 'POST', `${W}/${a.id}/archive`)).status, 200, 'archiving again changes nothing and is not an error');
+    assertNotFound(await call(n8n, 'POST', `${W}/one0000000000999/archive`));
+  }
+});
+
+test('the list includes archived workflows, marked isArchived', async () => {
+  const n8n = one();
+  const a = await create(n8n, wf('A'));
+  await call(n8n, 'POST', `${W}/${a.id}/archive`);
+  assert.equal((await call(n8n, 'GET', W)).body.data[0].isArchived, true);
+});
+
+test('update of an archived workflow is 400 and changes nothing', async () => {
+  const n8n = one();
+  const a = await create(n8n, wf('A'));
+  const archived = (await call(n8n, 'POST', `${W}/${a.id}/archive`)).body;
+  const r = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A2'));
+  assert.equal(r.status, 400);
+  assert.match(r.body.message, /archived/);
+  assert.deepEqual(n8n.workflows.get(a.id), archived);
+});
+
+test('DELETE removes a workflow on every version, and is 404 when it is missing', async () => {
+  for (const version of ['2.14', '2.22', '3.3'] as const) {
+    const n8n = one(version);
+    const a = await create(n8n, wf('A'));
+    const r = await call(n8n, 'DELETE', `${W}/${a.id}`);
+    assert.equal(r.status, 200, version);
+    assert.equal(r.body.id, a.id);
+    assert.equal(n8n.workflows.size, 0);
+    assertNotFound(await call(n8n, 'GET', `${W}/${a.id}`));
+    assertNotFound(await call(n8n, 'DELETE', `${W}/${a.id}`));
+  }
+});
+
+test('the real V2 client archives from 2.22, and on 2.14 falls back to DELETE after the 405', async (t) => {
+  t.mock.method(console, 'error', () => {}); // the client's warning about the permanent delete
+  const v22 = one('2.22');
+  const a = await create(v22, wf('A'));
+  await new N8nClientV2(v22.base, 'KEY', v22.fetch).archiveWorkflow(a.id);
+  assert.equal(v22.workflows.get(a.id).isArchived, true);
+
+  const v14 = one('2.14');
+  const b = await create(v14, wf('B'));
+  await new N8nClientV2(v14.base, 'KEY', v14.fetch).archiveWorkflow(b.id);
+  assert.equal(v14.workflows.has(b.id), false);
+  assert.deepEqual(v14.calls.slice(1).map((c) => `${c.method} ${c.path}`), [`POST ${W}/${b.id}/archive`, `GET ${W}/${b.id}`, `DELETE ${W}/${b.id}`]);
+});
+
+test('updatedAt changes on every workflow write, even within one millisecond', async () => {
+  const n8n = one();
+  const seen = [(await create(n8n, wf('A'))).updatedAt];
+  const id = n8n.workflows.keys().next().value;
+  for (const [method, path, body] of [['PUT', `${W}/${id}`, wf('A2')], ['POST', `${W}/${id}/activate`], ['POST', `${W}/${id}/deactivate`], ['POST', `${W}/${id}/archive`]] as const) {
+    const r = await call(n8n, method, path, body);
+    assert.equal(r.status, 200, `${method} ${path}`);
+    seen.push(r.body.updatedAt);
+  }
+  assert.deepEqual([...seen].sort(), seen);
+  assert.equal(new Set(seen).size, seen.length);
+});

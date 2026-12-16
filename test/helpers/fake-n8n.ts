@@ -150,6 +150,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     const refused = checkWorkflowBody(body, false);
     if (refused) return refused;
     if (!row) return notFound();
+    if (row.isArchived) return badRequest('Cannot update an archived workflow.');
     Object.assign(row, {
       name: body.name, nodes: withWebhookIds(body.nodes), connections: body.connections, settings: body.settings,
       versionId: randomUUID(), updatedAt: now(),
@@ -185,6 +186,20 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
         const on = action === 'activate' || (rank >= 2 && action === 'publish');
         const off = action === 'deactivate' || (rank >= 2 && action === 'unpublish');
         if (on || off) return row ? setPublished(row, on) : notFound();
+        if (action === 'archive') {
+          // Before 2.15 the path matches GET /workflows/{id}/{versionId} instead, so
+          // n8n answers 405 whether or not the workflow exists.
+          if (rank < 1) return { status: 405, body: { message: 'POST method not allowed' } };
+          if (!row) return notFound();
+          // An archived workflow is never published.
+          Object.assign(row, { isArchived: true, activeVersionId: null, active: false, updatedAt: now() });
+          return ok(row);
+        }
+      }
+      if (!action && method === 'DELETE') {
+        if (!row) return notFound();
+        workflows.delete(id);
+        return ok(row);
       }
     }
     return noRule;
