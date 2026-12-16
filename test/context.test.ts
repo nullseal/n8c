@@ -309,3 +309,23 @@ test('the database address is registered before the store connects, so a connect
   await assert.rejects(buildContext(cwd, 'workflow'), /no server/);
   assert.equal(seen, 'failed for ***');
 });
+
+test('an address with a user name only is registered, with everything before the @', async () => {
+  config({});
+  process.env.N8N_BASE = 'https://ctx-user-token-77@n8n.example.com';
+  await ctxOf();
+  assert.equal(maskSecrets('GET https://ctx-user-token-77@n8n.example.com/api/v1/x'), 'GET ***/api/v1/x');
+  assert.equal(maskSecrets('as user ctx-user-token-77'), 'as user ***');
+});
+
+test('an address whose password holds an unencoded /, # or ? is registered whole, and up to its last @', async (t) => {
+  stubMongo(t);
+  config({ database: 'mongodb' });
+  process.env.MONGO_URI = 'mongodb://n8c:ctx/pa#ss?wd@db.example.com:27017/admin';
+  process.env.MONGO_DB = 'n8c';
+  // The driver refuses such an address; it was registered before, so its error is masked.
+  await assert.rejects(buildContext(cwd, 'workflow'), /Password contains unescaped characters/);
+  assert.equal(maskSecrets('mongodb://n8c:ctx/pa#ss?wd@db.example.com:27017/admin'), '***');
+  assert.equal(maskSecrets('connecting to mongodb://n8c:ctx/pa#ss?wd failed'), 'connecting to *** failed');
+  assert.equal(maskSecrets('password ctx/pa#ss?wd'), 'password ***');
+});

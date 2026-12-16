@@ -44,18 +44,19 @@ function envSettings(config: any, env: string): { n8nVersion: N8nVersion; n8nPro
   };
 }
 
-// scheme://user:password@hosts/… → the password as written, or undefined.
-function passwordIn(address: string | undefined): string | undefined {
-  return address === undefined ? undefined : /^[^:/?#]*:\/\/[^:@/?#]*:([^@/?#]*)@/.exec(address)?.[1];
-}
-
-// An address that carries a password is a secret as a whole, and so is the password
-// on its own, as written and decoded: either may turn up in an error.
+// An address with a user part (scheme://user[:password]@…) is a secret as a whole,
+// and so are its pieces: everything before the last @, the user part, and the
+// password as written and decoded. Any of them may turn up in an error. The LAST @
+// ends the user part, so a password with an unencoded /, # or ? (which a URL parser
+// would take for the start of a path, a fragment or a query) is still found whole.
 function registerAddress(address: string | undefined): void {
-  const password = passwordIn(address);
-  if (!password) return;
-  registerSecret(address);
-  registerSecret(password);
+  const scheme = address?.indexOf('://') ?? -1;
+  const at = address?.lastIndexOf('@') ?? -1;
+  if (scheme === -1 || at < scheme) return;
+  const userPart = address!.slice(scheme + 3, at);
+  const colon = userPart.indexOf(':');
+  const password = colon === -1 ? '' : userPart.slice(colon + 1);
+  registerSecret([address, address!.slice(0, at), userPart, password]);
   try { registerSecret(decodeURIComponent(password)); } catch { /* not percent-encoded: registered as written */ }
 }
 

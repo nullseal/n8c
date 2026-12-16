@@ -94,3 +94,48 @@ test('registering the same value twice is harmless', () => {
   registerSecret('lambda-dup');
   assert.equal(maskSecrets('lambda-dup'), '***');
 });
+
+test('the longest secret is masked first when one secret is the start of another', () => {
+  // Registered shortest first: matching in that order would leave "-longer" behind.
+  registerSecret('pfx-secret');
+  registerSecret('pfx-secret-longer');
+  assert.equal(maskSecrets('a pfx-secret-longer b pfx-secret c'), 'a *** b *** c');
+});
+
+test('where two secrets overlap in the text, the whole stretch is masked', () => {
+  registerSecret('ovl-abcd-1234');
+  registerSecret('1234-wxyz-ovl');
+  assert.equal(maskSecrets('[ovl-abcd-1234-wxyz-ovl]'), '[***]');
+  assert.equal(maskSecrets('[1234-wxyz-ovl] [ovl-abcd-1234]'), '[***] [***]', 'apart, each on its own');
+});
+
+test('a value is caught trimmed of the whitespace around it', () => {
+  registerSecret('  trim-me-secret \n');
+  assert.equal(maskSecrets('token=trim-me-secret;'), 'token=***;');
+});
+
+test('a multi-line value is caught with CRLF and LF swapped', () => {
+  registerSecret('crlf-line-one\r\ncrlf-line-two');
+  registerSecret('lf-line-one\nlf-line-two');
+  assert.equal(maskSecrets('a crlf-line-one\ncrlf-line-two b'), 'a *** b');
+  assert.equal(maskSecrets('a lf-line-one\r\nlf-line-two b'), 'a *** b');
+});
+
+test('each line of a multi-line value is caught on its own, from 8 characters', () => {
+  registerSecret('-----BEGIN TEST KEY-----\nMIIEmultiLineBody01\nshort\n-----END TEST KEY-----');
+  assert.equal(maskSecrets('n8n quoted MIIEmultiLineBody01 only'), 'n8n quoted *** only');
+  assert.equal(maskSecrets('a short word'), 'a short word', 'a line under 8 characters is not masked on its own');
+});
+
+test('URL-encoding is caught with lower-case hex and with + for spaces', () => {
+  registerSecret('url p@ss/w0rd!');
+  assert.equal(maskSecrets(`x=${encodeURIComponent('url p@ss/w0rd!').toLowerCase()}`), 'x=***');
+  assert.equal(maskSecrets('x=url+p%40ss%2Fw0rd!'), 'x=***');
+  assert.equal(maskSecrets(`x=${new URLSearchParams({ k: 'url p@ss/w0rd!' }).toString().slice(2)}`), 'x=***', 'form-encoded');
+});
+
+test('a lone surrogate in a value does not make masking throw', () => {
+  registerSecret('lone\uD800surrogate');
+  assert.equal(maskSecrets('a lone\uD800surrogate b'), 'a *** b');
+  assert.equal(maskSecrets('nothing here'), 'nothing here');
+});
