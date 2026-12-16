@@ -2,9 +2,10 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import type { Store, Doc } from '../store/store.ts';
 import type { EntityContext } from '../entities/types.ts';
-import { checksum } from '../checksum.ts';
+import { checksum, canonicalize } from '../checksum.ts';
+import { resolveRefs } from './refs.ts';
 import { readServerFacts, type ServerFacts } from './verify.ts';
-import { buildDocs, activeKinds } from './apply.ts';
+import { buildDocs, activeKinds, refOptionsFor, refLines, forbiddenLines, type RefLookups } from './apply.ts';
 import { buildSources } from './build.ts';
 import { planAgainstServer } from './plan.ts';
 import { validateAll } from './validate.ts';
@@ -266,8 +267,54 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
   };
 }
 
+const isRecord = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
+
+// A prompt's references, resolved as text. Its source.workflow names the workflow
+// the prompt was pulled from: where that workflow has an ID here it becomes that ID,
+// and otherwise it is left as written — it records where the prompt came from, so
+// a workflow this environment lacks is no problem, and a token would only hide it.
+function resolvePrompt(body: unknown, opts: RefLookups) {
+  const prompt = { ...opts, notWorkflow: true };
+  const source = isRecord(body) && Object.hasOwn(body, 'source') ? body.source : undefined;
+  const from = isRecord(source) && Object.hasOwn(source, 'workflow') ? source.workflow : undefined;
+  if (typeof from !== 'string') return resolveRefs(body, prompt);
+  const { workflow: _from, ...rest } = source as Record<string, unknown>;
+  const r = resolveRefs({ ...(body as Record<string, unknown>), source: rest }, prompt);
+  const one = resolveRefs(from, prompt);
+  const value = one.problems.length || one.pending.length ? from : one.body;
+  const out = r.body as Record<string, any>;
+  out.source = Object.fromEntries(Object.keys(source as object).map((k) => [k, k === 'workflow' ? value : out.source[k]]));
+  return r;
+}
+
+// Prompts and prompt contents with their references resolved for this
+// environment. n8n reads a prompt content's live doc, so the live doc gets the
+// resolved body (`resolved`, set only where it differs); versions keep the body as
+// written. Forbidden text is looked for in what the live doc gets.
+export async function resolvePromptDocs(ctx: EntityContext, kind: string, docs: Doc[]): Promise<{ docs: Doc[]; problems: string[]; notices: string[] }> {
+  const lookups = await refOptionsFor(ctx);
+  const problems: string[] = [];
+  const notices: string[] = [];
+  const out = docs.map((d) => {
+    const r = resolvePrompt(d.body, lookups);
+    const label = `${kind === 'promptContents' ? 'prompt content' : 'prompt'} "${d.localId}"`;
+    const lines = refLines(label, ctx.env, r, lookups);
+    problems.push(...lines.problems, ...forbiddenLines(label, ctx.env, r.body, lookups.forbid));
+    notices.push(...lines.notices);
+    return canonicalize(r.body) === canonicalize(d.body) ? d : { ...d, resolved: r.body };
+  });
+  return { docs: out, problems, notices };
+}
+
 // The desired doc bodies for a kind, indexed by localId (rebuilt from files).
+// Prompts and prompt contents carry their resolved body for the live doc, and
+// none is written while a reference or forbidden text is wrong.
 export async function desiredByKind(root: string, ctx: EntityContext, kind: string, codeByNode: Record<string, string>): Promise<Map<string, Doc>> {
-  const docs = await buildDocs(entityByKind[kind], root, ctx, kind === 'workflows' ? codeByNode : {});
+  let docs = await buildDocs(entityByKind[kind], root, ctx, kind === 'workflows' ? codeByNode : {});
+  if (kind === 'prompts' || kind === 'promptContents') {
+    const r = await resolvePromptDocs(ctx, kind, docs);
+    if (r.problems.length) throw new Error(`${kind} cannot be written (${r.problems.length}):\n` + r.problems.map((p) => `  • ${p}`).join('\n'));
+    docs = r.docs;
+  }
   return new Map(docs.map((d) => [d.localId, d]));
 }

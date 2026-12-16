@@ -1,11 +1,13 @@
 import type { Store, Doc } from '../store/store.ts';
 import type { EntityDescriptor, EntityContext } from '../entities/types.ts';
-import { dirname } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { checksum } from '../checksum.ts';
 import { readEntity, listEntityIds, kindDir } from '../layout.ts';
 import { nextVersionId } from '../version.ts';
 import { buildSources } from './build.ts';
-import { loadOverlay, applyOverlay, isExcluded, type EnvOverlay } from '../overlay.ts';
+import { loadOverlay, applyOverlay, isExcluded, findForbidden, overlayPath, type EnvOverlay } from '../overlay.ts';
+import type { RefOptions, RefUse, RefProblem, RefNotice } from './refs.ts';
 import { createVars, type FileContext } from '../vars.ts';
 import { envFileName } from '../env.ts';
 import { registerSecret } from '../mask.ts';
@@ -85,6 +87,13 @@ function entryOf(kind: string, localId: string, name: string, metadata: any, raw
 export async function readTree(root: string, ctx: EntityContext, codeByNode: Record<string, string> = {}, kinds: string[] = KINDS): Promise<Tree> {
   const files = filesOf(ctx);
   const overlay = await loadOverlay(dirname(root), files);
+  const workflowIds = listEntityIds(root, 'workflows');
+  factsOf.set(ctx, {
+    deployed: new Set(workflowIds.filter((id) => !isExcluded(overlay, id))),
+    excluded: new Set(workflowIds.filter((id) => isExcluded(overlay, id))),
+    forbid: overlay?.forbid ?? [],
+    listedIds: readListedIds(root),
+  });
   const entries: Record<string, TreeEntry[]> = {};
   const excluded: Record<string, string[]> = {};
   for (const kind of kinds) {
@@ -106,6 +115,119 @@ export async function readTree(root: string, ctx: EntityContext, codeByNode: Rec
     }
   }
   return { overlay, entries, excluded };
+}
+
+// ---- workflow references --------------------------------------------------------
+
+// What a run learns from the files that the push of one workflow needs too: which
+// workflows this environment deploys, which the overlay excludes, its forbidden
+// text, and the default environment's listed IDs. Kept per context by readTree,
+// which every plan and apply calls before comparing or pushing.
+interface TreeFacts {
+  deployed: ReadonlySet<string>;
+  excluded: ReadonlySet<string>;
+  forbid: readonly string[];
+  listedIds: Record<string, string> | undefined;
+}
+const factsOf = new WeakMap<object, TreeFacts>();
+
+// n8c/workflow-ids.json: the default environment's n8n workflow ID → localId.
+function readListedIds(root: string): Record<string, string> | undefined {
+  const file = join(root, 'workflow-ids.json');
+  if (!existsSync(file)) return undefined;
+  const ids: unknown = JSON.parse(readFileSync(file, 'utf8'));
+  if (!ids || typeof ids !== 'object' || Array.isArray(ids) || Object.values(ids).some((v) => typeof v !== 'string')) {
+    throw new Error(`${join(basename(root), 'workflow-ids.json')}: must map each of the default environment's n8n workflow IDs to a localId (a folder name under workflows/) — fix the file`);
+  }
+  return ids as Record<string, string>;
+}
+
+export interface RefLookups extends RefOptions {
+  localIdOf(n8nId: string): string | undefined; // this environment's n8n ID → localId
+  excluded: ReadonlySet<string>;                // workflows the overlay excludes here
+  forbid: readonly string[];
+}
+
+// The lookups resolveRefs needs for this environment, all by own key, so a localId
+// or an ID such as "constructor" never finds an Object member. An excluded workflow
+// has no ID here, so a reference to it is reported. In the default environment its
+// own mapping counts as listed too: n8c/workflow-ids.json may not exist yet.
+export async function refOptionsFor(ctx: EntityContext): Promise<RefLookups> {
+  const facts = factsOf.get(ctx);
+  const isDefaultEnv = ctx.isDefaultEnv ?? ctx.env === 'default';
+  const excluded = facts?.excluded ?? new Set<string>();
+  const mapping = await ctx.getDefinitions('workflows');
+  // fromEntries and spread define own keys: a "__proto__" key stays a key.
+  const pairs = Object.entries(mapping).filter(([, id]) => typeof id === 'string' || typeof id === 'number').map(([localId, id]) => [localId, String(id)]);
+  const ids: Record<string, string> = Object.fromEntries(pairs.filter(([localId]) => !excluded.has(localId)));
+  const localIds: Record<string, string> = Object.fromEntries(pairs.map(([localId, id]) => [id, localId]));
+  const listedIds: Record<string, string> = { ...facts?.listedIds, ...(isDefaultEnv ? localIds : {}) };
+  return {
+    isDefaultEnv,
+    idOf: (localId) => (Object.hasOwn(ids, localId) ? ids[localId] : undefined),
+    willExist: (localId) => facts?.deployed.has(localId) ?? false,
+    listedIds,
+    localIdOf: (n8nId) => (Object.hasOwn(localIds, n8nId) ? localIds[n8nId] : undefined),
+    excluded,
+    forbid: facts?.forbid ?? [],
+  };
+}
+
+const TOKEN = /^\{\{n8c:workflow:([^\s{}]+)\}\}$/;
+
+// "workflow "x": node "N": parameters.url" — the node's own path when there is a node.
+function place(label: string, path: string, node?: string): string {
+  return node === undefined ? `${label}: ${path || '(body)'}` : `${label}: node "${node}": ${path.replace(/^nodes\[\d+\]\.?/, '') || '(node)'}`;
+}
+
+function overlayFile(env: string): string {
+  return basename(overlayPath('', env));
+}
+
+// Every reference problem and notice of one body as a line naming the body, the
+// node and the path, with the next step. `label`: workflow "x", prompt "y".
+export function refLines(label: string, env: string, r: { uses: RefUse[]; problems: RefProblem[]; notices: RefNotice[] }, lookups: RefLookups): { problems: string[]; notices: string[] } {
+  const localIdOf = (ref: string): string => TOKEN.exec(ref)?.[1] ?? (Object.hasOwn(lookups.listedIds, ref) ? lookups.listedIds[ref] : ref);
+  const excludedText = (ref: string, localId: string) =>
+    `${ref} names workflow "${localId}", which ${overlayFile(env)} excludes, so this environment does not have it — include it, or remove the reference`;
+  const problems = r.problems.map((p) => {
+    const where = place(label, p.path, p.node);
+    switch (p.kind) {
+      case 'malformed-token': return `${where}: ${p.ref} is not a reference n8c can read — write {{n8c:workflow:<localId>}}`;
+      case 'unknown-workflow': {
+        const localId = localIdOf(p.ref);
+        return `${where}: ${lookups.excluded.has(localId) ? excludedText(p.ref, localId) : `${p.ref} names workflow "${localId}", which has no folder under workflows/ — use a workflow's folder name`}`;
+      }
+      case 'unlisted-id': return `${where}: "${p.ref}" is an n8n ID that n8c/workflow-ids.json does not list, so n8c cannot tell which workflow it means here — write {{n8c:workflow:<localId>}}, or list the ID there`;
+      case 'leftover-id': return `${where}: "${p.ref}", the default environment's ID of workflow "${localIdOf(p.ref)}", is still here where n8c cannot replace it — write {{n8c:workflow:<localId>}} in its place`;
+      case 'duplicate-name': return `${where}: with references replaced, this node has the name of node "${p.ref}" — rename one of them`;
+    }
+  });
+  // The default environment sends its listed IDs as written, so a call to an
+  // excluded workflow by raw ID raises no problem in resolveRefs.
+  const reported = new Set(r.problems.map((p) => p.path));
+  for (const u of r.uses) {
+    if (!lookups.excluded.has(u.localId) || reported.has(u.path)) continue;
+    reported.add(u.path);
+    const written = Object.keys(lookups.listedIds).find((id) => lookups.listedIds[id] === u.localId) ?? u.localId;
+    problems.push(`${place(label, u.path, u.node)}: ${excludedText(written, u.localId)}`);
+  }
+  const notices = r.notices.map((n) => n.kind === 'caller-dropped'
+    ? `${place(label, n.path, n.node)}: entry "${n.ref}" is left out: its workflow is not in this environment`
+    : `${place(label, n.path, n.node)}: ID "${n.ref}" stays as written: an n8n API node may reach another n8n — check that it names the workflow meant`);
+  return { problems, notices };
+}
+
+// Forbidden text in what is sent, by path.
+export function forbiddenLines(label: string, env: string, body: unknown, forbid: readonly string[]): string[] {
+  return findForbidden(body, [...forbid]).map((h) => `${place(label, h.path === '(body)' ? '' : h.path, h.node)}: holds "${h.text}", which ${overlayFile(env)} forbids — give this environment's value in the overlay`);
+}
+
+// Forbidden text in the n8n address: this run would reach another environment's n8n.
+export function hostLines(ctx: EntityContext, forbid: readonly string[]): string[] {
+  if (ctx.n8nHost === undefined) return [];
+  return findForbidden(ctx.n8nHost, [...forbid]).map((h) =>
+    `N8N_BASE: its host holds "${h.text}", which ${overlayFile(ctx.env)} forbids — set N8N_BASE in ${envFileName(ctx.env)} to this environment's n8n`);
 }
 
 // Build the desired Doc[] from disk. The checksum is taken over the PLAINTEXT
