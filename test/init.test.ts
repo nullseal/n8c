@@ -37,6 +37,18 @@ test('env template carries no active Mongo vars (sqlite is the default backend)'
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
+test('a new project writes workflow references as tokens; an existing config is left as it is', () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'n8c-init-'));
+  const file = join(cwd, 'n8c.config.json');
+  try {
+    initProject(cwd);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).workflowRefs, 'token');
+    writeFileSync(file, '{"root":"n8c"}');
+    initProject(cwd);
+    assert.equal(readFileSync(file, 'utf8'), '{"root":"n8c"}');
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 test('initProject is idempotent (second run touches nothing)', () => {
   const cwd = mkdtempSync(join(tmpdir(), 'n8c-init-'));
   try {
