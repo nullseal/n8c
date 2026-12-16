@@ -14,9 +14,10 @@ export interface PublishPlan { order: string[]; cycles: { members: string[]; clo
 // fewest possible. Beyond it a heuristic keeps the cost polynomial; circles
 // that large are rare.
 const EXACT_LIMIT = 16;
-// How many members of a larger circle are tried as the first to publish. Each
-// try costs O(n^2); the cap keeps a pathological circle from stalling a plan.
-const STARTS_LIMIT = 200;
+// Work allowed for trying members of a larger circle as the first to publish:
+// each try costs about n^2, so every member is tried up to 200 members and
+// fewer beyond, which keeps a pathological circle from stalling a plan.
+const STARTS_BUDGET = 200 * 200 * 200;
 
 export function publishOrder(ids: string[], edges: { from: string; to: string }[]): PublishPlan {
   const names = [...new Set(ids)].sort();
@@ -155,7 +156,7 @@ function exactOrder(members: number[], calls: Set<number>[]): number[] {
 function heuristicOrder(members: number[], calls: Set<number>[]): number[] {
   let best = elsOrder(members, calls);
   let bestCuts = closingEdges(best, calls).length;
-  for (const first of members.slice(0, STARTS_LIMIT)) {
+  for (const first of members.slice(0, Math.floor(STARTS_BUDGET / (members.length * members.length)))) {
     const seq = elsOrder(members, calls, first);
     const cuts = closingEdges(seq, calls).length;
     if (cuts < bestCuts) { best = seq; bestCuts = cuts; }
