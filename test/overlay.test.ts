@@ -898,6 +898,18 @@ test('nodesOf: each node\'s name, credential types, and whether text in the work
   assert.deepEqual(nodesOf({ nodes: [null, { id: 'x' }, { name: 'N', credentials: 'odd' }] }), [{ name: 'N', credentialTypes: [], referenced: false }]);
 });
 
+test('nodesOf: a name counts as used only between quotes or after $node.', () => {
+  const body = (text: string) => ({ nodes: [{ name: 'Set', parameters: {} }, { name: 'Other', parameters: { v: text } }] });
+  for (const [text, used] of [
+    ['const s = new Set();', false],
+    ['Calls the Set node', false],
+    ["={{ $('Set').item.json.x }}", true],
+    ['={{ $node["Set"].json.x }}', true],
+    ['={{ `Set` }}', true],
+    ['={{ $node.Set.json.x }}', true],
+  ] as const) assert.equal(nodesOf(body(text))[0].referenced, used, text);
+});
+
 test('checkOverlay: a sound overlay and the empty overlay have no problems', () => {
   assert.deepEqual(checkOverlay({}, tree()), []);
   assert.deepEqual(checkOverlay({
@@ -1287,15 +1299,18 @@ test('checkOverlay: a replace key inside a node name is a problem only where tex
     replaced: ['old.example.com'],
   });
   assert.deepEqual(checkOverlay({ exclude: ['dev-tools'], replace: { 'old.example.com': 'new.example.com' } }, t), [
-    'n8c.overlay.prod.ts: replace["old.example.com"]: node "Fetch old.example.com" in workflow "wf-1" holds this text, and an expression or code there names the node; replace would change that text but not the name — rename the node',
+    'n8c.overlay.prod.ts: replace["old.example.com"]: node "Fetch old.example.com" in workflow "wf-1" holds this text, and an expression or code there names the node; replace would change that text but not the name — replace a longer text the name does not hold, such as the whole address rather than the host name, or rename the node',
   ]);
 });
 
+// Renaming a workflow's or credential's folder changes its localId, so n8c would
+// create it on n8n a second time; a prompt's folder can be renamed.
 test('checkOverlay: a localId in two kinds is a problem for exclude, which removes it from each', () => {
-  const t = tree({ ids: { workflows: ['wf-1', 'shared'], credentials: ['shared', 'mongo'], prompts: ['support'], promptContents: ['support'] } });
-  assert.deepEqual(checkOverlay({ exclude: ['shared', 'support', 'wf-1'] }, t), [
-    'n8c.overlay.prod.ts: exclude: the localId "shared" is in workflows and credentials, and exclude removes it from each — rename one of the folders',
-    'n8c.overlay.prod.ts: exclude: the localId "support" is in prompts and promptContents, and exclude removes it from each — rename one of the folders',
+  const t = tree({ ids: { workflows: ['wf-1', 'shared', 'mixed'], credentials: ['shared', 'mongo'], prompts: ['support', 'mixed'], promptContents: ['support'] } });
+  assert.deepEqual(checkOverlay({ exclude: ['shared', 'support', 'mixed', 'wf-1'] }, t), [
+    'n8c.overlay.prod.ts: exclude: the localId "shared" is in workflows and credentials, and exclude removes it from each — renaming a folder changes its localId, so n8c would create that one on n8n again, as a new one',
+    'n8c.overlay.prod.ts: exclude: the localId "support" is in prompts and promptContents, and exclude removes it from each — rename its folder in prompts or promptContents',
+    'n8c.overlay.prod.ts: exclude: the localId "mixed" is in workflows and prompts, and exclude removes it from each — rename its folder in prompts',
   ]);
 });
 

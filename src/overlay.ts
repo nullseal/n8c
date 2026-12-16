@@ -171,8 +171,8 @@ function lineOf(e: unknown, file: string): number | undefined {
   return undefined;
 }
 
-function list(names: string[]): string {
-  return names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0];
+function list(names: string[], conjunction = 'and'): string {
+  return names.length > 1 ? `${names.slice(0, -1).join(', ')} ${conjunction} ${names.at(-1)}` : names[0];
 }
 
 // What the file threw, named by the file and the line. Its message is left out
@@ -593,7 +593,7 @@ export function applyOverlay(kind: string, localId: string, body: unknown, overl
 
 // ---- check ---------------------------------------------------------------------
 
-// referenced: some text replace reaches in the workflow (an expression, code) holds the name.
+// referenced: some text replace reaches in the workflow (an expression, code) names the node.
 export interface OverlayNode { name: string; credentialTypes: string[]; referenced: boolean; }
 // What checkOverlay compares the overlay with. Build it from the shared files
 // before the overlay is applied, excluded entities included.
@@ -613,8 +613,15 @@ export function nodesOf(body: unknown): OverlayNode[] {
     .map((n) => ({
       name: n.name,
       credentialTypes: isPlainObject(n.credentials) ? Object.keys(n.credentials) : [],
-      referenced: texts.some((t) => t.includes(n.name)),
+      referenced: texts.some((t) => names(t, n.name)),
     }));
+}
+
+// Whether text names a node: the name between quotes ($('Name'), $node["Name"],
+// `Name`) or after $node. Text that merely holds it, such as new Set() for a node
+// named Set, does not.
+function names(text: string, name: string): boolean {
+  return [`'${name}'`, `"${name}"`, `\`${name}\``, `$node.${name}`].some((form) => text.includes(form));
 }
 
 // " — did you mean …?" when a candidate is close, else the next step.
@@ -660,8 +667,15 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
   for (const id of overlay.exclude ?? []) {
     const kinds = Object.keys(tree.ids).filter((kind) => tree.ids[kind].includes(id));
     if (!kinds.length) say(['exclude'], `no workflow, credential or prompt has the localId ${q(id)}${hint(id, all, 'check the folder name')}`);
-    // exclude goes by localId alone, so it would take both out.
-    if (kinds.length > 1) say(['exclude'], `the localId ${q(id)} is in ${list(kinds)}, and exclude removes it from each — rename one of the folders`);
+    // exclude goes by localId alone, so it would take both out. Renaming a
+    // workflow's or credential's folder changes its localId, and n8c would create
+    // it on n8n a second time; a prompt's folder can be renamed.
+    if (kinds.length > 1) {
+      const prompts = kinds.filter((kind) => kind === 'prompts' || kind === 'promptContents');
+      say(['exclude'], `the localId ${q(id)} is in ${list(kinds)}, and exclude removes it from each — ${prompts.length
+        ? `rename its folder in ${list(prompts, 'or')}`
+        : 'renaming a folder changes its localId, so n8c would create that one on n8n again, as a new one'}`);
+    }
   }
   for (const id of Object.keys(overlay.active ?? {})) workflow(['active', id], id);
   for (const key of Object.keys(overlay.replace ?? {})) {
@@ -671,7 +685,7 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
       for (const n of nodes) {
         // Names from the shared files are shown, but this one holds the key.
         if (n.referenced && n.name.includes(key)) {
-          say(['replace', key], `node ${hide(key) ? '<hidden>' : `"${n.name}"`} in workflow "${wf}" holds this text, and an expression or code there names the node; replace would change that text but not the name — rename the node`);
+          say(['replace', key], `node ${hide(key) ? '<hidden>' : `"${n.name}"`} in workflow "${wf}" holds this text, and an expression or code there names the node; replace would change that text but not the name — replace a longer text the name does not hold, such as the whole address rather than the host name, or rename the node`);
         }
       }
     }
