@@ -429,10 +429,12 @@ function mergePatch(target: unknown, patch: Record<string, unknown>, path: Seg[]
   }
   const out = isPlainObject(target) ? target : {};
   for (const [k, v] of Object.entries(patch)) {
-    if (v === null) { delete out[k]; continue; }
+    // A key the shared file lacks is listed, a null for one too: it removes
+    // nothing, so it may be a typo.
     const had = Object.hasOwn(out, k);
     if (!had) m.added?.push([...path, k]);
-    put(out, k, isPlainObject(v) ? mergePatch(own(out, k), v, [...path, k], had ? m : { ...m, added: null }) : clone(v));
+    if (v === null) delete out[k];
+    else put(out, k, isPlainObject(v) ? mergePatch(own(out, k), v, [...path, k], had ? m : { ...m, added: null }) : clone(v));
   }
   return out;
 }
@@ -458,9 +460,16 @@ function patchNodes(wf: Record<string, any>, localId: string, patches: Record<st
       // null removes a binding: a node switched to another sign-in must not keep the
       // old one, which may point at another environment's credential.
       const creds = isPlainObject(node.credentials) ? node.credentials : {};
+      const shared = Object.keys(creds);
       for (const [type, id] of Object.entries(patch.credentials)) {
         if (id === null) delete creds[type];
         else put(creds, type, { id });
+      }
+      // A binding for a new type beside a shared one the overlay left alone: the
+      // node may go on using the shared one, another environment's credential.
+      const kept = shared.some((t) => Object.hasOwn(creds, t) && !Object.hasOwn(patch.credentials!, t));
+      for (const [type, id] of Object.entries(patch.credentials)) {
+        if (kept && id !== null && !shared.includes(type)) m.added?.push(['nodes', localId, name, 'credentials', type]);
       }
       if (Object.keys(creds).length) put(node, 'credentials', creds);
       else delete node.credentials;
@@ -543,13 +552,15 @@ export interface Applied {
   body: unknown;
   replaced: string[]; // replace keys that matched in this body, in the overlay's order
   touched: boolean;   // the body that comes back differs from the one given
-  added: string[];    // overlay paths of node parameters the shared file did not have
+  added: string[];    // overlay paths the plan should show: see applyOverlay
 }
 
 // The body this environment gets: node patches, then settings, then active, then
 // credentials, then replace, so replace also reaches what the others put in. The
-// input is never changed. A parameter the shared file lacks may be a typo or a
-// default n8n leaves out, so it is listed in `added` for the plan, not refused.
+// input is never changed. Listed in `added` for the plan, not refused: a node
+// parameter the shared file lacks, which may be a typo or a default n8n leaves
+// out; a null for one, which removes nothing; and a binding for a new type beside
+// a shared binding the overlay left alone, which the node may go on using.
 // A node patch whose name is missing or not unique is skipped here: run
 // checkOverlay over the whole tree and stop on its problems.
 export function applyOverlay(kind: string, localId: string, body: unknown, overlay: EnvOverlay | undefined): Applied {

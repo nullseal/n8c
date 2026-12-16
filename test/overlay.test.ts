@@ -538,13 +538,34 @@ test('applyOverlay: added lists each parameter the shared file did not have, by 
     nodes: { 'wf-1': { 'Call API': { parameters: { url: 'https://api.example.com', options: { proxy: { host: 'p.example.com' }, timeout: 5 }, authentication: 'genericCredentialType', absent: null } } } },
     settings: { availableInMCP: false },
   });
-  assert.deepEqual(r.added, ['nodes["wf-1"]["Call API"].parameters.options.proxy', 'nodes["wf-1"]["Call API"].parameters.authentication']);
+  assert.deepEqual(r.added, [
+    'nodes["wf-1"]["Call API"].parameters.options.proxy',
+    'nodes["wf-1"]["Call API"].parameters.authentication',
+    'nodes["wf-1"]["Call API"].parameters.absent',
+  ], 'a null for a parameter the shared file lacks removes nothing, so it is listed too');
   const bare = workflow();
   delete bare.nodes[1].parameters;
   assert.deepEqual(applyOverlay('workflows', 'wf-1', bare, { nodes: { 'wf-1': { Shape: { parameters: { mode: 'x' } } } } }).added,
     ['nodes["wf-1"].Shape.parameters'], 'the top-most new key only');
   assert.deepEqual(applyOverlay('workflows', 'wf-1', workflow(), { nodes: { 'wf-1': { Nope: { parameters: { x: 1 } } } } }).added, []);
   assert.deepEqual(applyOverlay('credentials', 'mongo', credential(), { credentials: { mongo: { data: { extra: 1 } } } }).added, []);
+});
+
+test('applyOverlay: a null for a setting the shared file lacks is not listed', () => {
+  assert.deepEqual(applyOverlay('workflows', 'wf-1', workflow(), { settings: { timezone: null, callerPolicy: null } }).added, []);
+});
+
+// The node may go on using the binding the shared file gave it, which points at
+// another environment's credential.
+test('applyOverlay: added lists a binding for a new type beside a shared binding the overlay left alone', () => {
+  const added = (credentials: Record<string, string | null>, name = 'Call API') =>
+    applyOverlay('workflows', 'wf-1', workflow(), { nodes: { 'wf-1': { [name]: { credentials } } } }).added;
+  assert.deepEqual(added({ openAiApi: 'openai-prod' }), ['nodes["wf-1"]["Call API"].credentials.openAiApi']);
+  assert.deepEqual(added({ openAiApi: 'openai-prod', httpHeaderAuth: null }), ['nodes["wf-1"]["Call API"].credentials.openAiApi'], 'oAuth2Api is still the shared one');
+  assert.deepEqual(added({ openAiApi: 'openai-prod', httpHeaderAuth: null, oAuth2Api: null }), [], 'nothing shared is left');
+  assert.deepEqual(added({ openAiApi: 'openai-prod', httpHeaderAuth: 'api-prod', oAuth2Api: null }), [], 'what is left the overlay set');
+  assert.deepEqual(added({ httpHeaderAuth: 'api-prod' }), [], 'a type the node had is not new');
+  assert.deepEqual(added({ openAiApi: 'openai-prod' }, 'Shape'), [], 'a node with no binding keeps none');
 });
 
 test('applyOverlay: an added key made from a variable shows as [<key>]', async () => {
