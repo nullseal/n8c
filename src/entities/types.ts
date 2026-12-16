@@ -7,6 +7,16 @@ export interface EntityContext {
   // Whether the active store serves the runtime prompt-content collection
   // (Mongo only). Undefined is treated as enabled for backward compatibility.
   promptContentsEnabled?: boolean;
+  // What tree files are evaluated with: the environment's name and its variables.
+  files?: import('../vars.ts').FileContext;
+  // The config's defaultEnv (or "default" when it has none): the environment whose
+  // n8n IDs a file may hold raw, in place of a workflow reference token.
+  isDefaultEnv?: boolean;
+  // N8N_BASE's host and port, without credentials or path: safe to record and print.
+  n8nHost?: string;
+  // Short sha256 of the database address and name: a state file can recognise its
+  // database without revealing it.
+  databaseId?: string;
 }
 export interface EntityDescriptor {
   kind: string;                 // 'workflows' | 'prompts' | 'credentials' (== dir + collection base)
