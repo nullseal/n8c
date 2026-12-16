@@ -91,7 +91,8 @@ export async function sendWithSchemaDefaults<T>(
   for (let i = 0; i < maxTries; i++) {
     try { return { ok: true, result: await send(current), filled, missing: [] }; }
     catch (e: any) {
-      missing = missingFieldsFromError(rawMessage(e));
+      // Never after an unclear create: n8n may have made the credential already.
+      missing = e?.unclear ? [] : missingFieldsFromError(rawMessage(e));
       if (!missing.length) throw e;          // not a schema problem — a real error
       const next = await fillMissingFields(ctx, type, current, missing);
       if (!next) return { ok: false, filled, missing }; // cannot complete honestly
@@ -117,6 +118,67 @@ export function decryptCredentialData(ctx: EntityContext, body: any): any {
   return body;
 }
 
+// What the store records for a credential. updatedAt: n8n's, the plan's change token.
+export interface CredentialMapping { id: string; name: string; updatedAt?: string }
+
+// Push one credential and return its mapping. With an `id` it is updated in place;
+// without, created, and `onMapping` gets the new mapping before anything else can
+// fail. An error keeps what it says about the call (see v2.ts): `status`, `unclear`
+// and `removed`. `gone`: it had an ID that n8n no longer has.
+export async function pushCredential(
+  ctx: EntityContext, d: { name: string; body: unknown }, id: string | undefined,
+  onMapping?: (m: CredentialMapping) => Promise<void>, opts: { gone?: boolean } = {},
+): Promise<CredentialMapping> {
+  const plain = decryptCredentialData(ctx, d.body as any);
+  const mappingOf = (made: any): CredentialMapping => ({ id: made.id, name: plain.name, updatedAt: made.updatedAt });
+  try {
+    if (id !== undefined) {
+      // n8n Public API (1.1.x) supports PATCH, so update in place instead of always
+      // creating a duplicate. isPartialData:true keeps what is left out, so a file
+      // without `data` PRESERVES the existing secret (no wipe).
+      const patch: any = { name: plain.name, type: plain.type, isPartialData: true };
+      if (plain.data === undefined) return mappingOf({ id, updatedAt: (await ctx.n8n!.updateCredential(id, patch))?.updatedAt });
+      // Send `data`, completing whatever n8n rejects from its OWN declared
+      // defaults for this type — only fields it actually asks for, so a type
+      // without such a field is never sent one.
+      const sent = await sendWithSchemaDefaults(ctx, plain.type, plain.data,
+        (data) => ctx.n8n!.updateCredential(id, { ...patch, data }));
+      if (sent.ok) {
+        if (sent.filled.length) console.error(dim(`  ↳ credential "${d.name}": filled ${sent.filled.join(', ')} from n8n's schema defaults`));
+        return mappingOf({ id, updatedAt: sent.result?.updatedAt });
+      }
+      // Some required field has no default anywhere (e.g. mongoDb host).
+      // Retry WITHOUT data: isPartialData keeps the stored secret, so the
+      // rest of the credential still applies instead of failing the apply.
+      const upd = await ctx.n8n!.updateCredential(id, patch);
+      console.error(`  ⚠ credential "${d.name}": secret NOT updated — n8n requires ${sent.missing.join(', ')} in \`data\` and gives no default. `
+        + `Name/type applied; the stored secret is unchanged. Add the missing field(s) to set it.`);
+      return mappingOf({ id, updatedAt: upd?.updatedAt });
+    }
+    // CREATE. Unlike a PATCH there is no stored secret to merge with, so n8n
+    // demands the type's COMPLETE `data` — dropping it isn't an option here.
+    const sent = await sendWithSchemaDefaults(ctx, plain.type, plain.data ?? {},
+      (data) => ctx.n8n!.createCredential({ name: plain.name, type: plain.type, data }, onMapping && ((made) => onMapping(mappingOf(made)))));
+    if (!sent.ok) {
+      // A prior mapping means the plan re-creates a credential whose n8n id is gone.
+      const why = opts.gone ? ' (its mapped id no longer exists)' : '';
+      throw new Error(`credential "${d.name}" (${plain.type}) must be CREATED on n8n${why}, `
+        + `and a create needs the type's complete \`data\` — n8n requires ${sent.missing.join(', ')} and gives no default.\n`
+        + `  Add the field(s) to the file, or create the credential in the n8n UI and run \`n8c pull\` to map it.`);
+    }
+    if (sent.filled.length) console.error(dim(`  ↳ credential "${d.name}": filled ${sent.filled.join(', ')} from n8n's schema defaults`));
+    if (!sent.result?.id) throw Object.assign(new Error('n8n answered the create without an ID'), { unclear: true });
+    return mappingOf(sent.result);
+  } catch (e: any) {
+    const msg = String(e?.message ?? e);
+    // already explained (create path) — don't prefix it twice
+    if (msg.startsWith('credential "')) throw e;
+    const err: any = new Error(explainCredentialError(d.name, plain.type, plain.data !== undefined, msg), { cause: e });
+    for (const k of ['status', 'unclear', 'removed']) if (e?.[k] !== undefined) err[k] = e[k];
+    throw err;
+  }
+}
+
 export const credential: EntityDescriptor = {
   kind: 'credentials',
   hasServer: true,
@@ -131,66 +193,14 @@ export const credential: EntityDescriptor = {
     return decryptCredentialData(ctx, body as any);
   },
   async pushToServer(ctx, docs, status): Promise<Record<string, unknown>> {
-    // n8n Public API (1.1.x) supports PATCH, so update in place instead of always
-    // creating a duplicate. `changed` + a live id → PATCH; otherwise create.
-    // `data` only travels when the file carries an `env:` marker, and PATCH uses
-    // isPartialData:true so omitting data PRESERVES the existing secret (no wipe).
+    // `changed` + a live id → update in place; otherwise create.
     const existing = await ctx.getDefinitions('credentials');
     const mapping: Record<string, unknown> = {};
     for (const d of docs) {
-      const prior = existing[d.localId] as { id: string; name: string; updatedAt?: string } | undefined;
+      const prior = existing[d.localId] as CredentialMapping | undefined;
       if (prior && status?.[d.localId] === 'identical') { mapping[d.localId] = prior; continue; }
-      const plain = this.beforePush!(ctx, d.body, {}) as any;
       const isUpdate = !!prior?.id && status?.[d.localId] === 'changed';
-      try {
-        if (isUpdate) {
-          const patch: any = { name: plain.name, type: plain.type, isPartialData: true };
-          if (plain.data !== undefined) patch.data = plain.data;
-          let upd: any;
-          if (patch.data === undefined) {
-            upd = await ctx.n8n!.updateCredential(prior.id, patch);
-          } else {
-            // Send `data`, completing whatever n8n rejects from its OWN declared
-            // defaults for this type — only fields it actually asks for, so a type
-            // without such a field is never sent one.
-            const sent = await sendWithSchemaDefaults(ctx, plain.type, patch.data,
-              (data) => ctx.n8n!.updateCredential(prior.id, { ...patch, data }));
-            if (sent.ok) {
-              upd = sent.result;
-              if (sent.filled.length) console.error(dim(`  ↳ credential "${d.name}": filled ${sent.filled.join(', ')} from n8n's schema defaults`));
-            } else {
-              // Some required field has no default anywhere (e.g. mongoDb host).
-              // Retry WITHOUT data: isPartialData keeps the stored secret, so the
-              // rest of the credential still applies instead of failing the apply.
-              delete patch.data;
-              upd = await ctx.n8n!.updateCredential(prior.id, patch);
-              console.error(`  ⚠ credential "${d.name}": secret NOT updated — n8n requires ${sent.missing.join(', ')} in \`data\` and gives no default. `
-                + `Name/type applied; the stored secret is unchanged. Add the missing field(s) to set it.`);
-            }
-          }
-          mapping[d.localId] = { id: prior.id, name: plain.name, updatedAt: upd?.updatedAt };
-        } else {
-          // CREATE. Unlike a PATCH there is no stored secret to merge with, so n8n
-          // demands the type's COMPLETE `data` — dropping it isn't an option here.
-          const sent = await sendWithSchemaDefaults(ctx, plain.type, plain.data ?? {},
-            (data) => ctx.n8n!.createCredential({ name: plain.name, type: plain.type, data }));
-          if (!sent.ok) {
-            // A prior mapping means the plan re-creates a credential whose n8n id is gone.
-            const why = prior?.id ? ' (its mapped id no longer exists)' : '';
-            throw new Error(`credential "${d.name}" (${plain.type}) must be CREATED on n8n${why}, `
-              + `and a create needs the type's complete \`data\` — n8n requires ${sent.missing.join(', ')} and gives no default.\n`
-              + `  Add the field(s) to the file, or create the credential in the n8n UI and run \`n8c pull\` to map it.`);
-          }
-          if (sent.filled.length) console.error(dim(`  ↳ credential "${d.name}": filled ${sent.filled.join(', ')} from n8n's schema defaults`));
-          const created = sent.result as any;
-          mapping[d.localId] = { id: created.id, name: plain.name, updatedAt: created?.updatedAt };
-        }
-      } catch (e: any) {
-        const msg = String(e?.message ?? e);
-        // already explained (create path) — don't prefix it twice
-        if (msg.startsWith('credential "')) throw e;
-        throw new Error(explainCredentialError(d.name, plain.type, plain.data !== undefined, msg));
-      }
+      mapping[d.localId] = await pushCredential(ctx, d, isUpdate ? prior!.id : undefined, undefined, { gone: !!prior?.id });
     }
     return mapping;
   },

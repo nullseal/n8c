@@ -304,3 +304,37 @@ test('sendWithSchemaDefaults gives up with ok:false when every try is rejected a
   assert.equal(tries, 2);
   assert.deepEqual(r, { ok: false, filled: ['allowedDomains'], missing: ['allowedDomains'] });
 });
+
+// ---- what apply needs to know about a credential push --------------------------
+
+const credentialDoc = { localId: 'c1', name: 'API', body: { name: 'API', type: 'httpHeaderAuth', data: { value: 'tok' } }, checksum: 'x' };
+const pushCtx = (n8n: any): any => ({ env: 'default', encrypted: false, n8n, getDefinitions: async () => ({}) });
+
+test('pushCredential keeps what the error says about the call: its status, unclear, removed and cause', async () => {
+  const { pushCredential } = await import('../src/entities/credential.ts');
+  for (const facts of [{ status: 503, unclear: true }, { status: undefined, unclear: true }, { status: 403, removed: true }, { status: 404 }]) {
+    const original = Object.assign(new Error('n8n said no'), facts);
+    const fails = async () => { throw original; };
+    for (const id of [undefined, 'C1']) {
+      const e: any = await pushCredential(pushCtx({ createCredential: fails, updateCredential: fails }), credentialDoc, id).then(() => assert.fail('expected a rejection'), (x: any) => x);
+      assert.equal(e.message, 'credential "API": n8n said no');
+      assert.deepEqual([e.status, e.unclear, e.removed], [facts.status, (facts as any).unclear, (facts as any).removed]);
+      assert.equal(e.cause, original);
+    }
+  }
+});
+
+test('pushCredential hands over the mapping of a new credential as soon as n8n made it', async () => {
+  const { pushCredential } = await import('../src/entities/credential.ts');
+  const saved: unknown[] = [];
+  const n8n = { createCredential: async (_b: any, onCreated: any) => { await onCreated({ id: 7, updatedAt: 'T1' }); throw Object.assign(new Error('move failed'), { status: 403, removed: false }); } };
+  await assert.rejects(pushCredential(pushCtx(n8n), credentialDoc, undefined, async (m) => { saved.push(m); }), /move failed/);
+  assert.deepEqual(saved, [{ id: 7, name: 'API', updatedAt: 'T1' }]);
+});
+
+test('a create n8n answers without an id is unclear: no mapping without an ID', async () => {
+  const { pushCredential } = await import('../src/entities/credential.ts');
+  const e: any = await pushCredential(pushCtx({ createCredential: async () => ({}) }), credentialDoc, undefined).then(() => assert.fail('expected a rejection'), (x: any) => x);
+  assert.equal(e.unclear, true);
+  assert.match(e.message, /credential "API": n8n answered the create without an ID/);
+});
