@@ -98,13 +98,13 @@ async function importFresh(file: string): Promise<{ ns: Record<string, unknown>;
   }
 }
 
-// Each loaded overlay's file name, for messages, and the values its variables
-// gave: a key or a localId can be made from one (`replace: { [vars.require('OLD_KEY')]: … }`),
-// and no message may print it.
-interface Origin { file: string; values: string[]; }
+// Each loaded overlay's file name, for messages, its text, and the values its
+// variables gave: a key or a localId can be made from one
+// (`replace: { [vars.require('OLD_KEY')]: … }`), and no message may print it.
+interface Origin { file: string; values: string[]; source: string; }
 const origins = new WeakMap<object, Origin>();
 function origin(overlay: object): Origin {
-  return origins.get(overlay) ?? { file: 'overlay', values: [] };
+  return origins.get(overlay) ?? { file: 'overlay', values: [], source: '' };
 }
 // Overlays whose shape has been checked, so applyOverlay and checkOverlay check each once.
 const checked = new WeakSet<object>();
@@ -121,9 +121,10 @@ export async function loadOverlay(cwd: string, ctx: FileContext): Promise<EnvOve
   } catch (e) {
     throw evaluationError(name, file, e, []);
   }
+  const source = readFileSync(file, 'utf8');
   if (!mod.exportsDefault) {
     // An empty or comment-only file is an overlay that changes nothing yet.
-    if (!codeOnly(readFileSync(file, 'utf8')).trim()) return {};
+    if (!codeOnly(source).trim()) return {};
     throw new Error(`${name}: has no \`export default\`, so it would change nothing — export the overlay object, or a function that returns one`);
   }
   const seen: Read[] = [];
@@ -144,8 +145,8 @@ export async function loadOverlay(cwd: string, ctx: FileContext): Promise<EnvOve
     throw evaluationError(name, file, e, e === varsError ? [] : seen);
   }
   const values = seen.map((r) => r.value);
-  const overlay = checkShape(value, name, hider(values));
-  origins.set(overlay, { file: name, values });
+  const overlay = checkShape(value, name, hider(values, source));
+  origins.set(overlay, { file: name, values, source });
   checked.add(overlay);
   return overlay;
 }
@@ -225,12 +226,13 @@ function at(path: Seg[], hide: (key: string) => boolean): string {
     : `[${JSON.stringify(s)}]`).join('');
 }
 
-// Picks the keys and localIds that may be made from a variable's value: holding
-// part of one, as leaks() reads it. A short value (a flag, a port) cannot be told
-// from ordinary text, so it hides every key that holds it, more than it must.
+// Picks the keys, localIds and types that may be made from a variable's value:
+// holding part of one, as leaks() reads it, and not standing in the overlay
+// file's own text. One that stands there the owner typed, so it is shown even
+// when it shares a few characters with a value (https://, mongodb://, prod).
 const MIN_SECRET = 6;
-function hider(values: readonly string[]): (key: string) => boolean {
-  return (key) => leaks(key, values);
+function hider(values: readonly string[], source: string): (key: string) => boolean {
+  return (key) => leaks(key, values) && !source.includes(key);
 }
 
 // Whether text holds part of a variable's value: any MIN_SECRET characters of it
@@ -369,7 +371,7 @@ function checkShape(value: unknown, file: string, hide: (key: string) => boolean
 // An overlay that did not come from loadOverlay gets the same check, once.
 function valid(overlay: EnvOverlay): EnvOverlay {
   if (!checked.has(overlay)) {
-    checkShape(overlay, 'overlay', hider([]));
+    checkShape(overlay, 'overlay', hider([], ''));
     checked.add(overlay);
   }
   return overlay;
@@ -553,8 +555,8 @@ export interface Applied {
 export function applyOverlay(kind: string, localId: string, body: unknown, overlay: EnvOverlay | undefined): Applied {
   if (!overlay) return { body, replaced: [], touched: false, added: [] };
   valid(overlay);
-  const { file, values } = origin(overlay);
-  const hide = hider(values);
+  const { file, values, source } = origin(overlay);
+  const hide = hider(values, source);
   const added: Seg[][] = [];
   const fail = (path: Seg[], msg: string): never => { throw new Error(`${file}: ${at(path, hide)}: ${msg}`); };
   // The body as JSON would send it, so a value with toJSON (a URL, a Date) is text
@@ -618,7 +620,8 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
   valid(overlay);
   const file = fileName(tree.env);
   const problems: string[] = [];
-  const hide = hider(origin(overlay).values);
+  const { values, source } = origin(overlay);
+  const hide = hider(values, source);
   const say = (path: Seg[], msg: string): void => { problems.push(`${file}: ${at(path, hide)}: ${msg}`); };
   const q = (s: string): string => hide(s) ? '<hidden>' : `"${s}"`;
   const bare = (s: string): string => hide(s) ? '<hidden>' : s;
@@ -655,8 +658,9 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
     for (const [wf, nodes] of Object.entries(tree.nodes)) {
       if (excluded.has(wf)) continue;
       for (const n of nodes) {
+        // Names from the shared files are shown, but this one holds the key.
         if (n.referenced && n.name.includes(key)) {
-          say(['replace', key], `node ${q(n.name)} in workflow ${q(wf)} holds this text, and an expression or code there names the node; replace would change that text but not the name — rename the node`);
+          say(['replace', key], `node ${hide(key) ? '<hidden>' : `"${n.name}"`} in workflow "${wf}" holds this text, and an expression or code there names the node; replace would change that text but not the name — rename the node`);
         }
       }
     }
@@ -686,7 +690,7 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
         // another type, would leave the node without the sign-in it needs.
         const actual: unknown = own(tree.credentialType, id);
         if (typeof actual === 'string' && actual !== type) {
-          say(where, `credential ${q(id)} has type ${bare(actual)}, not ${bare(type)} — the key must be the credential's type`);
+          say(where, `credential ${q(id)} has type ${actual}, not ${bare(type)} — the key must be the credential's type`);
         }
       }
     }

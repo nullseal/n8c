@@ -1163,12 +1163,51 @@ test('loadOverlay: a key made from a variable shows as [<key>] in an error', asy
   });
 });
 
-// A short value cannot be told from ordinary text, so a key holding one is hidden
-// too, even when that hides more than it must.
-test('loadOverlay: a key holding a short variable value is hidden too', async () => {
-  const src = "export default ({ vars }) => ({ settings: { timezone: vars.require('E') }, credentials: { 'mongo-prod': { name: 1 } } });\n";
-  await withOverlay(src, async (cwd) => {
+// The owner typed a key that stands in the file, so it is shown even when it shares
+// a few characters with a value (https://, mongodb://, prod); one made from a
+// variable is hidden.
+test('loadOverlay: a key typed in the file is shown, even when it holds part of a variable\'s value', async () => {
+  const typed = "export default ({ vars }) => ({ settings: { timezone: vars.require('E') }, credentials: { 'mongo-prod': { name: 1 } } });\n";
+  await withOverlay(typed, async (cwd) => {
+    await assert.rejects(loadOverlay(cwd, ctx('prod', { E: 'prod' })), /^Error: n8c\.overlay\.prod\.ts: credentials\["mongo-prod"\]\.name must be a string, got number$/);
+  });
+  const made = "export default ({ vars }) => ({ settings: { timezone: vars.require('E') }, credentials: { ['mongo-' + vars.require('E')]: { name: 1 } } });\n";
+  await withOverlay(made, async (cwd) => {
     await assert.rejects(loadOverlay(cwd, ctx('prod', { E: 'prod' })), /^Error: n8c\.overlay\.prod\.ts: credentials\[<key>\]\.name must be a string, got number$/);
+  });
+});
+
+test('checkOverlay: replace keys typed in the file are shown beside https:// and mongodb:// values', async () => {
+  const src = "export default ({ vars }) => ({ replace: { 'https://old.exampel.com': vars.require('URL'), 'mongodb://old.exmple.org': vars.require('DB') } });\n";
+  await withOverlay(src, async (cwd) => {
+    const overlay = await loadOverlay(cwd, ctx('prod', { URL: 'https://new.example.com', DB: 'mongodb://db.example.com/app' }));
+    assert.deepEqual(checkOverlay(overlay!, tree()), [
+      'n8c.overlay.prod.ts: replace["https://old.exampel.com"]: matched nothing in what this environment deploys — fix the text, or remove the key',
+      'n8c.overlay.prod.ts: replace["mongodb://old.exmple.org"]: matched nothing in what this environment deploys — fix the text, or remove the key',
+    ]);
+  });
+});
+
+// Node names and types come from the shared files, not from a variable; a node
+// name is hidden only when it holds a replace key that is hidden.
+test('checkOverlay: names from the shared files are shown, unless they hold a hidden key', async () => {
+  const t = tree({ nodes: { 'wf-1': [{ name: 'Fetch old.example.com', credentialTypes: [], referenced: true }] }, replaced: ['old.example.com'] });
+  const typed = "export default ({ vars }) => ({ replace: { 'old.example.com': vars.require('NEW') } });\n";
+  await withOverlay(typed, async (cwd) => {
+    const overlay = await loadOverlay(cwd, ctx('prod', { NEW: 'https://new.example.com' }));
+    assert.match(checkOverlay(overlay!, t)[0], /^n8c\.overlay\.prod\.ts: replace\["old\.example\.com"\]: node "Fetch old\.example\.com" in workflow "wf-1" holds this text/);
+  });
+  const made = "export default ({ vars }) => ({ replace: { [vars.require('OLD')]: 'x' } });\n";
+  await withOverlay(made, async (cwd) => {
+    const overlay = await loadOverlay(cwd, ctx('prod', { OLD: 'old.example.com' }));
+    assert.match(checkOverlay(overlay!, t)[0], /^n8c\.overlay\.prod\.ts: replace\[<key>\]: node <hidden> in workflow "wf-1" holds this text/);
+  });
+  const types = "export default ({ vars }) => ({ nodes: { 'wf-1': { 'Call API': { credentials: { oAuth2Api: vars.require('C') } } } } });\n";
+  await withOverlay(types, async (cwd) => {
+    const overlay = await loadOverlay(cwd, ctx('prod', { C: 'api-prod' }));
+    assert.deepEqual(checkOverlay(overlay!, tree({ ids: { workflows: ['wf-1'], credentials: ['api-prod'] }, credentialType: { 'api-prod': 'httpHeaderAuth' } })), [
+      'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials.oAuth2Api: credential <hidden> has type httpHeaderAuth, not oAuth2Api — the key must be the credential\'s type',
+    ]);
   });
 });
 
