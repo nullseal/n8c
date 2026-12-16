@@ -82,11 +82,11 @@ function entryOf(kind: string, localId: string, name: string, metadata: any, raw
 // Read the files for this environment: every reader (validation, plan, the
 // bundle checksum, collectExtra) goes through here, so they all see the same
 // bodies. Excluded entities are skipped before their files are evaluated. The
-// overlay is read from the project folder, the n8c root's parent, where
-// buildSources looks for src/ too.
+// overlay is read next to n8c.config.json, which is not the n8c root's parent when
+// the config's `root` is nested ("infra/n8c") or the project folder itself (".").
 export async function readTree(root: string, ctx: EntityContext, codeByNode: Record<string, string> = {}, kinds: string[] = KINDS): Promise<Tree> {
   const files = filesOf(ctx);
-  const overlay = await loadOverlay(dirname(root), files);
+  const overlay = await loadOverlay(ctx.projectDir ?? dirname(root), files);
   const workflowIds = listEntityIds(root, 'workflows');
   factsOf.set(ctx, {
     deployed: new Set(workflowIds.filter((id) => !isExcluded(overlay, id))),

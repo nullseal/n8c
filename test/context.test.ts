@@ -8,6 +8,7 @@ import { N8nClientV2 } from '../src/n8n/v2.ts';
 import { N8nClientV3 } from '../src/n8n/v3.ts';
 import { MongoClient } from 'mongodb';
 import { maskSecrets } from '../src/mask.ts';
+import { readTree } from '../src/engine/apply.ts';
 
 let cwd: string;
 let envSnapshot: NodeJS.ProcessEnv;
@@ -187,6 +188,19 @@ test('ctx.files carries the environment name and its variables', async () => {
   assert.equal(ctx.files?.env, 'staging');
   assert.equal(ctx.files?.vars.require('REGION'), 'eu-test-1');
   assert.throws(() => ctx.files!.vars.require('NOPE'), /NOPE is not set in \.env\.staging/);
+});
+
+test('the overlay is read next to n8c.config.json, wherever root is', async () => {
+  writeFileSync(join(cwd, 'n8c.overlay.default.ts'), "export default { exclude: ['w1'] };\n");
+  for (const at of ['n8c', 'infra/n8c', '.']) {
+    config({ root: at });
+    mkdirSync(join(cwd, at, 'workflows', 'w1'), { recursive: true });
+    writeFileSync(join(cwd, at, 'workflows', 'w1', 'metadata.json'), '{"name":"W"}');
+    writeFileSync(join(cwd, at, 'workflows', 'w1', 'apply.ts'), 'export default {};\n');
+    const { ctx, root } = await buildContext(cwd, 'workflows');
+    const tree = await readTree(root, ctx);
+    assert.deepEqual([tree.excluded.workflows, tree.entries.workflows], [['w1'], []], `root ${at}`);
+  }
 });
 
 test('ctx.files.vars refuses a shell-only variable under -e, and reads it without -e', async () => {
