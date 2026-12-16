@@ -59,6 +59,14 @@ function registerAddress(address: string | undefined): void {
   try { registerSecret(decodeURIComponent(password)); } catch { /* not percent-encoded: registered as written */ }
 }
 
+// Registered before anything connects, so even a connection error is masked.
+export function registerConnectionSecrets(vars: Record<string, string | undefined>): void {
+  registerSecret(vars.N8N_API_KEY);
+  registerSecret(vars.N8C_CREDENTIAL_ENCRYPTION_KEY);
+  registerAddress(vars.MONGO_URI);
+  registerAddress(vars.N8N_BASE);
+}
+
 // N8N_BASE's host and port: what a state file or a message may show of the server.
 function hostOf(base: string | undefined): string | undefined {
   if (!base) return undefined;
@@ -93,11 +101,7 @@ export async function buildContext(cwd: string, kind: string, envFlag?: string, 
   // wins; under an explicit -e readEnv has already refused one that disagrees.
   for (const [k, v] of Object.entries(loaded.fileValues)) if (process.env[k] === undefined) process.env[k] = v;
   const vars = loaded.values;
-  // Registered before anything connects, so even a connection error is masked.
-  registerSecret(vars.N8N_API_KEY);
-  registerSecret(vars.N8C_CREDENTIAL_ENCRYPTION_KEY);
-  registerAddress(vars.MONGO_URI);
-  registerAddress(vars.N8N_BASE);
+  registerConnectionSecrets(vars);
   const root = join(cwd, config.root ?? 'n8c');
   const desc = entityByKind[kind];
   const database = config.database ?? 'sqlite';

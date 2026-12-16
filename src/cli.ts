@@ -3,7 +3,7 @@ import { Command } from 'commander';
 import { readFileSync, writeFileSync, realpathSync, existsSync, readdirSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { buildContext } from './context.ts';
+import { buildContext, registerConnectionSecrets } from './context.ts';
 import { checksum } from './checksum.ts';
 import { entityByKind } from './entities/index.ts';
 import { listEntity } from './engine/list.ts';
@@ -13,9 +13,10 @@ import { buildSources, unitOverrides } from './engine/build.ts';
 import { createEntity } from './engine/generate.ts';
 import { initProject, initDb } from './engine/init.ts';
 import { verifyBeforeApply, refreshedServerFacts } from './engine/verify.ts';
-import { loadEnv } from './env.ts';
+import { readEnv } from './env.ts';
 import { hash, status as styleStatus, active, dim, info, notice, ok, danger, setStyle } from './style.ts';
 import { setDebug } from './debug.ts';
+import { maskSecrets } from './mask.ts';
 
 const GROUP_TO_KIND: Record<string, string> = { workflow: 'workflows', prompt: 'prompts', 'prompt-content': 'promptContents', credential: 'credentials' };
 const KIND_TO_SINGULAR: Record<string, string> = { workflows: 'workflow', prompts: 'prompt', promptContents: 'prompt-content', credentials: 'credential' };
@@ -108,7 +109,7 @@ function printApplied(state: { resources: any[]; applied: { ok: string[]; failed
   }
   for (const f of a.failed) {
     const r = byId.get(f.localId);
-    console.error(`  ${styleStatus('failed')} ✗ ${KIND_TO_SINGULAR[r?.kind] ?? ''} ${r?.name ?? f.localId} — ${f.error}`);
+    console.error(`  ${styleStatus('failed')} ✗ ${KIND_TO_SINGULAR[r?.kind] ?? ''} ${r?.name ?? f.localId} — ${maskSecrets(f.error)}`);
   }
   console.log(`Apply complete: ${a.ok.length} applied, ${a.failed.length} failed.`);
 }
@@ -259,11 +260,13 @@ export function buildProgram(): Command {
     .name('n8c')
     .description('Code-first CLI to version n8n workflows, prompts and credentials in a database')
     .version(pkgVersion())
-    .option('-e, --env <name>', 'environment (overrides config defaultEnv)')
+    .option('-e, --env <name>', 'environment (overrides config defaultEnv); its env file must exist and agree with the shell')
+    .option('--allow-shell-env', 'with -e: shell variables win over the env file, which may be missing (meant for CI)')
     .option('--pipe', 'raw output — no color/style (for piping/parsing)')
     .option('--debug', 'log every n8n API call (secrets redacted) to stderr');
 
   const envOf = () => program.opts().env as string | undefined;
+  const envOpts = () => ({ allowShellEnv: !!program.opts().allowShellEnv });
 
   // Enable color per run unless --pipe (anywhere on the line), a non-TTY
   // stdout, or NO_COLOR. Scanning argv keeps --pipe position-independent.
@@ -302,7 +305,9 @@ export function buildProgram(): Command {
         try { config = JSON.parse(readFileSync(join(cwd, 'n8c.config.json'), 'utf8')); } catch {}
         const database = config.database ?? 'sqlite';
         const env = envOf() ?? config.defaultEnv ?? 'default';
-        const vars = { ...loadEnv(cwd, env), ...process.env };
+        // The same rule as every other command: an explicit -e is strict (see readEnv).
+        const vars = readEnv(cwd, { name: env, explicit: envOf() !== undefined, ...envOpts() }).values;
+        registerConnectionSecrets(vars);
         if (database === 'mongodb' && !vars.MONGO_URI) { console.log('DB setup skipped (no MONGO_URI configured yet)'); return; }
         const { createStore } = await import('./store/factory.ts');
         const store = await createStore(database, vars as any, { collectionPrefix: config.collectionPrefix, collections: config.collections, sqlite: config.sqlite });
@@ -324,7 +329,7 @@ export function buildProgram(): Command {
     .description('diff desired files vs live n8n + Mongo; write .states/n8c.state.<env>.json')
     .option('--destroy', 'include deletes for workflows on the server but absent from files')
     .action(async (opts) => {
-      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
         const { computePlan, writeState } = await import('./engine/state.ts');
         // Transient only — never written to State/disk (Fix 1: the message can carry
@@ -339,7 +344,7 @@ export function buildProgram(): Command {
           if (listError) {
             console.log(danger('! could not list credentials on n8n — this plan compared files against the local DB only'));
             console.log(dim('  an expired API key or missing permission will do this; credential drift on n8n is NOT reflected above'));
-            console.log(dim(`  n8n said: ${listError}`));
+            console.log(dim(`  n8n said: ${maskSecrets(listError)}`));
           } else {
             // Listing succeeded (so the diff above IS accurate) but the follow-up
             // baseline snapshot failed — a different, narrower degradation. Saying
@@ -360,7 +365,7 @@ export function buildProgram(): Command {
     .option('-m, --message <msg>', 'note recorded on the release (shown in `n8c list`)')
     .option('--no-verify', 're-check nothing on n8n before applying (not recommended)')
     .action(async (opts) => {
-      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
         const { computePlan, readState, desiredBundleChecksum, writeState } = await import('./engine/state.ts');
         const { applyFromState } = await import('./engine/apply-state.ts');
@@ -387,7 +392,7 @@ export function buildProgram(): Command {
           // read, so a store failure on either surfaces as 'stop' here, not a crash.
           const outcome = await verifyBeforeApply(ctx, state);
           if (outcome.decision === 'stop') {
-            console.error(danger(`! cannot verify n8n state: ${outcome.error}`));
+            console.error(danger(`! cannot verify n8n state: ${maskSecrets(String(outcome.error))}`));
             console.error(dim('  re-run with --no-verify to apply without checking'));
             process.exitCode = 1; return;
           }
@@ -431,7 +436,7 @@ export function buildProgram(): Command {
     .description('list generation versions (releases), newest first')
     .option('--full', 'show untruncated messages')
     .action(async (opts) => {
-      const { ctx, store } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { ctx, store } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
         for (const gen of groupByGeneration(await readGenerations(store, ctx))) console.log(renderGeneration(gen, !!opts.full));
       } finally { await store.close(); }
@@ -444,7 +449,7 @@ export function buildProgram(): Command {
     .option('-y, --yes', 'skip the overwrite confirmation (for non-interactive use)')
     .option('-m, --message <msg>')
     .action(async (opts) => {
-      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
         // pull rewrites files under the n8c root to mirror n8n's current state —
         // it OVERWRITES and PRUNES entity dirs, so any un-pulled local edits are
@@ -509,7 +514,7 @@ export function buildProgram(): Command {
         if (opts.export !== false) {
           // regenerate types first — the exported files `import type` from it
           try { await writeTypesFile(store, ctx, root); console.log('  ' + info('↳ types regenerated')); }
-          catch (e: any) { console.error('  ' + `⚠ types skipped: ${String(e?.message ?? e)}`); }
+          catch (e: any) { console.error('  ' + `⚠ types skipped: ${maskSecrets(String(e?.message ?? e))}`); }
           for (const p of pulled) {
             if (!p.result.docs.length) continue;
             try {
@@ -517,7 +522,7 @@ export function buildProgram(): Command {
               console.log('  ' + info(`↳ exported ${p.g} to files`));
               printSecretWarnings(warns);
             } catch (e: any) {
-              console.error('  ' + `⚠ export skipped for ${p.g}: ${String(e?.message ?? e)}`);
+              console.error('  ' + `⚠ export skipped for ${p.g}: ${maskSecrets(String(e?.message ?? e))}`);
             }
           }
         }
@@ -528,7 +533,7 @@ export function buildProgram(): Command {
   program.command('types')
     .description('generate n8c/n8c.types.ts — credential field types (from n8n) + entity shapes')
     .action(async () => {
-      const { ctx, store, root } = await buildContext(process.cwd(), 'credentials', envOf());
+      const { ctx, store, root } = await buildContext(process.cwd(), 'credentials', envOf(), envOpts());
       try { console.log(`types written → ${await writeTypesFile(store, ctx, root)}`); }
       finally { await store.close(); }
     });
@@ -540,7 +545,7 @@ export function buildProgram(): Command {
     .description('dump all n8c collections (records + indexes) to a backup file')
     .option('-o, --out <file>', 'output file', 'db.n8c-backup')
     .action(async (opts) => {
-      const { store } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { store } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
         const { dumpBackup } = await import('./engine/backup.ts');
         const file = await dumpBackup(store.backupDb(), pkgVersion());
@@ -552,7 +557,7 @@ export function buildProgram(): Command {
   db.command('import [file]')
     .description('recreate collections + import records from a backup file (drops existing n8c collections)')
     .action(async (fileArg?: string) => {
-      const { store } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { store } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
         const { restoreBackup } = await import('./engine/backup.ts');
         const data = JSON.parse(readFileSync(fileArg ?? 'db.n8c-backup', 'utf8'));
@@ -587,7 +592,7 @@ export function buildProgram(): Command {
     .description('roll every kind back to a generation version (rollback); then `plan`/`apply`, or --apply now')
     .option('--apply', 'materialize → plan → apply in one shot (incident rollback)')
     .action(async (ref: string, opts) => {
-      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
         // An apply writes ALL kinds under one shared generation, so resolving the
         // ref (short hash or full versionId) gives one versionId to restore across
@@ -627,7 +632,7 @@ export function buildProgram(): Command {
   program.command('drop <generations...>')
     .description('delete generation versions from history (each drops across every kind); live docs untouched')
     .action(async (refs: string[]) => {
-      const { ctx, store } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { ctx, store } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
         // Resolve each ref (short hash or full versionId) to a generation, then
         // delete it across every kind it covers.
@@ -688,5 +693,6 @@ if (isEntryPoint()) {
   // so they're accepted after any subcommand (the preAction hook reads process.argv).
   const argv = process.argv.filter((a) => a !== '--pipe' && a !== '--debug');
   if (argv.slice(2).length === 0) { program.outputHelp(); process.exit(0); } // no command → help
-  program.parseAsync(argv).catch((e) => { console.error(e.message); process.exit(1); });
+  // Last line of defence: whatever escaped, no registered secret reaches the terminal.
+  program.parseAsync(argv).catch((e) => { console.error(maskSecrets(String(e?.message ?? e))); process.exit(1); });
 }
