@@ -79,8 +79,10 @@ function typeOf(v: unknown): string {
 }
 
 // A readable path: settings.callerPolicy, nodes["wf-1"]["Call API"].parameters.url, exclude[1].
-function at(path: Seg[]): string {
+// A key `hide` picks shows as [<key>].
+function at(path: Seg[], hide = (_key: string) => false): string {
   return path.map((s, i) => typeof s === 'number' ? `[${s}]`
+    : hide(s) ? '[<key>]'
     : /^[A-Za-z_$][\w$]*$/.test(s) ? (i ? '.' : '') + s
     : `[${JSON.stringify(s)}]`).join('');
 }
@@ -390,4 +392,37 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
     }
   }
   return problems;
+}
+
+// ---- forbid --------------------------------------------------------------------
+
+export interface ForbiddenHit { text: string; path: string; node?: string; }
+
+// Where any forbidden text appears in a body, by path and node name, ignoring
+// case. Keys are searched too: they are sent like values. A hit gives the text as
+// the overlay wrote it and never the rest of the string, which may hold a secret;
+// for the same reason a key holding the text shows in a path as [<key>].
+export function findForbidden(body: unknown, forbid: string[]): ForbiddenHit[] {
+  const texts = forbid.filter((t) => t !== '');
+  const holds = (s: string): string[] => texts.filter((t) => s.toLowerCase().includes(t.toLowerCase()));
+  const hits: ForbiddenHit[] = [];
+  const report = (s: string, path: Seg[], node: string | undefined): void => {
+    const where = at(path, (seg) => holds(seg).length > 0) || '(body)';
+    for (const text of holds(s)) hits.push(node === undefined ? { text, path: where } : { text, path: where, node });
+  };
+  const walk = (v: unknown, path: Seg[], node: string | undefined): void => {
+    if (typeof v === 'string') report(v, path, node);
+    else if (Array.isArray(v)) {
+      // Only the body's own nodes name a node.
+      const named = path.length === 1 && path[0] === 'nodes';
+      v.forEach((x, i) => walk(x, [...path, i], named && isPlainObject(x) && typeof x.name === 'string' ? x.name : node));
+    } else if (isPlainObject(v)) {
+      for (const [k, x] of Object.entries(v)) {
+        report(k, [...path, k], node);
+        walk(x, [...path, k], node);
+      }
+    }
+  };
+  walk(body, [], undefined);
+  return hits;
 }

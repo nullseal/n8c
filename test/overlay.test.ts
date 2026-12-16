@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { overlayPath, loadOverlay, importUrl, isExcluded, applyOverlay, checkOverlay, nodesOf } from '../src/overlay.ts';
+import { overlayPath, loadOverlay, importUrl, isExcluded, applyOverlay, checkOverlay, nodesOf, findForbidden } from '../src/overlay.ts';
 
 // A stand-in for src/vars.ts: require() throws without the value, like the real one.
 function ctx(env = 'prod', values: Record<string, string> = {}) {
@@ -677,4 +677,84 @@ test('checkOverlay: a tree without some kinds has none of their localIds', () =>
     'n8c.overlay.prod.ts: exclude: no workflow, credential or prompt has the localId "support" — check the folder name',
     'n8c.overlay.prod.ts: credentials.mongo: there is no credential "mongo" — check the credential\'s folder name',
   ]);
+});
+
+// ---- findForbidden ---------------------------------------------------------------
+
+test('findForbidden: where the text is, by path and node name', () => {
+  assert.deepEqual(findForbidden(workflow(), ['old.example.com']), [
+    { text: 'old.example.com', path: 'nodes[0].parameters.url', node: 'Call API' },
+    { text: 'old.example.com', path: 'nodes[1].parameters.jsCode', node: 'Shape' },
+    { text: 'old.example.com', path: 'description' },
+  ]);
+  assert.deepEqual(findForbidden(prompt(), ['old.example.com']), [
+    { text: 'old.example.com', path: 'content' },
+    { text: 'old.example.com', path: 'blocks[0].text' },
+  ]);
+});
+
+test('findForbidden: nothing found, nothing forbidden, or an empty entry gives no hits', () => {
+  assert.deepEqual(findForbidden(workflow(), ['gone.example.com']), []);
+  assert.deepEqual(findForbidden(workflow(), []), []);
+  assert.deepEqual(findForbidden(workflow(), ['']), []);
+});
+
+test('findForbidden: each text once per string; several texts in one string each count', () => {
+  const body = { content: 'old.example.com, old.example.com and staging.example.com' };
+  assert.deepEqual(findForbidden(body, ['old.example.com', 'staging.example.com', 'prod.example.com']), [
+    { text: 'old.example.com', path: 'content' },
+    { text: 'staging.example.com', path: 'content' },
+  ]);
+});
+
+test('findForbidden: case does not hide the text, and text is reported as the overlay wrote it', () => {
+  assert.deepEqual(findForbidden({ url: 'HTTP://OLD.Example.COM/x' }, ['old.example.com']), [{ text: 'old.example.com', path: 'url' }]);
+});
+
+test('findForbidden: never reports the rest of the string', () => {
+  const body = { nodes: [{ name: 'Call', parameters: { url: 'https://old.example.com/?token=s3cr3t-tok' } }] };
+  const hits = findForbidden(body, ['old.example.com']);
+  assert.deepEqual(hits, [{ text: 'old.example.com', path: 'nodes[0].parameters.url', node: 'Call' }]);
+  assert.ok(!JSON.stringify(hits).includes('s3cr3t'));
+});
+
+test('findForbidden: object keys are searched too, and a key holding the text is never printed', () => {
+  const body = {
+    'old.example.com?k=s3cr3t': 1,
+    nodes: [{ name: 'Call', parameters: { headers: { 'X-old.example.com-k=s3cr3t': { v: 'old.example.com' } } } }],
+  };
+  const hits = findForbidden(body, ['old.example.com']);
+  assert.deepEqual(hits, [
+    { text: 'old.example.com', path: '[<key>]' },
+    { text: 'old.example.com', path: 'nodes[0].parameters.headers[<key>]', node: 'Call' },
+    { text: 'old.example.com', path: 'nodes[0].parameters.headers[<key>].v', node: 'Call' },
+  ]);
+  assert.ok(!JSON.stringify(hits).includes('s3cr3t'));
+});
+
+test('findForbidden: meta, ids and connections are searched, since they are sent too', () => {
+  const body = workflow();
+  body.nodes[0].parameters.url = 'https://api.example.com';
+  body.nodes[1].parameters.jsCode = 'return [];';
+  body.description = '';
+  body.meta.origin = 'old.example.com';
+  body.connections['Call API'].main[0][0].type = 'old.example.com';
+  assert.deepEqual(findForbidden(body, ['old.example.com']).map((h) => h.path), ['connections["Call API"].main[0][0].type', 'meta.origin']);
+});
+
+test('findForbidden: a node without a name, a body that is a string, and other values', () => {
+  assert.deepEqual(findForbidden({ nodes: [{ parameters: { u: 'old.example.com' } }, 'old.example.com'] }, ['old.example.com']), [
+    { text: 'old.example.com', path: 'nodes[0].parameters.u' },
+    { text: 'old.example.com', path: 'nodes[1]' },
+  ]);
+  assert.deepEqual(findForbidden('see old.example.com', ['old.example.com']), [{ text: 'old.example.com', path: '(body)' }]);
+  assert.deepEqual(findForbidden({ n: 1, b: true, z: null, d: undefined }, ['1', 'true', 'null']), []);
+  assert.deepEqual(findForbidden({ list: { nodes: [{ name: 'Nested', u: 'old.example.com' }] } }, ['old.example.com']),
+    [{ text: 'old.example.com', path: 'list.nodes[0].u' }], 'only the body\'s own nodes name a node');
+});
+
+test('findForbidden: does not change the body', () => {
+  const body = deepFreeze(workflow());
+  findForbidden(body, ['old.example.com']);
+  assert.deepEqual(body, workflow());
 });
