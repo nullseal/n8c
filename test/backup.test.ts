@@ -22,9 +22,9 @@ test('dumpBackup captures every collection\'s records and indexes', async () => 
     n8c_workflows: { docs: [{ _id: 1, localId: 'w', mode: 'live' }], indexes: [{ name: 'live', key: { localId: 1 } }] },
     n8c_prompt_contents: { docs: [{ _id: 2, key: 'main_triage', content: 'x', mode: 'live' }], indexes: [] },
   });
-  const file = await dumpBackup(db, '0.1.0', 'ai-mykingdom');
+  const file = await dumpBackup(db, '0.1.0', 'example-db');
   assert.equal(file.format, 'n8c-backup/1');
-  assert.equal(file.db, 'ai-mykingdom');
+  assert.equal(file.db, 'example-db');
   assert.deepEqual(file.collections.n8c_workflows.docs, [{ _id: 1, localId: 'w', mode: 'live' }]);
   assert.equal(file.collections.n8c_workflows.indexes[0].name, 'live');
   assert.equal(file.collections.n8c_prompt_contents.docs.length, 1);
