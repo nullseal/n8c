@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 // An in-memory n8n that answers through a `fetch` function, so tests run the real
 // clients (src/n8n/v2.ts, v3.ts) against it, and can run two instances with
@@ -38,6 +39,9 @@ const READ_ONLY = ['id', 'active', 'createdAt', 'updatedAt', 'isArchived', 'vers
 // Node types that declare webhooks, so n8n gives each such node a webhookId when it
 // is saved without one. n8n asks the node type; the fake knows only these, not the
 // service triggers (GitHub's and the like) that declare webhooks too.
+// Settings n8n stores only when they differ from its default, 'DEFAULT' meaning the
+// default; see removeDefaultValues.
+const DEFAULT_SETTINGS = ['errorWorkflow', 'timezone', 'saveDataErrorExecution', 'saveDataSuccessExecution', 'saveManualExecutions', 'saveExecutionProgress'];
 const WEBHOOK_TYPES = [
   'n8n-nodes-base.webhook', 'n8n-nodes-base.wait', 'n8n-nodes-base.form', 'n8n-nodes-base.formTrigger',
   '@n8n/n8n-nodes-langchain.chatTrigger', '@n8n/n8n-nodes-langchain.mcpTrigger',
@@ -110,6 +114,18 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     }
     return undefined;
   }
+  // n8n's WorkflowHelpers.removeDefaultValues, which an update runs on the merged
+  // settings (a create does not): a value at n8n's default is not stored.
+  function removeDefaultValues(settings: Record<string, any>): Record<string, any> {
+    const out = { ...settings };
+    for (const k of DEFAULT_SETTINGS) if (out[k] === 'DEFAULT') delete out[k];
+    if (out.executionTimeout === -1) delete out.executionTimeout; // n8n's default timeout
+    if (!out.credentialResolverId) delete out.credentialResolverId;
+    // 3.3 redacts callers' executions unless told not to, so true is the default.
+    if (atLeast('3.3') && out.redactCallerExecutions === true) delete out.redactCallerExecutions;
+    return out;
+  }
+
   // What n8n adds to the nodes it saves: an id for a node without one, and a
   // webhookId for a node with webhooks that has none.
   const withServerIds = (nodes: any[]) => nodes.map((n) => ({
@@ -214,9 +230,15 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     if (refused) return refused;
     if (!row) return notFound();
     if (row.isArchived) return badRequest('Cannot update an archived workflow.');
+    // A new version only when the graph changes, compared as sent, before the
+    // server adds node ids: a rename or a settings change keeps the versionId.
+    const changed = (k: string) => k in body && !isDeepStrictEqual(body[k], row[k]);
+    const newVersion = changed('nodes') || changed('connections') || changed('nodeGroups');
     Object.assign(row, {
-      name: body.name, nodes: withServerIds(body.nodes), connections: body.connections, settings: body.settings,
-      versionId: randomUUID(), updatedAt: now(),
+      name: body.name, nodes: withServerIds(body.nodes), connections: body.connections,
+      // The sent settings are merged into the saved ones, so a key left out is kept.
+      settings: removeDefaultValues({ ...row.settings, ...body.settings }),
+      versionId: newVersion ? randomUUID() : row.versionId, updatedAt: now(),
     });
     // Left out means unchanged, as in n8n.
     for (const k of ['description', 'staticData', 'pinData', 'nodeGroups']) if (k in body) row[k] = body[k];
@@ -231,8 +253,10 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     // answers 405 whether or not the workflow exists.
     if (!atLeast('2.22')) return { status: 405, body: { message: 'POST method not allowed' } };
     if (!row) return notFound();
-    // An archived workflow is never published.
-    Object.assign(row, { isArchived: true, activeVersionId: null, active: false, updatedAt: now() });
+    // The Public API archives with skipArchived: archiving again answers the row as it is.
+    if (row.isArchived) return ok(row);
+    // An archived workflow is never published; n8n saves it as a new version.
+    Object.assign(row, { isArchived: true, activeVersionId: null, active: false, versionId: randomUUID(), updatedAt: now() });
     return ok(row);
   }
 

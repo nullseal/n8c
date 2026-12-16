@@ -372,6 +372,72 @@ test('update replaces the content with a new versionId and updatedAt', async () 
   assert.deepEqual(n8n.workflows.get(a.id), r.body);
 });
 
+test('update merges the sent settings into the saved ones, then drops those at their default, on every version', async () => {
+  for (const v of VERSIONS) {
+    const n8n = one(v);
+    const a = await create(n8n, wf('A', { settings: { timezone: 'Europe/Paris', saveManualExecutions: true, executionTimeout: 60 } }));
+    const merged = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { settings: { executionOrder: 'v1' } }));
+    assert.deepEqual(merged.body.settings, { timezone: 'Europe/Paris', saveManualExecutions: true, executionTimeout: 60, executionOrder: 'v1' }, v);
+    const defaults = {
+      errorWorkflow: 'DEFAULT', timezone: 'DEFAULT', saveDataErrorExecution: 'DEFAULT', saveDataSuccessExecution: 'DEFAULT',
+      saveManualExecutions: 'DEFAULT', saveExecutionProgress: 'DEFAULT', executionTimeout: -1, credentialResolverId: '',
+    };
+    const cleared = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { settings: defaults }));
+    assert.deepEqual(cleared.body.settings, { executionOrder: 'v1' }, v);
+    assert.deepEqual(n8n.workflows.get(a.id).settings, { executionOrder: 'v1' }, v);
+  }
+});
+
+test('redactCallerExecutions: true is a default 3.3 drops on update; 2.14 and 2.22 keep it', async () => {
+  for (const v of VERSIONS) {
+    const n8n = one(v);
+    const a = await create(n8n, wf('A'));
+    const on = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { settings: { redactCallerExecutions: true } }));
+    assert.deepEqual(on.body.settings, v === '3.3' ? {} : { redactCallerExecutions: true }, v);
+    const off = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { settings: { redactCallerExecutions: false } }));
+    assert.deepEqual(off.body.settings, { redactCallerExecutions: false }, v);
+  }
+});
+
+test('create keeps the settings as sent, defaults included', async () => {
+  const settings = { timezone: 'DEFAULT', executionTimeout: -1 };
+  assert.deepEqual((await create(one(), wf('A', { settings }))).settings, settings);
+});
+
+test('versionId changes only when the sent nodes or connections differ from the saved ones, on every version', async () => {
+  for (const v of VERSIONS) {
+    const n8n = one(v);
+    const node = { id: 'n1', name: 'Set', type: 'n8n-nodes-base.set', typeVersion: 3, position: [0, 0], parameters: {} };
+    const a = await create(n8n, wf('A', { nodes: [node] }));
+    const same = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A2', { nodes: [node], settings: { timezone: 'UTC' }, staticData: { x: 1 }, pinData: { Set: [] } }));
+    assert.equal(same.status, 200);
+    assert.equal(same.body.versionId, a.versionId, `${v}: name, settings, staticData and pinData make no new version`);
+    assert.notEqual(same.body.updatedAt, a.updatedAt, v);
+    const moved = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A2', { nodes: [{ ...node, position: [10, 0] }] }));
+    assert.notEqual(moved.body.versionId, a.versionId, `${v}: nodes`);
+    const linked = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A2', { nodes: moved.body.nodes, connections: { Set: { main: [[]] } } }));
+    assert.notEqual(linked.body.versionId, moved.body.versionId, `${v}: connections`);
+  }
+});
+
+test('n8n compares the nodes as sent, so a node sent again without the id it was given makes a new version', async () => {
+  const n8n = one();
+  const bare = { name: 'Set', type: 'n8n-nodes-base.set', typeVersion: 3, position: [0, 0], parameters: {} };
+  const a = await create(n8n, wf('A', { nodes: [bare] }));
+  const again = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { nodes: [bare] }));
+  assert.notEqual(again.body.versionId, a.versionId);
+});
+
+test('on 3.3 a change to nodeGroups makes a new version as well', async () => {
+  const n8n = one('3.3');
+  const a = await create(n8n, wf('A'));
+  const groups = [{ id: 'g1', name: 'Group', nodeIds: [] }];
+  const grouped = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { nodeGroups: groups }));
+  assert.notEqual(grouped.body.versionId, a.versionId);
+  const same = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { nodeGroups: groups }));
+  assert.equal(same.body.versionId, grouped.body.versionId);
+});
+
 test('update of a workflow that does not exist is 404', async () => {
   assertNotFound(await call(one(), 'PUT', `${W}/one0000000000999`, wf('A')));
 });
@@ -573,7 +639,8 @@ test('update of a published workflow publishes the new version', async () => {
   const n8n = one();
   const a = await create(n8n, wf('A'));
   await publish(n8n, a.id);
-  const u = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A2'));
+  const nodes = [{ id: 'n1', name: 'Set', type: 'n8n-nodes-base.set', typeVersion: 3, position: [0, 0], parameters: {} }];
+  const u = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A2', { nodes }));
   assert.equal(u.status, 200);
   assert.notEqual(u.body.versionId, a.versionId);
   assert.equal(u.body.activeVersionId, u.body.versionId);
@@ -627,8 +694,11 @@ test('archive works from 2.22: the workflow is archived and unpublished', async 
     assert.equal(r.body.activeVersionId, null);
     assert.equal(r.body.active, false);
     assert.notEqual(r.body.updatedAt, on.updatedAt);
+    assert.notEqual(r.body.versionId, on.versionId, 'archiving saves a new version');
     assert.deepEqual(n8n.workflows.get(a.id), r.body);
-    assert.equal((await call(n8n, 'POST', `${W}/${a.id}/archive`)).status, 200, 'archiving again changes nothing and is not an error');
+    const again = await call(n8n, 'POST', `${W}/${a.id}/archive`);
+    assert.equal(again.status, 200, 'archiving again is not an error');
+    assert.deepEqual(again.body, r.body, 'and changes nothing');
     assertNotFound(await call(n8n, 'POST', `${W}/one0000000000999/archive`));
   }
 });
