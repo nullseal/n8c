@@ -595,3 +595,131 @@ test('updatedAt changes on every workflow write, even within one millisecond', a
   assert.deepEqual([...seen].sort(), seen);
   assert.equal(new Set(seen).size, seen.length);
 });
+
+// ---- Credentials
+
+const cred = (name: string, data: Record<string, unknown> = { name: 'X-Key', value: 'secret-1' }) => ({ name, type: 'httpHeaderAuth', data });
+
+test('a created credential answers without data; the server keeps the data', async () => {
+  const n8n = one();
+  const r = await call(n8n, 'POST', C, cred('Key'));
+  assert.equal(r.status, 200);
+  assert.match(r.body.id, /^one[A-Za-z0-9]{13}$/);
+  assert.equal(r.body.name, 'Key');
+  assert.equal(r.body.type, 'httpHeaderAuth');
+  assert.ok(!('data' in r.body));
+  assert.ok(!Number.isNaN(Date.parse(r.body.updatedAt)));
+  assert.deepEqual(n8n.credentials.get(r.body.id).data, { name: 'X-Key', value: 'secret-1' });
+});
+
+test('a credential without name, type or data, or with data that is not an object, is 400', async () => {
+  const n8n = one();
+  for (const key of ['name', 'type', 'data']) {
+    const body: any = cred('Key');
+    delete body[key];
+    const r = await call(n8n, 'POST', C, body);
+    assert.equal(r.status, 400, key);
+    assert.equal(r.body.message, `request/body must have required property '${key}'`);
+  }
+  assert.equal((await call(n8n, 'POST', C, { ...cred('Key'), data: 'secret' })).status, 400);
+  assert.equal((await call(n8n, 'POST', C, 'Key')).status, 400);
+  assert.equal(n8n.credentials.size, 0);
+});
+
+test('the credential list has id, name, type and updatedAt, never data, in pages of 100', async () => {
+  const n8n = one();
+  for (let i = 0; i < 101; i++) await call(n8n, 'POST', C, cred(`K${i}`));
+  const p1 = (await call(n8n, 'GET', C)).body;
+  assert.equal(p1.data.length, 100);
+  for (const c of p1.data) {
+    assert.ok(!('data' in c));
+    for (const k of ['id', 'name', 'type', 'updatedAt']) assert.ok(k in c, k);
+  }
+  const p2 = (await call(n8n, 'GET', `${C}?cursor=${encodeURIComponent(p1.nextCursor)}`)).body;
+  assert.deepEqual(p2.data.map((c: any) => c.name), ['K100']);
+  assert.equal(p2.nextCursor, null);
+});
+
+test('PATCH renames, and replaces data, merges it with isPartialData, or keeps it when left out', async () => {
+  const n8n = one();
+  const k = (await call(n8n, 'POST', C, cred('Key', { name: 'X-Key', value: 'v1' }))).body;
+  let r = await call(n8n, 'PATCH', `${C}/${k.id}`, { name: 'Key 2', type: 'httpHeaderAuth', isPartialData: true });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.name, 'Key 2');
+  assert.ok(!('data' in r.body));
+  assert.notEqual(r.body.updatedAt, k.updatedAt);
+  assert.deepEqual(n8n.credentials.get(k.id).data, { name: 'X-Key', value: 'v1' }, 'kept when left out');
+  r = await call(n8n, 'PATCH', `${C}/${k.id}`, { name: 'Key 2', type: 'httpHeaderAuth', isPartialData: true, data: { value: 'v2' } });
+  assert.deepEqual(n8n.credentials.get(k.id).data, { name: 'X-Key', value: 'v2' }, 'merged');
+  r = await call(n8n, 'PATCH', `${C}/${k.id}`, { data: { value: 'v3' } });
+  assert.deepEqual(n8n.credentials.get(k.id).data, { value: 'v3' }, 'replaced');
+  assert.equal(n8n.credentials.get(k.id).name, 'Key 2');
+  assert.equal((await call(n8n, 'PATCH', `${C}/${k.id}`, { data: 'v4' })).status, 400);
+  assert.equal((await call(n8n, 'PATCH', `${C}/${k.id}`, 'v4')).status, 400);
+});
+
+test('PATCH and DELETE of a credential that does not exist are 404', async () => {
+  const n8n = one();
+  assertNotFound(await call(n8n, 'PATCH', `${C}/one0000000000999`, { name: 'x' }));
+  assertNotFound(await call(n8n, 'DELETE', `${C}/one0000000000999`));
+});
+
+test('DELETE removes a credential and answers without data', async () => {
+  const n8n = one();
+  const k = (await call(n8n, 'POST', C, cred('Key'))).body;
+  const r = await call(n8n, 'DELETE', `${C}/${k.id}`);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.id, k.id);
+  assert.ok(!('data' in r.body));
+  assert.equal(n8n.credentials.size, 0);
+});
+
+test('updatedAt changes on every credential write', async () => {
+  const n8n = one();
+  const k = (await call(n8n, 'POST', C, cred('Key'))).body;
+  const a = (await call(n8n, 'PATCH', `${C}/${k.id}`, { name: 'a' })).body;
+  const b = (await call(n8n, 'PATCH', `${C}/${k.id}`, { name: 'b' })).body;
+  assert.ok(k.updatedAt < a.updatedAt && a.updatedAt < b.updatedAt, JSON.stringify([k.updatedAt, a.updatedAt, b.updatedAt]));
+});
+
+test('the real clients create, list, update and delete credentials', async () => {
+  const n8n = one('2.22');
+  const client = new N8nClientV2(n8n.base, 'KEY', n8n.fetch);
+  const k = await client.createCredential(cred('Key'));
+  assert.deepEqual((await client.listCredentials()).map((c) => c.id), [k.id]);
+  const u = await client.updateCredential(k.id, { name: 'Key', type: 'httpHeaderAuth', isPartialData: true, data: { value: 'secret-2' } });
+  assert.notEqual(u.updatedAt, k.updatedAt);
+  assert.equal(n8n.credentials.get(k.id).data.value, 'secret-2');
+  await client.deleteCredential(k.id);
+  assert.equal(n8n.credentials.size, 0);
+});
+
+test('workflows and credentials never get the same ID, and IDs a test put in the maps are skipped', async () => {
+  const n8n = one();
+  n8n.workflows.set('one0000000000001', { id: 'one0000000000001' });
+  const k = (await call(n8n, 'POST', C, cred('Key'))).body;
+  const a = await create(n8n, wf('A'));
+  assert.deepEqual([k.id, a.id], ['one0000000000002', 'one0000000000003']);
+});
+
+test('an idPrefix that runs out of room for more IDs says so', async () => {
+  const n8n = fakeN8n({ base: 'https://one.example.com', version: '3.3', idPrefix: 'x'.repeat(15) });
+  for (let i = 0; i < 35; i++) await create(n8n, wf(`W${i}`));
+  const r = await n8n.fetch(`${n8n.base}${W}`, { method: 'POST', body: JSON.stringify(wf('one too many')) }).then(() => 'answered', (e) => e.message);
+  assert.match(r, /idPrefix "x{15}" leaves no room for more IDs/);
+});
+
+// ---- Projects are not modelled, and say so
+
+test('projectId on a 3.3 create, on any credential create, or on a list is a missing rule, not a silent pass', async () => {
+  const n8n = one('3.3');
+  for (const [method, path, body] of [['POST', W, wf('A', { projectId: 'p1' })], ['POST', C, { ...cred('Key'), projectId: 'p1' }], ['GET', `${W}?projectId=p1`, undefined]] as const) {
+    const r = await call(n8n, method, path, body);
+    assert.equal(r.status, 404, `${method} ${path}`);
+    assert.match(r.body.message, /no rule.*project/);
+  }
+  assert.equal(n8n.workflows.size + n8n.credentials.size, 0);
+  // Before 2.33 n8n's workflow schema has no projectId: an ordinary additional property.
+  assert.equal((await call(one('2.22'), 'POST', W, wf('A', { projectId: 'p1' }))).body.message, ADDITIONAL);
+  await assert.rejects(new N8nClientV3(n8n.base, 'KEY', n8n.fetch, 'p1').createWorkflow(wf('A')), /no rule/);
+});

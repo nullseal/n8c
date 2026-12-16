@@ -39,6 +39,9 @@ type Reply = { status: number; body?: unknown };
 const ok = (body: unknown): Reply => ({ status: 200, body });
 const badRequest = (message: string): Reply => ({ status: 400, body: { message } });
 const notFound = (): Reply => ({ status: 404, body: { message: 'Not Found' } });
+// Projects (and so transfers) are not modelled: a request that needs one is a
+// missing rule, never a silent pass that leaves everything in one project.
+const noProjects = (what: string): Reply => ({ status: 404, body: { message: `fake n8n has no rule for projects (${what}): it does not model them` } });
 const isObject = (v: unknown): v is Record<string, any> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix: string }): FakeN8n {
@@ -73,6 +76,8 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   // The same checks n8n's request validator makes, in its order, before any handler runs.
   function checkWorkflowBody(body: unknown, creating: boolean): Reply | undefined {
     if (!isObject(body)) return badRequest('request/body must be object');
+    // n8n takes projectId on create from 2.33; before that it is just another key.
+    if (creating && rank >= 2 && 'projectId' in body) return noProjects('POST /api/v1/workflows');
     for (const k of READ_ONLY) if (k in body) return badRequest(`request/body/${k} is read-only`);
     for (const k of Object.keys(body)) {
       if (!WORKFLOW_KEYS.includes(k) && !(k === 'description' && descriptionAllowed(creating))) return badRequest('request/body must NOT have additional properties');
@@ -116,6 +121,36 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     }
     Object.assign(row, { activeVersionId: on ? row.versionId : null, active: on, updatedAt: now() });
     return ok(row);
+  }
+
+  // Credentials: the stored row has `data`; no answer ever does.
+  const publicCredential = (row: any) => { const { data: _secret, ...rest } = row; return rest; };
+  const checkCredentialData = (body: Record<string, any>): Reply | undefined =>
+    ('data' in body && !isObject(body.data) ? badRequest('request/body/data must be object') : undefined);
+  function createCredential(body: unknown): Reply {
+    if (!isObject(body)) return badRequest('request/body must be object');
+    // 2.14 ignores projectId here and 2.22 honours it; neither is modelled.
+    if ('projectId' in body) return noProjects('POST /api/v1/credentials');
+    for (const k of ['name', 'type', 'data']) if (!(k in body)) return badRequest(`request/body must have required property '${k}'`);
+    const refused = checkCredentialData(body);
+    if (refused) return refused;
+    const t = now();
+    const row = { id: newId(), name: body.name, type: body.type, data: body.data, createdAt: t, updatedAt: t };
+    credentials.set(row.id, row);
+    return ok(publicCredential(row));
+  }
+  // isPartialData merges the given fields into the stored data; without it the
+  // given data replaces it. Left out, data is kept.
+  function updateCredential(row: any, body: unknown): Reply {
+    if (!isObject(body)) return badRequest('request/body must be object');
+    const refused = checkCredentialData(body);
+    if (refused) return refused;
+    if (!row) return notFound();
+    if (body.name !== undefined) row.name = body.name;
+    if (body.type !== undefined) row.type = body.type;
+    if (body.data !== undefined) row.data = body.isPartialData ? { ...row.data, ...body.data } : body.data;
+    row.updatedAt = now();
+    return ok(publicCredential(row));
   }
 
   const listed = (row: any) => { const { description: _omitted, ...rest } = row; return rest; };
@@ -164,45 +199,63 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     return ok(row);
   }
 
-  function route(method: string, path: string, body: any): Reply {
+  function archiveWorkflow(row: any): Reply {
+    // Before 2.15 the path matches GET /workflows/{id}/{versionId} instead, so n8n
+    // answers 405 whether or not the workflow exists.
+    if (rank < 1) return { status: 405, body: { message: 'POST method not allowed' } };
+    if (!row) return notFound();
+    // An archived workflow is never published.
+    Object.assign(row, { isArchived: true, activeVersionId: null, active: false, updatedAt: now() });
+    return ok(row);
+  }
+
+  // Answers one request, or undefined when there is no rule for it.
+  function routeWorkflows(method: string, id: string | undefined, action: string | undefined, query: URLSearchParams, body: unknown): Reply | undefined {
+    if (!id) {
+      if (method === 'GET') return page([...workflows.values()].map(listed), query);
+      if (method === 'POST') return createWorkflow(body);
+      return undefined;
+    }
+    const row = workflows.get(id);
+    if (!action) {
+      if (method === 'GET') return row ? ok(row) : notFound();
+      if (method === 'PUT') return updateWorkflow(row, body);
+      if (method === 'DELETE') return row && workflows.delete(id) ? ok(row) : notFound();
+      return undefined;
+    }
+    if (method !== 'POST') return undefined;
+    // /activate and /deactivate on every version; /publish and /unpublish from 3.x.
+    if (action === 'activate' || (rank >= 2 && action === 'publish')) return row ? setPublished(row, true) : notFound();
+    if (action === 'deactivate' || (rank >= 2 && action === 'unpublish')) return row ? setPublished(row, false) : notFound();
+    if (action === 'archive') return archiveWorkflow(row);
+    return undefined;
+  }
+
+  function routeCredentials(method: string, id: string | undefined, action: string | undefined, query: URLSearchParams, body: unknown): Reply | undefined {
+    if (action) return undefined;
+    if (!id) {
+      if (method === 'GET') return page([...credentials.values()].map(publicCredential), query);
+      if (method === 'POST') return createCredential(body);
+      return undefined;
+    }
+    const row = credentials.get(id);
+    if (method === 'PATCH') return updateCredential(row, body);
+    if (method === 'DELETE') return row && credentials.delete(id) ? ok(publicCredential(row)) : notFound();
+    return undefined;
+  }
+
+  function route(method: string, path: string, body: unknown): Reply {
     const noRule: Reply = { status: 404, body: { message: `fake n8n has no rule for ${method} ${path}` } };
     const url = new URL(path, 'http://fake');
     const m = url.pathname.match(/^\/api\/v1\/(workflows|credentials)(?:\/([^/]+))?(?:\/([^/]+))?$/);
     if (!m) return noRule;
     const [, kind, id, action] = m;
+    if (url.searchParams.has('projectId')) return noProjects(`${method} ${path}`);
+    // The lists take a cursor; nothing takes any other query parameter.
     const isList = method === 'GET' && !id;
     if ([...url.searchParams.keys()].some((k) => !(isList && k === 'cursor'))) return noRule;
-    if (kind === 'workflows') {
-      if (!id) {
-        if (method === 'GET') return page([...workflows.values()].map(listed), url.searchParams);
-        if (method === 'POST') return createWorkflow(body);
-        return noRule;
-      }
-      const row = workflows.get(id);
-      if (!action && method === 'GET') return row ? ok(row) : notFound();
-      if (!action && method === 'PUT') return updateWorkflow(row, body);
-      if (method === 'POST' && action) {
-        // /activate and /deactivate on every version; /publish and /unpublish from 3.x.
-        const on = action === 'activate' || (rank >= 2 && action === 'publish');
-        const off = action === 'deactivate' || (rank >= 2 && action === 'unpublish');
-        if (on || off) return row ? setPublished(row, on) : notFound();
-        if (action === 'archive') {
-          // Before 2.15 the path matches GET /workflows/{id}/{versionId} instead, so
-          // n8n answers 405 whether or not the workflow exists.
-          if (rank < 1) return { status: 405, body: { message: 'POST method not allowed' } };
-          if (!row) return notFound();
-          // An archived workflow is never published.
-          Object.assign(row, { isArchived: true, activeVersionId: null, active: false, updatedAt: now() });
-          return ok(row);
-        }
-      }
-      if (!action && method === 'DELETE') {
-        if (!row) return notFound();
-        workflows.delete(id);
-        return ok(row);
-      }
-    }
-    return noRule;
+    const reply = kind === 'workflows' ? routeWorkflows(method, id, action, url.searchParams, body) : routeCredentials(method, id, action, url.searchParams, body);
+    return reply ?? noRule;
   }
 
   const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
