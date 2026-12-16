@@ -22,9 +22,11 @@ export type Refs = { uses: string[]; blocksPublish: string[]; errorWorkflow?: st
 // pullFromServer invents a localId for it and the n8n id is the ONLY handle apply
 // can delete by. (Rows that DO have a file resolve their id through the mapping.)
 // kept: what the files no longer name that n8n keeps on update (see removedFromFiles).
+// inactive: workflows it calls that the files do not deploy here (excluded, or the
+// folder is gone) and that n8n shows as not active.
 export type PlanRow = {
   localId: string; name: string; status: PlanStatus; checksum: string; nodes?: NodeRow[]; fields?: string[];
-  setActive?: boolean; archived?: boolean; serverId?: string; split?: Split; kept?: string[]; refs?: Refs;
+  setActive?: boolean; archived?: boolean; serverId?: string; split?: Split; kept?: string[]; refs?: Refs; inactive?: string[];
 };
 
 // Put both sides of the diff in ONE credential-id namespace. Files store
@@ -226,6 +228,7 @@ export async function planAgainstServer(store: Store, desc: EntityDescriptor, ro
   const archivedByLocal = new Map(server.map((s: any) => [s.localId, !!s.archived]));
   // What the overlay excludes gets no row, whether or not n8n has it.
   const seen = new Set<string>(excluded[desc.kind]);
+  const deployed = new Set(entries[desc.kind].map((e) => e.localId));
   const rows: PlanRow[] = [];
   for (const e of entries[desc.kind]) {
     seen.add(e.localId);
@@ -243,6 +246,8 @@ export async function planAgainstServer(store: Store, desc: EntityDescriptor, ro
     if (kept.length) row.kept = kept;
     const refs = refsOf(p.uses);
     if (refs) row.refs = refs;
+    const inactive = refs?.blocksPublish.filter((id) => !deployed.has(id) && serverByLocal.get(id)?.active === false);
+    if (inactive?.length) row.inactive = inactive;
     rows.push(row);
   }
   // Deployed on the server but absent from the files → drift the other way.

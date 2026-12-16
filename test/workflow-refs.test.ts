@@ -90,15 +90,37 @@ test('prepareWorkflow: an unlisted raw ID outside the default environment is a p
   } finally { p.done(); }
 });
 
-test('prepareWorkflow: a reference to an excluded workflow is a problem that says so, in every environment', async () => {
+test('prepareWorkflow: a reference to an excluded workflow with no ID here is a problem that says so, in every environment', async () => {
   const overlay = "export default { exclude: ['billing'] };\n";
-  for (const [env, ids, ref] of [['staging', STAGING_IDS, '{{n8c:workflow:billing}}'], ['default', DEFAULT_IDS, 'DefBilling000002']] as const) {
+  for (const [env, ids, ref] of [['staging', STAGING_IDS, '{{n8c:workflow:billing}}'], ['default', { orders: DEFAULT_IDS.orders }, 'DefBilling000002']] as const) {
     const { p, ctx } = await setup(env, ids, overlay);
     try {
       const r = await prepareWorkflow(ctx, 'reports', { name: 'R', nodes: [exec('Call', ref)], connections: {} }, {});
       assert.deepEqual(r.problems, [
         `workflow "reports": node "Call": parameters.workflowId: ${ref} names workflow "billing", which n8c.overlay.${env}.ts excludes, so this environment does not have it — include it, or remove the reference`,
       ], env);
+    } finally { p.done(); }
+  }
+});
+
+test('a reference to an excluded workflow that has an ID here resolves to it: ID fields, text, callerIds and prompts', async () => {
+  const overlay = "export default { exclude: ['billing'] };\n";
+  for (const [env, ids] of [['staging', { ...STAGING_IDS, billing: 'StgBilling000002' }], ['default', DEFAULT_IDS]] as const) {
+    const { p, ctx } = await setup(env, ids, overlay);
+    try {
+      const code = (id: string) => ({ id: 'c1', name: 'Code', type: 'n8n-nodes-base.code', typeVersion: 2, position: [0, 0], parameters: { jsCode: `return '${id}';` } });
+      for (const ref of ['{{n8c:workflow:billing}}', 'DefBilling000002']) {
+        const body = { name: 'R', nodes: [exec('Call', ref), code(ref)], connections: {}, settings: { errorWorkflow: ref, callerIds: `${ref},{{n8c:workflow:orders}}` } };
+        const r = await prepareWorkflow(ctx, 'reports', body, {});
+        assert.deepEqual([r.problems, r.notices, r.pending], [[], [], []], `${env} ${ref}`);
+        assert.equal(r.body.nodes[0].parameters.workflowId, ids.billing);
+        assert.equal(r.body.nodes[1].parameters.jsCode, `return '${ids.billing}';`);
+        assert.deepEqual(r.body.settings, { errorWorkflow: ids.billing, callerIds: `${ids.billing},${ids.orders}` });
+        assert.deepEqual(await workflow.beforePush!(ctx, body, {}), r.body, 'a push sends the same body');
+        const prompt = await resolvePromptDocs(ctx, 'prompts', [{ localId: 'ask', name: 'ask', checksum: 'x', body: { key: 'ask', content: `call ${ref}`, source: { workflow: ref } } }]);
+        assert.deepEqual(prompt.problems, []);
+        assert.deepEqual(prompt.docs[0].resolved ?? prompt.docs[0].body, { key: 'ask', content: `call ${ids.billing}`, source: { workflow: ids.billing } });
+      }
     } finally { p.done(); }
   }
 });

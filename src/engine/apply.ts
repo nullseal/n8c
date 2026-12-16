@@ -146,22 +146,22 @@ function readListedIds(root: string): Record<string, string> | undefined {
 
 export interface RefLookups extends RefOptions {
   localIdOf(n8nId: string): string | undefined; // this environment's n8n ID → localId
-  excluded: ReadonlySet<string>;                // workflows the overlay excludes here
+  excluded: ReadonlySet<string>;                // workflows the overlay excludes and that have no ID here
   forbid: readonly string[];
 }
 
 // The lookups resolveRefs needs for this environment, all by own key, so a localId
-// or an ID such as "constructor" never finds an Object member. An excluded workflow
-// has no ID here, so a reference to it is reported. In the default environment its
-// own mapping counts as listed too: n8c/workflow-ids.json may not exist yet.
+// or an ID such as "constructor" never finds an Object member. A reference to an
+// excluded workflow goes to the copy whose ID is recorded here, and is reported when
+// there is none. In the default environment its own mapping counts as listed too:
+// n8c/workflow-ids.json may not exist yet.
 export async function refOptionsFor(ctx: EntityContext): Promise<RefLookups> {
   const facts = factsOf.get(ctx);
   const isDefaultEnv = ctx.isDefaultEnv ?? ctx.env === 'default';
-  const excluded = facts?.excluded ?? new Set<string>();
   const mapping = await ctx.getDefinitions('workflows');
   // fromEntries and spread define own keys: a "__proto__" key stays a key.
   const pairs = Object.entries(mapping).filter(([, id]) => typeof id === 'string' || typeof id === 'number').map(([localId, id]) => [localId, String(id)]);
-  const ids: Record<string, string> = Object.fromEntries(pairs.filter(([localId]) => !excluded.has(localId)));
+  const ids: Record<string, string> = Object.fromEntries(pairs);
   const localIds: Record<string, string> = Object.fromEntries(pairs.map(([localId, id]) => [id, localId]));
   const listedIds: Record<string, string> = { ...facts?.listedIds, ...(isDefaultEnv ? localIds : {}) };
   return {
@@ -170,7 +170,7 @@ export async function refOptionsFor(ctx: EntityContext): Promise<RefLookups> {
     willExist: (localId) => facts?.deployed.has(localId) ?? false,
     listedIds,
     localIdOf: (n8nId) => (Object.hasOwn(localIds, n8nId) ? localIds[n8nId] : undefined),
-    excluded,
+    excluded: new Set([...(facts?.excluded ?? [])].filter((localId) => !Object.hasOwn(ids, localId))),
     forbid: facts?.forbid ?? [],
   };
 }

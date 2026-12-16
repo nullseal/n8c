@@ -419,7 +419,7 @@ test('warnings: a call n8n would refuse to publish, what the overlay adds, notic
   } finally { p.done(); }
 });
 
-test('warnings: no call is reported to a workflow whose folder is gone, as n8c does not know whether n8n has it published', async () => {
+test('warnings: a call to a workflow whose folder is gone is reported only when n8n shows it inactive', async () => {
   const p = project();
   try {
     const def = environment('default', 'Def');
@@ -429,6 +429,39 @@ test('warnings: no call is reported to a workflow whose folder is gone, as n8c d
     rmSync(join(p.root, 'workflows', 'child'), { recursive: true });
     p.workflow('main', { name: 'Main', active: true, nodes: [trigger, exec('Call', child)], connections: {} });
     assert.deepEqual((await plan(p.root, def)).warnings, []);
+    await def.ctx.n8n.deactivateWorkflow(child);
+    assert.deepEqual((await plan(p.root, def)).warnings, ['workflow "main" is active and calls workflow "child", which is not active in this environment — n8n refuses to publish "main" until "child" is published']);
+  } finally { p.done(); }
+});
+
+test('a call to an excluded workflow that has an ID here: no change, pushed with that ID, and a warning only when n8n shows it inactive', async () => {
+  const p = project();
+  try {
+    const stg = environment('staging', 'Stg');
+    const main = (extra: any[] = []) => p.workflow('main', { name: 'Main', active: true, nodes: [trigger, exec('Call', '{{n8c:workflow:child}}'), ...extra], connections: {} });
+    p.workflow('child', { name: 'Child', active: true, nodes: [trigger], connections: {} });
+    main();
+    await deploy(p.root, stg);
+    const child = await idOf(stg, 'child');
+    const reads = async () => { stg.fake.calls.length = 0; const r = await plan(p.root, stg); return { ...r, calls: stg.fake.calls.map((c) => `${c.method} ${c.path}`).sort() }; };
+    const before = await reads();
+
+    p.overlay('staging', "export default { exclude: ['child'] };\n");
+    const same = await reads();
+    assert.deepEqual(same.state.resources.map((r) => [r.localId, r.action]), [['main', 'noop']]);
+    assert.deepEqual(same.warnings, []);
+    await stg.ctx.n8n.deactivateWorkflow(child);
+    const off = await reads();
+    assert.deepEqual(off.warnings, ['workflow "main" is active and calls workflow "child", which is not active in this environment — n8n refuses to publish "main" until "child" is published']);
+    assert.deepEqual([same.calls, off.calls], [before.calls, before.calls], 'no request is added');
+
+    await stg.ctx.n8n.activateWorkflow(child);
+    main([node('Set')]);
+    const { state } = await plan(p.root, stg);
+    await applyFromState(stg.store, p.root, stg.ctx, state);
+    assert.deepEqual(state.resources.map((r) => [r.localId, r.action, r.appliedAt !== undefined]), [['main', 'update', true]]);
+    assert.equal(onServer(stg, 'Main').nodes.find((n: any) => n.name === 'Call').parameters.workflowId, child);
+    assert.equal((await stg.store.getDefinitions('staging', 'workflows')).child, child, 'the apply keeps the excluded workflow\'s ID');
   } finally { p.done(); }
 });
 

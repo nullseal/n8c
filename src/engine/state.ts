@@ -334,8 +334,8 @@ function asStored(body: unknown): string {
 
 // n8n refuses to publish a workflow whose enabled Execute Workflow node calls a
 // workflow that is not published. A call to itself is no reason: n8n accepts it.
-// A called workflow with no folder here is left alone, and may well be published.
-function unpublishable(tree: Tree, rows: { localId: string; refs?: Refs }[]): string[] {
+// A called workflow that the files do not deploy here counts when n8n shows it inactive.
+function unpublishable(tree: Tree, rows: { localId: string; refs?: Refs; inactive?: string[] }[]): string[] {
   const entries = tree.entries.workflows ?? [];
   const here = new Set(entries.map((e) => e.localId));
   const active = new Set(entries.filter((e) => !!(e.body as any)?.active).map((e) => e.localId));
@@ -343,7 +343,7 @@ function unpublishable(tree: Tree, rows: { localId: string; refs?: Refs }[]): st
   for (const r of rows) {
     if (!active.has(r.localId)) continue;
     for (const target of r.refs?.blocksPublish ?? []) {
-      if (target === r.localId || active.has(target) || !here.has(target)) continue;
+      if (target === r.localId || active.has(target) || !(here.has(target) || r.inactive?.includes(target))) continue;
       out.push(`workflow "${r.localId}" is active and calls workflow "${target}", which is not active in this environment — n8n refuses to publish "${r.localId}" until "${target}" is published`);
     }
   }
