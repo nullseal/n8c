@@ -388,3 +388,12 @@ test('ctx.shellOnly names the shell-only variables under an explicit -e, and is 
   assert.equal((await ctxOf('staging', { allowShellEnv: true })).ctx.shellOnly, undefined);
   assert.equal((await ctxOf()).ctx.shellOnly, undefined);
 });
+
+test('under -e, a tree file reading a variable that is empty in the shell and absent from the file fails', async () => {
+  config({});
+  emptyShell();
+  process.env.CTX_EMPTY_IN_SHELL = '';
+  envFile('.env.staging', `SQLITE_PATH=${join(cwd, 's.sqlite')}\n`);
+  const { ctx } = await ctxOf('staging');
+  assert.throws(() => ctx.files!.vars.optional('CTX_EMPTY_IN_SHELL'), /CTX_EMPTY_IN_SHELL is set in the shell but not in \.env\.staging/);
+});

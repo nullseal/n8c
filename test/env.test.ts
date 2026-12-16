@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, chmodSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseDotenv, resolveEnvName, listEnvs, loadEnv, readEnv } from '../src/env.ts';
@@ -203,23 +203,64 @@ test('an env file whose name differs only in case is an error naming the file th
   try {
     for (const choice of [strict('PROD'), loose('PROD'), allowed('PROD')]) {
       assert.throws(() => readEnv(dir, choice, {}), (e: any) => {
-        assert.match(e.message, /\.env\.PROD not found, but \.env\.prod is/);
-        assert.match(e.message, /case/);
+        assert.match(e.message, /reads \.env\.PROD, but the project folder has \.env\.prod: environment names are case-sensitive/);
+        assert.match(e.message, /Rename \.env\.prod to \.env\.PROD\./);
+        assert.doesNotMatch(e.message, /[Uu]se the name/, 'never suggest renaming the environment: n8c would create everything again');
         return true;
       });
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('the exact name is read even when a name differing in case also exists', () => {
-  const dir = project({ '.env.prod': 'A=lower\n', '.env.PROD': 'A=upper\n' });
-  try { assert.deepEqual(readEnv(dir, strict('prod'), {}).values, { A: 'lower' }); }
-  finally { rmSync(dir, { recursive: true, force: true }); }
+test('the exact name is read even when a name differing in case also exists', (t) => {
+  const dir = project({ '.env.prod': 'A=lower\n' });
+  try {
+    // Found by trying: where the file system ignores case (macOS, Windows), the two
+    // names are one file and this case cannot arise.
+    if (existsSync(join(dir, '.env.PROD'))) { t.skip('this file system ignores case'); return; }
+    writeFileSync(join(dir, '.env.PROD'), 'A=upper\n');
+    assert.deepEqual(readEnv(dir, strict('prod'), {}).values, { A: 'lower' });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('the default env file must be named .env exactly', () => {
   const dir = project({ '.ENV': 'A=1\n' });
-  try { assert.throws(() => readEnv(dir, strict('default'), {}), /\.env not found, but \.ENV is/); }
+  try { assert.throws(() => readEnv(dir, loose('default'), {}), /^Error: the default environment reads \.env, but the project folder has \.ENV: .*Rename \.ENV to \.env\./s); }
+  finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the message names where the environment came from: -e, or defaultEnv in n8c.config.json', () => {
+  const dir = project({ '.env.Prod': 'A=1\n' });
+  try {
+    assert.throws(() => readEnv(dir, strict('prod'), {}), /^Error: -e prod reads \.env\.prod, but the project folder has \.env\.Prod: /);
+    // A defaultEnv that differs from its file only in case: the file is what to rename,
+    // since the environment's name is what its n8n IDs are kept under.
+    assert.throws(() => readEnv(dir, loose('prod'), {}), (e: any) => {
+      assert.match(e.message, /^defaultEnv "prod" in n8c\.config\.json reads \.env\.prod, but the project folder has \.env\.Prod: /);
+      assert.match(e.message, /Rename \.env\.Prod to \.env\.prod\. n8c keeps n8n IDs and state per environment name/);
+      return true;
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- names in another Unicode form ---------------------------------------------------
+// "café" can be written as one code point (NFC) or as "e" plus an accent (NFD); macOS
+// has stored file names in NFD, while a typed name or a JSON config is usually NFC.
+
+test('an environment name finds its file when the two use different Unicode forms', () => {
+  const nfc = 'caf\u00e9', nfd = 'cafe\u0301';
+  for (const [fileName, envName] of [[nfd, nfc], [nfc, nfd]]) {
+    const dir = project({ [`.env.${fileName}`]: 'A=accented\n' });
+    try {
+      assert.deepEqual(readEnv(dir, strict(envName), {}).values, { A: 'accented' });
+      assert.deepEqual(readEnv(dir, loose(envName), {}).fileValues, { A: 'accented' });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test('a name in another Unicode form that also differs in case is the case error', () => {
+  const dir = project({ '.env.CAFE\u0301': 'A=1\n' });
+  try { assert.throws(() => readEnv(dir, strict('caf\u00e9'), {}), /but the project folder has \.env\.CAFE\u0301: environment names are case-sensitive/); }
   finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -261,11 +302,12 @@ test('-e: the encryption key set only in the shell is an error', () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('-e: an empty connection variable in the shell is ignored, and is not shell-only', () => {
+test('-e: an empty connection variable in the shell is no error, but it is shell-only, like any empty one', () => {
   const dir = project({ '.env.prod': 'N8N_BASE=https://prod.example.com\n' });
   try {
-    const env = readEnv(dir, strict('prod'), { N8N_API_KEY: '', SQLITE_PATH: '', OTHER_EMPTY: '' });
-    assert.equal(env.shellOnly.size, 0);
+    const env = readEnv(dir, strict('prod'), { N8N_API_KEY: '', SQLITE_PATH: '', OTHER_EMPTY: '', N8N_BASE: 'https://prod.example.com' });
+    // A tree file reading one of these under -e prod must fail, not get an empty value.
+    assert.deepEqual([...env.shellOnly].sort(), ['N8N_API_KEY', 'OTHER_EMPTY', 'SQLITE_PATH']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

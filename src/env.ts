@@ -42,26 +42,35 @@ export function envFileName(name: string): string {
 // empty would quietly drop this environment's settings. Only the file's name and
 // the error code are printed: the full path would show the user's folders.
 //
-// The name must match the folder listing exactly. On macOS and Windows `.env.PROD`
-// opens `.env.prod`, yet PROD is another environment to n8c, with its own n8n IDs
-// and state: an apply would create everything a second time.
-function readEnvFile(dir: string, file: string): Record<string, string> | undefined {
+// The name must match the folder listing exactly, but for its Unicode form: "café"
+// may be one code point or "e" plus an accent, and macOS has stored file names in
+// the second form while a typed name is usually in the first. Case does count. On
+// macOS and Windows `.env.PROD` opens `.env.prod`, yet n8c keeps n8n IDs and state
+// per environment name, so reading it would let PROD and prod pass for one
+// environment where an apply treats them as two. `who` names the environment in the
+// message: what to rename is the file, since renaming the environment would start a
+// new one, and an apply would create everything a second time.
+function readEnvFile(dir: string, file: string, who: string): Record<string, string> | undefined {
   let names: string[];
   try { names = readdirSync(dir); }
   catch (e: any) { throw new Error(`cannot list the project folder (${e.code}) to find ${file}`); }
-  if (!names.includes(file)) {
-    const near = names.filter((n) => n.toLowerCase() === file.toLowerCase());
+  const wanted = file.normalize('NFC');
+  const onDisk = names.includes(file) ? file : names.find((n) => n.normalize('NFC') === wanted);
+  if (onDisk === undefined) {
+    const near = names.filter((n) => n.normalize('NFC').toLowerCase() === wanted.toLowerCase());
     if (near.length) {
-      throw new Error(`${file} not found, but ${near.join(' and ')} is: environment names are case-sensitive, and n8c would count this as another environment, with its own n8n IDs. Use the name that matches the file exactly.`);
+      throw new Error(`${who} reads ${file}, but the project folder has ${near.join(' and ')}: environment names are case-sensitive. `
+        + `Rename ${near.length === 1 ? near[0] : 'the one meant for it'} to ${file}. n8c keeps n8n IDs and state per environment name, `
+        + `so naming the environment after the file instead would start a new one, and an apply would create everything a second time.`);
     }
     return undefined;
   }
-  try { return parseDotenv(readFileSync(join(dir, file), 'utf8')); }
+  try { return parseDotenv(readFileSync(join(dir, onDisk), 'utf8')); }
   catch (e: any) { throw new Error(`cannot read ${file} (${e.code}): check that it is a readable file in the project folder`); }
 }
 
 export function loadEnv(dir: string, name: string): Record<string, string> {
-  return readEnvFile(dir, envFileName(name)) ?? {};
+  return readEnvFile(dir, envFileName(name), `environment "${name}"`) ?? {};
 }
 
 // The variables that decide which n8n and which database a command touches: n8n's,
@@ -91,7 +100,9 @@ export interface LoadedEnv {
 // Without -e nothing changes: a missing file is fine and the shell wins.
 export function readEnv(dir: string, choice: EnvChoice, shell: Record<string, string | undefined> = process.env): LoadedEnv {
   const file = envFileName(choice.name);
-  const found = readEnvFile(dir, file);
+  const who = choice.explicit ? `-e ${choice.name}`
+    : choice.name === 'default' ? 'the default environment' : `defaultEnv "${choice.name}" in n8c.config.json`;
+  const found = readEnvFile(dir, file, who);
   if (!choice.explicit || choice.allowShellEnv) {
     return { file, fileValues: found ?? {}, values: { ...found, ...shell }, shellOnly: new Set() };
   }
@@ -112,6 +123,8 @@ export function readEnv(dir: string, choice: EnvChoice, shell: Record<string, st
       + problems.map((p) => `  ${p}\n`).join('')
       + `Unset ${problems.length === 1 ? 'it' : 'them'} in the shell or set the same ${problems.length === 1 ? 'value' : 'values'} in ${file}, or pass --allow-shell-env to let the shell win (meant for CI).`);
   }
-  const shellOnly = new Set(Object.keys(shell).filter((k) => shell[k] && !Object.hasOwn(found, k)));
+  // Empty ones included: read from the shell under -e, an empty value would reach a
+  // tree file (an empty credential field) where this environment's file sets nothing.
+  const shellOnly = new Set(Object.keys(shell).filter((k) => shell[k] !== undefined && !Object.hasOwn(found, k)));
   return { file, fileValues: found, values: { ...found }, shellOnly };
 }
