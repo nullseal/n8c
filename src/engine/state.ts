@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync, rmSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import type { Store, Doc } from '../store/store.ts';
 import { assertDatabaseForEnv } from '../store/store.ts';
@@ -39,6 +39,10 @@ export interface Resource {
   // the same saved plan skips stamped rows, so retrying after a partial failure
   // re-runs only what failed or was never reached — never a create that succeeded.
   appliedAt?: string;
+  // Set before each call to n8n for this row and cleared by its answer. Still set when
+  // apply stopped, or when the answer was lost: n8n may have carried the call out. A
+  // create is then looked up on n8n instead of sent again.
+  startedAt?: string;
 }
 // An entity that still exists in the DB / on n8n but has no file — planned as a
 // delete only with --destroy, otherwise reported so `plan` never hides it.
@@ -56,6 +60,10 @@ export interface State {
   // about to write has drifted. Optional: state files written before this existed
   // simply skip the check.
   serverFacts?: ServerFacts;
+  // The n8n IDs that existed when the plan was made, which serverFacts stops telling
+  // once apply updates it: a create whose answer was lost made something that is not
+  // in here. Absent when the lists could not be read.
+  known?: { workflows: string[]; credentials: string[] };
   // false when the credential listing failed (expired key, missing permission).
   // The plan is then file-vs-live only, and apply must say so rather than imply
   // it verified against n8n. The failure's message is NOT stored here — it can
@@ -73,6 +81,9 @@ export interface State {
   // here rather than planned as a push that would fail.
   ignored?: Orphan[];
   applied: { at: string; ok: string[]; failed: { localId: string; error: string }[] } | null;
+  // Rows were applied and the release that records them is not written yet. versionId:
+  // it was being written, so some kinds may have it.
+  release?: { message?: string; versionId?: string };
 }
 
 // Terraform-style state file, per env, mirroring the .env naming (env.ts):
@@ -81,16 +92,45 @@ export function statePath(cwd: string, env: string): string {
   const name = !env || env === 'default' ? 'n8c.state.json' : `n8c.state.${env}.json`;
   return join(cwd, '.states', name);
 }
+// Written to a temporary file and renamed: apply writes it after every step, and one
+// that stops while writing must leave the last whole state, not half a file.
 export function writeState(cwd: string, env: string, state: State): string {
   const file = statePath(cwd, env);
+  const temporary = `${file}.${process.pid}.tmp`;
+  const text = JSON.stringify(state, null, 2) + '\n';
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify(state, null, 2) + '\n');
+  try {
+    writeFileSync(temporary, text);
+    renameSync(temporary, file);
+  } catch (e) { rmSync(temporary, { force: true }); throw e; }
   return file;
 }
 export function readState(cwd: string, env: string): State {
   const file = statePath(cwd, env);
   if (!existsSync(file)) throw new Error(`no plan for env "${env}" — run \`n8c plan\` first (${file} not found)`);
   return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+// The changes of a plan that no run has carried out yet.
+export const pendingRows = (state: State): Resource[] => state.resources.filter((r) => r.action !== 'noop' && !r.appliedAt);
+
+// Why a saved plan may not run here, or undefined when it may: it was made for another
+// environment, n8n or database, or there is nothing left of it. A plan that stopped
+// half way is continued, so that is no reason.
+export function planMisfit(state: State, ctx: EntityContext): string | undefined {
+  const again = 'run `n8c plan` again';
+  if (!state.target) return `this plan was saved by an older n8c and does not say which n8n and database it was made for — ${again}`;
+  const { target } = state;
+  const otherEnv = [target, state].find((s) => s.env !== ctx.env);
+  if (otherEnv) return `this plan was made for environment "${otherEnv.env}", not "${ctx.env}" — ${again}`;
+  // Without a connection there is nothing to compare: apply refuses what needs n8n.
+  if (ctx.n8n && target.n8nHost !== ctx.n8nHost) {
+    const name = (host: string | undefined) => host ?? 'an address n8c did not record';
+    return `this plan was made against n8n at ${name(target.n8nHost)}, and N8N_BASE now names ${name(ctx.n8nHost)} — set N8N_BASE back, or ${again}`;
+  }
+  if (target.databaseId !== ctx.databaseId) return `this plan was made with another database than this environment has now — set the database back, or ${again}`;
+  if (state.applied && !state.release && !pendingRows(state).length) return `this plan was already applied completely (${state.applied.at}) — ${again} to make a new one`;
+  return undefined;
 }
 
 // activeKinds lives with the tree reader, which needs it too; kept here for its callers.
@@ -182,8 +222,15 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
   // straight to undefined rather than re-attempting a listCredentials call we
   // already know just failed.
   let serverFacts: ServerFacts | undefined;
+  let known: State['known'];
   if (!credentialsListFailed) {
-    try { serverFacts = await readServerFacts(ctx, { credentials: rawCredentials }); } catch { /* no baseline recorded this run */ }
+    try {
+      serverFacts = await readServerFacts(ctx, { credentials: rawCredentials });
+      // A client that makes a new workflow outside the project first may lose its answer
+      // there, so what exists there already counts as well.
+      const workflows = ctx.n8n?.createsElsewhere ? (await ctx.n8n.listWorkflows({ everywhere: true })).map((w) => String(w.id)) : Object.keys(serverFacts.workflows);
+      known = { workflows, credentials: Object.keys(serverFacts.credentials) };
+    } catch { /* no baseline recorded this run */ }
   }
 
   const resources: Resource[] = [];
@@ -316,7 +363,7 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
     env: ctx.env, n8cVersion: opts.version, createdAt: new Date().toISOString(),
     target: { env: ctx.env, n8nHost: ctx.n8nHost, databaseId: ctx.databaseId },
     desiredChecksum: await desiredBundleChecksum(root, ctx, tree),
-    serverFacts,
+    serverFacts, known,
     // serverListed means "a baseline was recorded", not just "the listing call
     // succeeded" — the two can diverge if the baseline read itself throws right
     // below (credentialsListFailed false, but readServerFacts's catch still fires),
@@ -367,26 +414,29 @@ function resolvePrompt(body: unknown, opts: RefLookups) {
   const value = one.problems.length || one.pending.length ? from : one.body;
   const out = r.body as Record<string, any>;
   out.source = Object.fromEntries(Object.keys(source as object).map((k) => [k, k === 'workflow' ? value : out.source[k]]));
-  return r;
+  return { ...r, pending: [...r.pending, ...one.pending] };
 }
 
 // Prompts and prompt contents with their references resolved for this
 // environment. n8n reads a prompt content's live doc, so the live doc gets the
 // resolved body (`resolved`, set only where it differs); versions keep the body as
-// written. Forbidden text is looked for in what the live doc gets.
-export async function resolvePromptDocs(ctx: EntityContext, kind: string, docs: Doc[]): Promise<{ docs: Doc[]; problems: string[]; notices: string[] }> {
+// written. Forbidden text is looked for in what the live doc gets. `pending`: by
+// localId, the workflows a prompt names that this plan creates, so with no ID yet.
+export async function resolvePromptDocs(ctx: EntityContext, kind: string, docs: Doc[]): Promise<{ docs: Doc[]; problems: string[]; notices: string[]; pending: Map<string, string[]> }> {
   const lookups = await refOptionsFor(ctx);
   const problems: string[] = [];
   const notices: string[] = [];
+  const pending = new Map<string, string[]>();
   const out = docs.map((d) => {
     const r = resolvePrompt(d.body, lookups);
     const label = `${kind === 'promptContents' ? 'prompt content' : 'prompt'} "${d.localId}"`;
     const lines = refLines(label, ctx.env, r, lookups);
     problems.push(...lines.problems, ...forbiddenLines(label, ctx.env, r.body, lookups.forbid));
     notices.push(...lines.notices);
+    if (r.pending.length) pending.set(d.localId, r.pending);
     return canonicalize(r.body) === canonicalize(d.body) ? d : { ...d, resolved: r.body };
   });
-  return { docs: out, problems, notices };
+  return { docs: out, problems, notices, pending };
 }
 
 // Forbidden text in what n8n gets for each credential: looked for in the files'

@@ -21,11 +21,25 @@ export async function readServerFacts(ctx: EntityContext, pre?: { credentials?: 
   // every entity having disappeared. The caller (computePlan) decides what an
   // unusable baseline means — it leaves serverFacts undefined instead.
   if (n8n.listWorkflows) {
-    for (const w of await n8n.listWorkflows()) facts.workflows[String(w.id)] = `${w.updatedAt ?? ''}|${!!w.active}`;
+    for (const w of await n8n.listWorkflows()) facts.workflows[String(w.id)] = workflowMarker(w);
   }
   const credentials = pre?.credentials ?? (n8n.listCredentials ? await n8n.listCredentials() : []);
-  for (const c of credentials) facts.credentials[String(c.id)] = `${c.updatedAt ?? ''}|${c.name ?? ''}|${c.type ?? ''}`;
+  for (const c of credentials) facts.credentials[String(c.id)] = credentialMarker(c);
   return facts;
+}
+const workflowMarker = (w: any): string => `${w.updatedAt ?? ''}|${isPublished(w)}`;
+const credentialMarker = (c: any): string => `${c.updatedAt ?? ''}|${c.name ?? ''}|${c.type ?? ''}`;
+
+// Whether n8n runs a workflow. `active` is deprecated where n8n has activeVersionId.
+export const isPublished = (w: any): boolean => ('activeVersionId' in w ? w.activeVersionId != null : !!w.active);
+
+// Apply's own write to one entity: n8n's answer becomes its baseline, so a run that
+// goes on after a stop does not take it for someone else's change. An answer that
+// does not say when the entity was changed leaves it without one, so unchecked.
+export function recordFact(facts: ServerFacts | undefined, kind: TouchedKind, id: string, answer: any): void {
+  if (!facts) return;
+  if (answer?.updatedAt === undefined) delete facts[kind][id];
+  else facts[kind][id] = kind === 'workflows' ? workflowMarker(answer) : credentialMarker(answer);
 }
 
 // Call right before persisting an applied state (Fix 3): re-reads the instance so
@@ -57,14 +71,16 @@ export function driftFor(before: ServerFacts | undefined, after: ServerFacts, to
 // server-backed kinds qualify; prompts live in the DB and cannot drift on n8n.
 // A resource with no mapping is a create — there is nothing yet to drift, UNLESS the
 // plan carried an n8n id for it (a delete of a server-only workflow): that one does
-// touch the instance, so it must be guarded like any other write.
+// touch the instance, so it must be guarded like any other write. A row whose call was
+// out when apply stopped is left out: n8n may have carried it out, which no one can
+// tell from a change made by hand, and the row is done again either way.
 export function touchedFromState(
-  state: { resources: { kind: string; localId: string; name: string; action: string; serverId?: string }[] },
+  state: { resources: { kind: string; localId: string; name: string; action: string; serverId?: string; startedAt?: string; appliedAt?: string }[] },
   defsByKind: Record<string, Record<string, any>>,
 ): Touched[] {
   const out: Touched[] = [];
   for (const r of state.resources ?? []) {
-    if (r.action === 'noop') continue;
+    if (r.action === 'noop' || (r.startedAt && !r.appliedAt)) continue;
     if (r.kind !== 'workflows' && r.kind !== 'credentials') continue;
     const mapped = defsByKind[r.kind]?.[r.localId];
     const id = mapped?.id ?? mapped ?? r.serverId;

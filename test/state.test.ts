@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MemoryStore } from '../src/store/memory.ts';
-import { computePlan, desiredBundleChecksum, writeState, readState, statePath, type State } from '../src/engine/state.ts';
+import { computePlan, desiredBundleChecksum, planMisfit, writeState, readState, statePath, type State } from '../src/engine/state.ts';
 import { applyFromState } from '../src/engine/apply-state.ts';
 import { verifyBeforeApply } from '../src/engine/verify.ts';
 import { checksum } from '../src/checksum.ts';
@@ -831,4 +831,58 @@ test('applyFromState: a push that rejects with a non-Error value is reported wit
     const done = await applyFromState(store, nroot, ctxOf(store, n8n), state);
     assert.deepEqual(done.applied!.failed, [{ localId: 'w1', error: 'gateway timeout' }]);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// ---- what a saved plan needs so that a stopped apply can go on -------------------
+
+const emptyState = (extra: Partial<State> = {}): State => ({ env: 'default', n8cVersion: '0', createdAt: '', desiredChecksum: '', summary: { create: 0, update: 0, noop: 0, delete: 0 }, resources: [], applied: null, ...extra });
+
+test('writeState never leaves half a file: a write that fails keeps the state file that was there', () => {
+  const { root } = scaffold();
+  try {
+    const file = writeState(root, 'default', emptyState({ n8cVersion: '1' }));
+    writeState(root, 'default', emptyState({ n8cVersion: '2' }));
+    assert.equal(readState(root, 'default').n8cVersion, '2');
+    assert.deepEqual(readdirSync(join(root, '.states')), ['n8c.state.json'], 'no temporary file is left');
+    const broken = emptyState({ n8cVersion: '3' });
+    Object.defineProperty(broken, 'resources', { enumerable: true, get() { throw new Error('cannot be written'); } });
+    assert.throws(() => writeState(root, 'default', broken), /cannot be written/);
+    // The rename is the last step: with the target in the way, the old content is still whole.
+    rmSync(file); mkdirSync(join(file, 'in-the-way'), { recursive: true });
+    assert.throws(() => writeState(root, 'default', emptyState({ n8cVersion: '4' })));
+    assert.ok(existsSync(join(file, 'in-the-way')));
+    assert.deepEqual(readdirSync(join(root, '.states')), ['n8c.state.json'], 'the temporary file is removed');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('computePlan records which n8n IDs existed, also outside the project when a new workflow is made there first', async () => {
+  const listed = async (opts: any = {}) => (opts.everywhere ? [{ id: 'IN' }, { id: 'ELSEWHERE' }] : [{ id: 'IN', name: 'In', nodes: [], connections: {} }]);
+  const n8n = { listWorkflows: listed, listCredentials: async () => [{ id: 'C1', name: 'c', type: 't' }] };
+  assert.deepEqual((await computePlanForTest(n8n)).known, { workflows: ['IN'], credentials: ['C1'] });
+  assert.deepEqual((await computePlanForTest({ ...n8n, createsElsewhere: true })).known, { workflows: ['IN', 'ELSEWHERE'], credentials: ['C1'] });
+  const noList = await computePlanForTest({ ...n8n, listCredentials: async () => { throw new Error('401'); } });
+  assert.equal(noList.known, undefined, 'without a baseline nothing is claimed');
+});
+
+test('planMisfit: a plan runs only for the environment, the n8n and the database it was made for, and only until it is done', () => {
+  const ctx: any = { env: 'staging', n8n: {}, n8nHost: 'stg.example.com', databaseId: 'db-stg' };
+  const target = { env: 'staging', n8nHost: 'stg.example.com', databaseId: 'db-stg' };
+  const row = (extra: any = {}) => ({ kind: 'workflows', localId: 'w', name: 'W', action: 'create', fromChecksum: null, toChecksum: 'x', ...extra }) as any;
+  const fits = (extra: Partial<State>, c: any = ctx) => planMisfit(emptyState({ env: 'staging', target, resources: [row()], ...extra }), c);
+  assert.equal(fits({}), undefined);
+
+  assert.match(fits({ target: undefined })!, /does not say which n8n and database it was made for.*run `n8c plan` again/);
+  assert.match(fits({ target: { ...target, env: 'production' } })!, /made for environment "production", not "staging"/);
+  assert.match(fits({ env: 'production' })!, /made for environment "production", not "staging"/);
+  assert.match(fits({ target: { ...target, n8nHost: 'prod.example.com' } })!, /made against n8n at prod\.example\.com, and N8N_BASE now names stg\.example\.com/);
+  assert.match(fits({ target: { ...target, n8nHost: undefined } })!, /made against n8n at an address n8c did not record, and N8N_BASE now names stg\.example\.com/);
+  assert.match(fits({ target: { ...target, databaseId: 'db-prod' } })!, /made with another database/);
+  // Without a connection there is no host to compare: apply says what is missing.
+  assert.equal(fits({}, { ...ctx, n8n: undefined, n8nHost: undefined }), undefined);
+
+  const applied = { at: '2026-01-01T00:00:00.000Z', ok: ['w'], failed: [] };
+  assert.match(fits({ applied, resources: [row({ appliedAt: applied.at }), row({ action: 'noop' })] })!, /already applied completely \(2026-01-01T00:00:00\.000Z\).*run `n8c plan`/);
+  assert.equal(fits({ applied, resources: [row({ appliedAt: applied.at }), row()] }), undefined, 'a row is left');
+  assert.equal(fits({ applied, resources: [row({ appliedAt: applied.at })], release: {} }), undefined, 'its release is still to be written');
+  assert.equal(fits({ resources: [row({ action: 'noop' })] }), undefined, 'a plan without changes that never ran');
 });
