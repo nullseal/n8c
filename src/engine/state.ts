@@ -370,7 +370,25 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
     // which would otherwise leave a false "verified" flag on an unverified plan.
     serverListed: listed && serverFacts !== undefined,
     summary, resources, orphans, ignored, applied: null,
+    ...unanswered(root, ctx, resources, known),
   };
+}
+
+// Creates that n8n never answered, in the plan this one replaces: n8n may have made
+// them, and only that plan says so. Their rows take the mark over, with the IDs that
+// were there before, so apply looks for them instead of making a second one.
+function unanswered(root: string, ctx: EntityContext, resources: Resource[], known: State['known']): Pick<State, 'known'> | undefined {
+  let before: State;
+  try { before = readState(ctx.projectDir ?? dirname(root), ctx.env); } catch { return undefined; } // none to replace
+  if (before.target?.n8nHost !== ctx.n8nHost || before.target?.databaseId !== ctx.databaseId) return undefined;
+  let found = false;
+  for (const was of pendingRows(before)) {
+    const row = was.action === 'create' && was.startedAt ? resources.find((r) => r.action === 'create' && r.kind === was.kind && r.localId === was.localId) : undefined;
+    if (row) { row.startedAt = was.startedAt; found = true; }
+  }
+  if (!found) return undefined;
+  const still = (kind: 'workflows' | 'credentials') => known![kind].filter((id) => before.known![kind].includes(id));
+  return { known: known && before.known ? { workflows: still('workflows'), credentials: still('credentials') } : undefined };
 }
 
 // A prompt body as any store gives it back: SQLite keeps JSON, so a date becomes

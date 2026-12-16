@@ -141,6 +141,7 @@ function printApplied(state: { resources: any[]; applied: { ok: string[]; failed
     console.error(`  ${styleStatus('failed')} ✗ ${KIND_TO_SINGULAR[r?.kind] ?? ''} ${r?.name ?? f.localId} — ${maskSecrets(f.error)}`);
   }
   console.log(`Apply complete: ${a.ok.length} applied, ${a.failed.length} failed.`);
+  if (a.failed.length) process.exitCode = 1;
 }
 
 
@@ -397,13 +398,15 @@ export function buildProgram(): Command {
     .action(async (opts) => {
       const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
-        const { computePlan, readState, desiredBundleChecksum, writeState } = await import('./engine/state.ts');
+        const { computePlan, readState, desiredBundleChecksum, planMisfit, writeState } = await import('./engine/state.ts');
         const { applyFromState } = await import('./engine/apply-state.ts');
         let state;
         if (opts.force) {
           state = await computePlan(store, root, ctx, { destroy: !!opts.destroy, version: pkgVersion() });
         } else {
           state = readState(process.cwd(), ctx.env);
+          const misfit = planMisfit(state, ctx);
+          if (misfit) throw new Error(misfit);
           if (await desiredBundleChecksum(root, ctx) !== state.desiredChecksum) throw new Error('files changed since plan; re-run `n8c plan` (or `n8c apply --force`)');
         }
         printPlanSummary(state); // show what will be applied (with ids) — for a saved plan too, not only --force
@@ -442,20 +445,15 @@ export function buildProgram(): Command {
         }
 
         writeState(process.cwd(), ctx.env, state);
-        const done = await applyFromState(store, root, ctx, state, { message: opts.message });
+        const done = await applyFromState(store, root, ctx, state, {
+          message: opts.message, onProgress: (s) => { writeState(process.cwd(), ctx.env, s); },
+        });
         // Refresh the baseline to "now" before persisting — otherwise a retry after a
-        // partial failure would compare against pre-apply facts and see this apply's
-        // OWN successful writes as drift (fail open on a false positive it caused).
-        // If the refresh itself fails, serverListed must fall to false alongside it
-        // (Fix 1) — otherwise the NEXT apply sees "no facts, but listed=true" and
-        // fails open on the very state this refresh was meant to protect.
-        const facts = await refreshedServerFacts(ctx);
-        done.serverFacts = facts;
-        done.serverListed = facts !== undefined && done.serverListed;
-        if (facts === undefined) console.log(notice('! could not refresh the post-apply baseline — the next apply will ask for a fresh `n8c plan`'));
+        // partial failure could see this apply's OWN writes as drift. When n8n cannot be
+        // read, what it answered to each write, which the state already has, has to do.
+        done.serverFacts = await refreshedServerFacts(ctx) ?? done.serverFacts;
         writeState(process.cwd(), ctx.env, done);
         printApplied(done);
-        if (done.applied!.failed.length) process.exitCode = 1;
       } finally { await store.close(); }
     });
 
