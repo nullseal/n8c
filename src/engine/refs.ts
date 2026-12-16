@@ -23,6 +23,9 @@ export interface RefOptions {
   idOf(localId: string): string | undefined;   // this environment's n8n ID, if the workflow exists there
   willExist(localId: string): boolean;         // in the files for this environment, so this plan creates it
   listedIds: Readonly<Record<string, string>>; // n8c/workflow-ids.json: default environment's n8n ID -> localId
+  // The body is not a workflow (a prompt, or a prompt's contents): every string
+  // in it is ordinary text, under meta and connections too. Without it, a workflow.
+  notWorkflow?: boolean;
 }
 
 const EXECUTE_WORKFLOW = 'n8n-nodes-base.executeWorkflow';
@@ -56,16 +59,16 @@ const MIN_TEXT_ID = 8;
 const WORD_EDGE_BEFORE = '(?<![\\p{L}\\p{N}])';
 const WORD_EDGE_AFTER = '(?![\\p{L}\\p{N}])';
 
-// Where a value sits: its path, its node's name, and whether n8n checks this
-// reference when publishing.
-interface Site { path: string; node?: string; blocks: boolean; }
+// Where a value sits: its path, its node's name, whether n8n checks this
+// reference when publishing, and whether it is a callerIds entry.
+interface Site { path: string; node?: string; blocks: boolean; caller?: boolean; }
 
 // What to do with the two kinds of string in a body.
 interface Visitor {
   // An ID field's value (a string that is not an expression, or a number).
   // dropCache: a locator holding the value loses cachedResultName and
-  // cachedResultUrl.
-  id(value: string | number, at: Site): { value: string; dropCache: boolean };
+  // cachedResultUrl. drop: a callerIds entry to leave out.
+  id(value: string | number, at: Site): { value: string; dropCache: boolean; drop?: true };
   text(value: string, at: Site): string;
 }
 
@@ -100,6 +103,8 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
     return tokenOf(localId);
   };
   const listed = (raw: string): string | undefined => (Object.hasOwn(opts.listedIds, raw) ? opts.listedIds[raw] : undefined);
+  const listedLocal = new Set(Object.values(opts.listedIds));
+  const known = (localId: string): boolean => typeof opts.idOf(localId) === 'string' || opts.willExist(localId);
   // Longest first, so an ID that starts another listed ID cannot cut it short.
   const textIds = Object.keys(opts.listedIds).filter((id) => id.length >= MIN_TEXT_ID).sort((a, b) => b.length - a.length);
   const textRe = textPattern(textIds.length ? `${WORD_EDGE_BEFORE}(?:${textIds.map(escapeRegExp).join('|')})${WORD_EDGE_AFTER}` : undefined);
@@ -108,20 +113,31 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
     id(raw, at) {
       const value = String(raw);
       const dropCache = !isDefault;
+      let localId: string;
       if (TOKEN_START.test(value)) {
         const m = EXACT_TOKEN.exec(value);
         if (!m) { problem('malformed-token', value, at); return { value, dropCache }; }
-        return { value: resolve(m[1], value, at), dropCache };
+        localId = m[1];
+      } else {
+        const fromList = listed(value);
+        if (fromList !== undefined) {
+          // The default environment sends its raw IDs exactly as written.
+          if (isDefault) { use(fromList, at); return { value, dropCache }; }
+          localId = fromList;
+        } else if (known(value) || (at.caller && listedLocal.has(value))) {
+          localId = value;
+        } else {
+          if (!isDefault) problem('unlisted-id', value, at);
+          return { value, dropCache };
+        }
       }
-      const localId = listed(value);
-      if (localId !== undefined) {
-        // The default environment sends its raw IDs exactly as written.
-        if (isDefault) { use(localId, at); return { value, dropCache }; }
-        return { value: resolve(localId, value, at), dropCache };
+      // A listed workflow that is not here and will not be created cannot call
+      // anything, so its callerIds entry goes: that only narrows who may call.
+      if (at.caller && listedLocal.has(localId) && !known(localId)) {
+        notice('caller-dropped', value, at);
+        return { value, dropCache, drop: true };
       }
-      if (typeof opts.idOf(value) === 'string' || opts.willExist(value)) return { value: resolve(value, value, at), dropCache };
-      if (!isDefault) problem('unlisted-id', value, at);
-      return { value, dropCache };
+      return { value: resolve(localId, value, at), dropCache };
     },
     text(value, at) {
       return scanText(value, textRe, {
@@ -135,7 +151,8 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
       });
     },
   });
-  const out = walkBody(body, w);
+  const out = walkBody(body, w, opts.notWorkflow === true);
+  if (!opts.notWorkflow) for (const c of clashes(out, w)) problem('duplicate-name', c.name, c.at);
 
   // Replacing goes by whole words, so a listed ID can stay behind: inside a
   // longer word, straight after an escape such as \n, URL-encoded, or in a key.
@@ -187,7 +204,7 @@ export function toTokens<T>(body: T, localIdOf: (n8nId: string) => string | unde
       malformed: () => {},
       word: (raw) => tokenFor(raw) ?? raw,
     }),
-  }));
+  }), false);
 }
 
 const TOKENABLE = /^[^\s{}]+$/;
@@ -275,8 +292,8 @@ interface Walk {
 }
 const newWalk = (v: Visitor): Walk => ({ v, regions: new Map(), names: new Map(), renamed: new Map() });
 
-function walkBody<T>(body: T, w: Walk): T {
-  if (!isRecord(body)) return walk(body, '', undefined, w) as T;
+function walkBody<T>(body: T, w: Walk, notWorkflow: boolean): T {
+  if (notWorkflow || !isRecord(body)) return walk(body, '', undefined, w) as T;
   // Nodes first: a node name is ordinary text, and where it changes, the
   // connections, pin data and static data that name the node change with it
   // (expressions naming it are ordinary text, so they change the same way).
@@ -466,9 +483,11 @@ const constantId = (v: unknown): string | undefined =>
 
 // callerIds: "id1, id2,id3". Each entry is an ID field; the spacing around it stays.
 function idList(list: string, at: Site, w: Walk): string {
-  return list.split(',').map((entry) => {
+  return list.split(',').flatMap((entry) => {
     const [, lead, core, trail] = /^(\s*)(.*?)(\s*)$/s.exec(entry)!;
-    return core === '' ? entry : lead + w.v.id(core, at).value + trail;
+    if (core === '') return [entry];
+    const r = w.v.id(core, { ...at, caller: true });
+    return r.drop ? [] : [lead + r.value + trail];
   }).join(',');
 }
 
@@ -493,6 +512,18 @@ function eachString(x: unknown, path: string, node: string | undefined, other: b
       eachString(y, p, name, inOther, w, f);
     }
   }
+}
+
+// Nodes the walk renamed to a name another node has too: n8n would mix up
+// their connections.
+function clashes(out: unknown, w: Walk): { at: Spot; name: string }[] {
+  if (!isRecord(out) || !Array.isArray(out.nodes)) return [];
+  const names = out.nodes.map((n) => (isRecord(n) && typeof n.name === 'string' ? n.name : undefined));
+  return names.flatMap((name, i) => {
+    const before = w.names.get(`nodes[${i}]`);
+    return name !== undefined && name !== before && names.indexOf(name) !== names.lastIndexOf(name)
+      ? [{ at: spot(`nodes[${i}].name`, before), name }] : [];
+  });
 }
 
 const spot = (path: string, node: string | undefined): Spot => (node === undefined ? { path } : { path, node });

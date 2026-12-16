@@ -188,6 +188,25 @@ test('resolveRefs: settings.callerIds resolves every entry and keeps its spacing
   assert.equal(empty.body.settings.callerIds, 'StgOrders0000001,,');
 });
 
+test('resolveRefs: a callerIds entry for a listed workflow missing here is dropped with a notice', () => {
+  const listed = { ...LISTED, DefGone000000009: 'gone' };
+  const settings = { callerPolicy: 'workflowsFromAList', callerIds: 'DefOrders0000001, DefGone000000009 ,{{n8c:workflow:gone}},gone, Unlisted00000099, {{n8c:workflow:ghost}}' };
+  const r = resolveRefs(wf([], settings), envOpts(STAGING_IDS, false, listed));
+  // A workflow that is not here cannot call anything: dropping it only narrows who may call.
+  assert.equal(r.body.settings.callerIds, 'StgOrders0000001, Unlisted00000099, {{n8c:workflow:ghost}}');
+  assert.deepEqual(r.notices, ['DefGone000000009', '{{n8c:workflow:gone}}', 'gone'].map((ref) => ({ path: 'settings.callerIds', kind: 'caller-dropped', ref })));
+  // What workflow-ids.json does not list stays a problem.
+  assert.deepEqual(r.problems, [
+    { path: 'settings.callerIds', kind: 'unlisted-id', ref: 'Unlisted00000099' },
+    { path: 'settings.callerIds', kind: 'unknown-workflow', ref: '{{n8c:workflow:ghost}}' },
+  ]);
+  assert.deepEqual(r.uses.map((u) => u.localId), ['orders', 'ghost']);
+  assert.equal(resolveRefs(wf([], { callerIds: 'DefGone000000009' }), envOpts(STAGING_IDS, false, listed)).body.settings.callerIds, '');
+  // The default environment sends its raw IDs as written.
+  const dflt = resolveRefs(wf([], { callerIds: 'DefOrders0000001,DefGone000000009' }), envOpts(DEFAULT_IDS, true, listed));
+  assert.deepEqual([dflt.body.settings.callerIds, dflt.problems, dflt.notices], ['DefOrders0000001,DefGone000000009', [], []]);
+});
+
 test('resolveRefs: a bare localId in an ID field resolves in every environment', () => {
   assert.equal(resolveRefs(wf([exec('Call', 'orders')]), DEFAULT).body.nodes[0].parameters.workflowId, 'DefOrders0000001');
   assert.equal(resolveRefs(wf([exec('Call', 'orders')]), STAGING).body.nodes[0].parameters.workflowId, 'StgOrders0000001');
@@ -620,6 +639,45 @@ test('resolveRefs: static data kept for a node follows the node when its name ch
   assert.deepEqual(r.body.staticData, { global: { seen: 1 }, 'node:Poll StgOrders0000001': { lastItemDate: '2026-01-01' }, 'node:Old DefBilling000002': {} });
   // A key naming no node of this workflow keeps what it holds, and is reported.
   assert.deepEqual(r.problems, [{ path: 'staticData["node:Old DefBilling000002"]', kind: 'leftover-id', ref: 'DefBilling000002' }]);
+});
+
+test('resolveRefs: a body that is not a workflow is ordinary text everywhere, meta and connections included', () => {
+  const prompt = {
+    name: 'Triage', meta: { owner: 'DefOrders0000001' }, connections: { route: '{{n8c:workflow:alerts}}' },
+    nodes: [{ id: 'DefBilling000002', name: 'n', type: EXEC, parameters: { workflowId: 'Unlisted00000099' } }],
+    settings: { errorWorkflow: 'Unlisted00000098' }, text: 'xDefOrders0000001',
+  };
+  const r = resolveRefs(prompt, { ...STAGING, notWorkflow: true });
+  assert.deepEqual(r.body, {
+    ...prompt, meta: { owner: 'StgOrders0000001' }, connections: { route: 'StgAlerts0000003' },
+    nodes: [{ ...prompt.nodes[0], id: 'StgBilling000002' }],
+  });
+  assert.deepEqual(r.uses, [
+    { localId: 'orders', path: 'meta.owner', blocksPublish: false },
+    { localId: 'alerts', path: 'connections.route', blocksPublish: false },
+    { localId: 'billing', path: 'nodes[0].id', blocksPublish: false },
+  ]);
+  assert.deepEqual(r.problems, [{ path: 'text', kind: 'leftover-id', ref: 'DefOrders0000001' }]);
+  assert.deepEqual(resolveRefs({ 'DefOrders0000001 key': 1 }, { ...STAGING, notWorkflow: true }).problems,
+    [{ path: '["DefOrders0000001 key"]', kind: 'leftover-id', ref: 'DefOrders0000001' }]);
+});
+
+test('resolveRefs: nodes that end up with the same name are a duplicate-name problem', () => {
+  const body = wf([
+    node('Call StgOrders0000001', CODE, {}),
+    node('Call DefOrders0000001', CODE, {}),
+    node('Call {{n8c:workflow:orders}}', CODE, {}),
+    node('Call DefBilling000002', CODE, {}),
+  ]);
+  const r = resolveRefs(body, STAGING);
+  assert.deepEqual(r.problems, [
+    { path: 'nodes[1].name', node: 'Call DefOrders0000001', kind: 'duplicate-name', ref: 'Call StgOrders0000001' },
+    { path: 'nodes[2].name', node: 'Call {{n8c:workflow:orders}}', kind: 'duplicate-name', ref: 'Call StgOrders0000001' },
+  ]);
+  const dflt = resolveRefs(wf([node('Call DefOrders0000001', CODE, {}), node('Call {{n8c:workflow:orders}}', CODE, {})]), DEFAULT);
+  assert.deepEqual(dflt.problems.map((p) => [p.kind, p.path]), [['duplicate-name', 'nodes[1].name']]);
+  // Names that were the same in the files are not this module's business.
+  assert.deepEqual(resolveRefs(wf([node('Same', CODE, {}), node('Same', CODE, {})]), STAGING).problems, []);
 });
 
 test('resolveRefs: a body that is plain text is ordinary text', () => {
