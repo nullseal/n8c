@@ -5,6 +5,7 @@ import { N8nClientV2 } from '../src/n8n/v2.ts';
 import { N8nClientV3 } from '../src/n8n/v3.ts';
 import { registerSecret, maskSecrets } from '../src/mask.ts';
 import { setDebug } from '../src/debug.ts';
+import { inspect } from 'node:util';
 
 class TestClient extends N8nClientBase {
   async createWorkflow(body: unknown): Promise<{ id: string }> { return this.req('POST', '/api/v1/workflows', body); }
@@ -284,4 +285,63 @@ test('an error with a read-only message keeps its name and status, and its text 
   assert.equal(e.status, 504);
   assert.equal(e.message, 'gateway gave up on ***');
   assert.equal(rawMessage(e), 'gateway gave up on base-readonly-secret');
+});
+
+// fetch keeps the address it could not parse in its cause's `input`, out of reach of
+// the masking of message and stack, and Node prints a cause with the error.
+test('an N8N_BASE that fetch cannot parse appears nowhere in the error, its cause included', async () => {
+  const base = 'https://admin:base-cause-pw7@n8n example.com';
+  registerSecret(base);
+  registerSecret('base-cause-pw7');
+  const client = new TestClient(base, 'KEY'); // the real fetch: it fails on parsing, before any connection
+  await assert.rejects(client.createWorkflow({}), (e: any) => {
+    const shown = inspect(e, { depth: 10 });
+    assert.ok(!shown.includes('base-cause-pw7') && !shown.includes('n8n example'), shown);
+    assert.equal(e.cause.code, 'ERR_INVALID_URL', 'what went wrong is kept');
+    assert.equal(e.cause.input, undefined);
+    return true;
+  });
+});
+
+test('a cause is masked at every level, keeping its name and code and nothing else', async () => {
+  registerSecret('base-cause-secret-3');
+  const inner = Object.assign(new Error('getaddrinfo ENOTFOUND for base-cause-secret-3'), { code: 'ENOTFOUND', hostname: 'base-cause-secret-3' });
+  const outer = Object.assign(new TypeError('connect failed', { cause: inner }), { code: 'UND_ERR_CONNECT', address: 'base-cause-secret-3' });
+  const fetchImpl = async () => { throw new TypeError('fetch failed', { cause: outer }); };
+  const client = new TestClient('https://n8n.example.com', 'KEY', fetchImpl as any);
+  const e = await client.createWorkflow({}).catch((err) => err);
+  assert.ok(!inspect(e, { depth: 10 }).includes('base-cause-secret-3'));
+  assert.equal(e.cause.name, 'TypeError');
+  assert.equal(e.cause.code, 'UND_ERR_CONNECT');
+  assert.equal(e.cause.cause.code, 'ENOTFOUND');
+  assert.equal(e.cause.cause.message, 'getaddrinfo ENOTFOUND for ***');
+  assert.equal(e.cause.cause.hostname, undefined);
+});
+
+test('a cause that is not an error is masked as text', async () => {
+  registerSecret('base-cause-text-4');
+  const fetchImpl = async () => { throw new Error('fetch failed', { cause: 'no route to base-cause-text-4' }); };
+  const client = new TestClient('https://n8n.example.com', 'KEY', fetchImpl as any);
+  const e = await client.createWorkflow({}).catch((err) => err);
+  assert.equal(e.cause, 'no route to ***');
+});
+
+test('an error with a read-only message keeps a masked cause too', async () => {
+  registerSecret('base-cause-ro-5');
+  class ReadOnly extends Error {
+    constructor() { super('', { cause: Object.assign(new Error('to base-cause-ro-5'), { input: 'base-cause-ro-5' }) }); }
+    get message() { return 'gave up'; }
+  }
+  const fetchImpl = async () => { throw new ReadOnly(); };
+  const e = await new TestClient('https://n8n.example.com', 'KEY', fetchImpl as any).createWorkflow({}).catch((err) => err);
+  assert.equal(e.cause.message, 'to ***');
+  assert.ok(!inspect(e, { depth: 10 }).includes('base-cause-ro-5'));
+});
+
+test('a cause that throws when read is dropped, not passed on', async () => {
+  const cause = { get message(): string { throw new Error('unreadable'); } };
+  const fetchImpl = async () => { throw new Error('fetch failed', { cause }); };
+  const e = await new TestClient('https://n8n.example.com', 'KEY', fetchImpl as any).createWorkflow({}).catch((err) => err);
+  assert.equal(e.message, 'fetch failed');
+  assert.equal(e.cause, undefined);
 });

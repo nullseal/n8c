@@ -11,12 +11,31 @@ export function rawMessage(e: unknown): string {
   return (e !== null && typeof e === 'object' && rawText.get(e)) || String((e as any)?.message ?? e);
 }
 
+// A cause is rebuilt, not masked in place: fetch's own causes carry more than text
+// (an address it cannot parse, in full, as `input`), and Node prints a cause with
+// its error. Only its name, code, masked message and stack, and its own cause the
+// same way, are kept. One that cannot even be read is dropped.
+function maskedCause(cause: unknown, depth = 0): unknown {
+  if (typeof cause === 'string') return maskSecrets(cause);
+  if (cause === null || typeof cause !== 'object') return cause;
+  try {
+    const src = cause as any;
+    const out: any = new Error(maskSecrets(String(src.message ?? '')));
+    out.name = maskSecrets(String(src.name ?? 'Error'));
+    out.stack = maskSecrets(String(src.stack ?? `${out.name}: ${out.message}`));
+    if ('code' in src) out.code = src.code;
+    if (src.cause !== undefined && depth < 5) out.cause = maskedCause(src.cause, depth + 1);
+    return out;
+  } catch { return undefined; }
+}
+
 function masked(e: unknown): Error {
   const text = e instanceof Error ? e.message : String(e);
   if (e instanceof Error) {
     try {
       e.message = maskSecrets(text);
       e.stack = maskSecrets(String(e.stack)); // V8 copies the message into the stack
+      if (e.cause !== undefined) e.cause = maskedCause(e.cause);
       rawText.set(e, text);
       return e;
     } catch { /* a read-only message: see below */ }
@@ -29,6 +48,7 @@ function masked(e: unknown): Error {
   if (e instanceof Error) {
     out.name = e.name;
     for (const k of ['status', 'code']) if (k in e) out[k] = (e as any)[k];
+    if (e.cause !== undefined) out.cause = maskedCause(e.cause);
   }
   rawText.set(out, text);
   return out;
@@ -54,7 +74,8 @@ export abstract class N8nClientBase {
 
   // Every error leaving here is masked (see mask.ts): n8n repeats what it was sent in
   // some error messages, fetch puts a URL's credentials in its own, and a JSON parse
-  // error quotes the text. Masked in place, so callers still read class, status and cause.
+  // error quotes the text. Masked in place, so callers still read class and status;
+  // a cause is replaced by a masked copy (see maskedCause).
   protected async req(method: string, path: string, body?: unknown): Promise<any> {
     // A credential's secret values are registered the moment they are sent (create
     // and update alike, whichever client version sends them).
