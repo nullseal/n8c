@@ -414,6 +414,16 @@ test('publish refuses a call to an unpublished workflow, and allows it once that
   assert.equal((await publish(n8n, a.id)).status, 200);
 });
 
+test('/publish on 3.3 makes the same check', async () => {
+  const n8n = one('3.3');
+  const a = await create(n8n, wf('A', { nodes: [exec('Call B', 'one0000000000999')] }));
+  const r = await publish(n8n, a.id, 'publish');
+  assert.equal(r.status, 400);
+  assert.match(r.body.message, /"Call B"/);
+  await assert.rejects(new N8nClientV3(n8n.base, 'KEY', n8n.fetch).activateWorkflow(a.id), (e: any) => e.status === 400 && /Call B/.test(e.message));
+  assert.equal(n8n.workflows.get(a.id).activeVersionId, null);
+});
+
 test('the check reads the workflow ID as a string or as { value }, with or without source "database"', async () => {
   const n8n = one();
   const forms = [
@@ -783,7 +793,7 @@ test("'lost-before' throws like a dropped connection, and nothing happened", asy
   await assert.rejects(new N8nClientV3(n8n.base, 'KEY', n8n.fetch).createWorkflow(wf('A')), (e: any) => {
     assert.ok(e instanceof TypeError);
     assert.equal(e.message, 'fetch failed');
-    assert.match(e.cause.message, /lost before POST \/api\/v1\/workflows/);
+    assert.match((e.cause as Error).message, /lost before POST \/api\/v1\/workflows/);
     return true;
   });
   assert.equal(n8n.workflows.size, 0);
@@ -793,7 +803,7 @@ test("'lost-after' makes the change, then throws: the answer is lost", async () 
   const n8n = one();
   const a = await create(n8n, wf('A'));
   n8n.fail({ method: 'POST', path: /\/activate$/ }, 'lost-after');
-  await assert.rejects(new N8nClientV2(n8n.base, 'KEY', n8n.fetch).activateWorkflow(a.id), (e: any) => e instanceof TypeError && /lost after POST/.test(e.cause.message));
+  await assert.rejects(new N8nClientV2(n8n.base, 'KEY', n8n.fetch).activateWorkflow(a.id), (e: any) => e instanceof TypeError && /lost after POST/.test((e.cause as Error).message));
   assert.equal(n8n.workflows.get(a.id).activeVersionId, a.versionId);
   n8n.fail({ method: 'POST', path: /workflows$/ }, 'lost-after');
   await assert.rejects(call(n8n, 'POST', W, wf('B')), /fetch failed/);
@@ -812,4 +822,26 @@ test('a failure set on one instance never touches the other', async () => {
   await create(b, wf('B'));
   assert.equal(b.workflows.size, 1);
   await assert.rejects(call(a, 'POST', W, wf('A')));
+});
+
+// ---- Guarding the fake's own use
+
+test('a Request object is refused, since its method and body would be lost', async () => {
+  const n8n = one();
+  await assert.rejects(n8n.fetch(new Request(`${n8n.base}${W}`, { method: 'POST', body: JSON.stringify(wf('A')) })), /URL string or URL, not a Request/);
+  assert.equal(n8n.workflows.size, 0);
+});
+
+test('fail refuses a failure it cannot answer with', () => {
+  const n8n = one();
+  for (const how of ['lost', { status: 99 }, { status: 600 }, { status: 404.5 }, {}]) {
+    assert.throws(() => n8n.fail({ method: 'GET', path: /./ }, how as any), /fail\(\)/, JSON.stringify(how));
+  }
+});
+
+test('calls keep what was sent, even when a test changes the row afterwards', async () => {
+  const n8n = one();
+  const a = await create(n8n, wf('A', { settings: { timezone: 'UTC' } }));
+  n8n.workflows.get(a.id).settings.timezone = 'Europe/Paris';
+  assert.deepEqual(n8n.calls[0].body.settings, { timezone: 'UTC' });
 });

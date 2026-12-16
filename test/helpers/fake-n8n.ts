@@ -5,9 +5,11 @@ import { randomUUID } from 'node:crypto';
 // different IDs side by side. It only defines things: importing it does nothing,
 // which matters because `node --test` also runs files under test/.
 //
-// It models the Public API endpoints n8c uses and nothing else: a request it has
-// no rule for answers 404 naming the method and path, so a missing rule shows up
-// as a failing test instead of a silent pass.
+// It models the Public API calls n8c deploys with and nothing else: a request it
+// has no rule for answers 404 naming the method and path, so a missing rule shows
+// up as a failing test instead of a silent pass. Not modelled: projects and
+// transfers (any projectId), the credential schema endpoint, and the keys allowed
+// inside nodes and settings.
 
 export type FakeN8nVersion = '2.14' | '2.22' | '3.3';
 export type FakeFailure = { status: number; body?: unknown } | 'lost-before' | 'lost-after';
@@ -24,7 +26,6 @@ export interface FakeN8n {
 }
 
 const VERSIONS: FakeN8nVersion[] = ['2.14', '2.22', '3.3'];
-const API = '/api/v1';
 const PAGE = 100; // n8n's default page size for the Public API lists
 const ID_LENGTH = 16; // n8n's IDs are 16-character nanoids
 // n8n's workflow schema (additionalProperties: false). `description` depends on the
@@ -69,15 +70,15 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   let clock = 0;
   const now = (): string => new Date((clock = Math.max(Date.now(), clock + 1))).toISOString();
 
-  const rank = VERSIONS.indexOf(opts.version);
+  const atLeast = (v: FakeN8nVersion) => VERSIONS.indexOf(opts.version) >= VERSIONS.indexOf(v);
   // 2.14 has no workflow descriptions at all; 2.22 takes one on update only; 3.3 on both.
-  const descriptionAllowed = (creating: boolean) => rank >= (creating ? 2 : 1);
+  const descriptionAllowed = (creating: boolean) => atLeast(creating ? '3.3' : '2.22');
 
   // The same checks n8n's request validator makes, in its order, before any handler runs.
   function checkWorkflowBody(body: unknown, creating: boolean): Reply | undefined {
     if (!isObject(body)) return badRequest('request/body must be object');
     // n8n takes projectId on create from 2.33; before that it is just another key.
-    if (creating && rank >= 2 && 'projectId' in body) return noProjects('POST /api/v1/workflows');
+    if (creating && atLeast('3.3') && 'projectId' in body) return noProjects('POST /api/v1/workflows');
     for (const k of READ_ONLY) if (k in body) return badRequest(`request/body/${k} is read-only`);
     for (const k of Object.keys(body)) {
       if (!WORKFLOW_KEYS.includes(k) && !(k === 'description' && descriptionAllowed(creating))) return badRequest('request/body must NOT have additional properties');
@@ -202,7 +203,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   function archiveWorkflow(row: any): Reply {
     // Before 2.15 the path matches GET /workflows/{id}/{versionId} instead, so n8n
     // answers 405 whether or not the workflow exists.
-    if (rank < 1) return { status: 405, body: { message: 'POST method not allowed' } };
+    if (!atLeast('2.22')) return { status: 405, body: { message: 'POST method not allowed' } };
     if (!row) return notFound();
     // An archived workflow is never published.
     Object.assign(row, { isArchived: true, activeVersionId: null, active: false, updatedAt: now() });
@@ -225,8 +226,8 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     }
     if (method !== 'POST') return undefined;
     // /activate and /deactivate on every version; /publish and /unpublish from 3.x.
-    if (action === 'activate' || (rank >= 2 && action === 'publish')) return row ? setPublished(row, true) : notFound();
-    if (action === 'deactivate' || (rank >= 2 && action === 'unpublish')) return row ? setPublished(row, false) : notFound();
+    if (action === 'activate' || (atLeast('3.3') && action === 'publish')) return row ? setPublished(row, true) : notFound();
+    if (action === 'deactivate' || (atLeast('3.3') && action === 'unpublish')) return row ? setPublished(row, false) : notFound();
     if (action === 'archive') return archiveWorkflow(row);
     return undefined;
   }
@@ -274,13 +275,16 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     new TypeError('fetch failed', { cause: Object.assign(new Error(`fake n8n: connection lost ${when} ${method} ${path}`), { code: 'ECONNRESET' }) });
 
   const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const href = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (typeof input !== 'string' && !(input instanceof URL)) throw new TypeError('fake n8n takes a URL string or URL, not a Request: pass the method and body in the second argument');
+    const href = String(input);
     if (!href.startsWith(base + '/')) throw new TypeError(`fake n8n at ${base} was sent a request for ${href}: check which fetch the client was given`);
     const path = href.slice(base.length);
     const method = (init?.method ?? 'GET').toUpperCase();
     const raw = init?.body;
-    const body = typeof raw === 'string' && raw !== '' ? JSON.parse(raw) : undefined;
-    calls.push(body === undefined ? { method, path } : { method, path, body });
+    // Parsed twice: what `calls` shows never shares an object with a stored row.
+    const parse = () => (typeof raw === 'string' && raw !== '' ? JSON.parse(raw) : undefined);
+    const body = parse();
+    calls.push(body === undefined ? { method, path } : { method, path, body: parse() });
     const how = takeFailure(method, path);
     if (how === 'lost-before') throw lost('before', method, path);
     let reply: Reply;
@@ -297,6 +301,10 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     base, fetch: fakeFetch as typeof fetch, workflows, credentials, calls,
     fail(match, how, times = 1) {
       if (!Number.isInteger(times) || times < 1) throw new Error(`fake n8n: fail() times must be a positive whole number, not ${times}`);
+      const status = (how as any)?.status;
+      if (how !== 'lost-before' && how !== 'lost-after' && !(Number.isInteger(status) && status >= 200 && status <= 599)) {
+        throw new Error(`fake n8n: fail() takes 'lost-before', 'lost-after' or { status: 200..599 }, not ${JSON.stringify(how)}`);
+      }
       failures.push({ method: match.method.toUpperCase(), path: match.path, how, left: times });
     },
   };
