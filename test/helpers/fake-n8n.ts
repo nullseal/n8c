@@ -27,11 +27,18 @@ const VERSIONS: FakeN8nVersion[] = ['2.14', '2.22', '3.3'];
 const API = '/api/v1';
 const PAGE = 100; // n8n's default page size for the Public API lists
 const ID_LENGTH = 16; // n8n's IDs are 16-character nanoids
+// n8n's workflow schema (additionalProperties: false). `description` depends on the
+// version, see descriptionAllowed; `id` and `active` are read-only.
+const WORKFLOW_KEYS = ['name', 'nodes', 'connections', 'settings', 'staticData'];
+const WORKFLOW_REQUIRED = ['name', 'nodes', 'connections', 'settings'];
+const READ_ONLY = ['id', 'active'];
+const WEBHOOK = 'n8n-nodes-base.webhook';
 
 type Reply = { status: number; body?: unknown };
 const ok = (body: unknown): Reply => ({ status: 200, body });
 const badRequest = (message: string): Reply => ({ status: 400, body: { message } });
 const notFound = (): Reply => ({ status: 404, body: { message: 'Not Found' } });
+const isObject = (v: unknown): v is Record<string, any> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix: string }): FakeN8n {
   if (!VERSIONS.includes(opts.version)) throw new Error(`fake n8n: version "${opts.version}" is not one of ${VERSIONS.join(', ')}`);
@@ -58,6 +65,26 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   let clock = 0;
   const now = (): string => new Date((clock = Math.max(Date.now(), clock + 1))).toISOString();
 
+  const rank = VERSIONS.indexOf(opts.version);
+  // 2.14 has no workflow descriptions at all; 2.22 takes one on update only; 3.3 on both.
+  const descriptionAllowed = (creating: boolean) => rank >= (creating ? 2 : 1);
+
+  // The same checks n8n's request validator makes, in its order, before any handler runs.
+  function checkWorkflowBody(body: unknown, creating: boolean): Reply | undefined {
+    if (!isObject(body)) return badRequest('request/body must be object');
+    for (const k of READ_ONLY) if (k in body) return badRequest(`request/body/${k} is read-only`);
+    for (const k of Object.keys(body)) {
+      if (!WORKFLOW_KEYS.includes(k) && !(k === 'description' && descriptionAllowed(creating))) return badRequest('request/body must NOT have additional properties');
+    }
+    for (const k of WORKFLOW_REQUIRED) if (!(k in body)) return badRequest(`request/body must have required property '${k}'`);
+    if (!Array.isArray(body.nodes)) return badRequest('request/body/nodes must be array');
+    if ('description' in body && typeof body.description !== 'string') {
+      return badRequest(`request/body/description Expected string, received ${body.description === null ? 'null' : typeof body.description}`);
+    }
+    return undefined;
+  }
+  const withWebhookIds = (nodes: any[]) => nodes.map((n) => (n?.type === WEBHOOK && !n.webhookId ? { ...n, webhookId: randomUUID() } : n));
+
   const listed = (row: any) => { const { description: _omitted, ...rest } = row; return rest; };
 
   function page(rows: unknown[], query: URLSearchParams): Reply {
@@ -72,13 +99,31 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   }
 
   function createWorkflow(body: any): Reply {
+    const refused = checkWorkflowBody(body, true);
+    if (refused) return refused;
     const t = now();
+    // A new workflow is never published, whatever the body says.
     const row = {
       id: newId(), name: body.name, active: false, activeVersionId: null, isArchived: false,
-      nodes: body.nodes, connections: body.connections, settings: body.settings,
-      description: body.description ?? null, createdAt: t, updatedAt: t, versionId: randomUUID(),
+      nodes: withWebhookIds(body.nodes), connections: body.connections, settings: body.settings,
+      staticData: body.staticData ?? null, description: body.description ?? null,
+      createdAt: t, updatedAt: t, versionId: randomUUID(),
     };
     workflows.set(row.id, row);
+    return ok(row);
+  }
+
+  function updateWorkflow(row: any, body: any): Reply {
+    const refused = checkWorkflowBody(body, false);
+    if (refused) return refused;
+    if (!row) return notFound();
+    Object.assign(row, {
+      name: body.name, nodes: withWebhookIds(body.nodes), connections: body.connections, settings: body.settings,
+      versionId: randomUUID(), updatedAt: now(),
+    });
+    // Left out means unchanged, as in n8n.
+    if ('description' in body) row.description = body.description;
+    if ('staticData' in body) row.staticData = body.staticData;
     return ok(row);
   }
 
@@ -98,6 +143,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
       }
       const row = workflows.get(id);
       if (!action && method === 'GET') return row ? ok(row) : notFound();
+      if (!action && method === 'PUT') return updateWorkflow(row, body);
     }
     return noRule;
   }
