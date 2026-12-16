@@ -7,9 +7,9 @@ import { randomUUID } from 'node:crypto';
 //
 // It models the Public API calls n8c deploys with and nothing else: a request it
 // has no rule for answers 404 naming the method and path, so a missing rule shows
-// up as a failing test instead of a silent pass. Not modelled: projects and
-// transfers (any projectId), the credential schema endpoint, and the keys allowed
-// inside nodes and settings.
+// up as a failing test instead of a silent pass. Not modelled: projects, sharing
+// and transfers (any projectId or shared), folders, the credential schema endpoint,
+// and the keys allowed inside nodes, settings, nodeGroups and pinData.
 
 export type FakeN8nVersion = '2.14' | '2.22' | '3.3';
 export type FakeFailure = { status: number; body?: unknown } | 'lost-before' | 'lost-after';
@@ -28,21 +28,31 @@ export interface FakeN8n {
 const VERSIONS: FakeN8nVersion[] = ['2.14', '2.22', '3.3'];
 const PAGE = 100; // n8n's default page size for the Public API lists
 const ID_LENGTH = 16; // n8n's IDs are 16-character nanoids
-// n8n's workflow schema (additionalProperties: false). `description` depends on the
-// version, see descriptionAllowed; `id` and `active` are read-only.
-const WORKFLOW_KEYS = ['name', 'nodes', 'connections', 'settings', 'staticData'];
+// The keys n8n's workflow schema takes (2.x: additionalProperties false; 3.3: a
+// strict object). `description` depends on the version, see descriptionAllowed;
+// nodeGroups is 3.3 only.
+const WORKFLOW_KEYS = ['name', 'nodes', 'connections', 'settings', 'staticData', 'pinData'];
 const WORKFLOW_REQUIRED = ['name', 'nodes', 'connections', 'settings'];
-const READ_ONLY = ['id', 'active'];
-const WEBHOOK = 'n8n-nodes-base.webhook';
+// Marked read-only in the schema, so n8n refuses them by name; 3.3 adds activeVersionId.
+const READ_ONLY = ['id', 'active', 'createdAt', 'updatedAt', 'isArchived', 'versionId', 'triggerCount', 'meta', 'tags', 'activeVersion'];
+// Node types that declare webhooks, so n8n gives each such node a webhookId when it
+// is saved without one. n8n asks the node type; the fake knows only these, not the
+// service triggers (GitHub's and the like) that declare webhooks too.
+const WEBHOOK_TYPES = [
+  'n8n-nodes-base.webhook', 'n8n-nodes-base.wait', 'n8n-nodes-base.form', 'n8n-nodes-base.formTrigger',
+  '@n8n/n8n-nodes-langchain.chatTrigger', '@n8n/n8n-nodes-langchain.mcpTrigger',
+];
 const EXECUTE_WORKFLOW = 'n8n-nodes-base.executeWorkflow';
 
 type Reply = { status: number; body?: unknown };
 const ok = (body: unknown): Reply => ({ status: 200, body });
 const badRequest = (message: string): Reply => ({ status: 400, body: { message } });
 const notFound = (): Reply => ({ status: 404, body: { message: 'Not Found' } });
-// Projects (and so transfers) are not modelled: a request that needs one is a
-// missing rule, never a silent pass that leaves everything in one project.
-const noProjects = (what: string): Reply => ({ status: 404, body: { message: `fake n8n has no rule for projects (${what}): it does not model them` } });
+// Projects (and so sharing and transfers) and folders are not modelled: a request
+// that needs one is a missing rule, never a silent pass that leaves everything in
+// one place.
+const notModelled = (things: string, what: string): Reply => ({ status: 404, body: { message: `fake n8n has no rule for ${things} (${what}): it does not model them` } });
+const noProjects = (what: string): Reply => notModelled('projects', what);
 const isObject = (v: unknown): v is Record<string, any> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix: string }): FakeN8n {
@@ -74,23 +84,39 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   // 2.14 has no workflow descriptions at all; 2.22 takes one on update only; 3.3 on both.
   const descriptionAllowed = (creating: boolean) => atLeast(creating ? '3.3' : '2.22');
 
+  const readOnly = atLeast('3.3') ? [...READ_ONLY, 'activeVersionId'] : READ_ONLY;
+  const allowedKey = (k: string, creating: boolean) =>
+    WORKFLOW_KEYS.includes(k) || (k === 'description' && descriptionAllowed(creating)) || (k === 'nodeGroups' && atLeast('3.3'));
+
   // The same checks n8n's request validator makes, in its order, before any handler runs.
   function checkWorkflowBody(body: unknown, creating: boolean): Reply | undefined {
     if (!isObject(body)) return badRequest('request/body must be object');
+    const where = `${creating ? 'POST' : 'PUT'} /api/v1/workflows`;
     // n8n takes projectId on create from 2.33; before that it is just another key.
-    if (creating && atLeast('3.3') && 'projectId' in body) return noProjects('POST /api/v1/workflows');
-    for (const k of READ_ONLY) if (k in body) return badRequest(`request/body/${k} is read-only`);
-    for (const k of Object.keys(body)) {
-      if (!WORKFLOW_KEYS.includes(k) && !(k === 'description' && descriptionAllowed(creating))) return badRequest('request/body must NOT have additional properties');
+    if (creating && atLeast('3.3') && 'projectId' in body) return noProjects(where);
+    // shared names projects: 3.3 drops it, 2.x hands it to the database as it is.
+    if ('shared' in body) return noProjects(where);
+    if (atLeast('3.3') && 'parentFolderId' in body) return notModelled('folders', where);
+    for (const k of readOnly) if (k in body) return badRequest(`request/body/${k} is read-only`);
+    const unknown = Object.keys(body).filter((k) => !allowedKey(k, creating));
+    if (unknown.length) {
+      // 2.x validates with OpenAPI, 3.3 with zod, and they word it differently.
+      return badRequest(atLeast('3.3') ? `request/body Unrecognized key(s) in object: ${unknown.map((k) => `'${k}'`).join(', ')}` : 'request/body must NOT have additional properties');
     }
     for (const k of WORKFLOW_REQUIRED) if (!(k in body)) return badRequest(`request/body must have required property '${k}'`);
-    if (!Array.isArray(body.nodes)) return badRequest('request/body/nodes must be array');
+    if (!Array.isArray(body.nodes) || !body.nodes.every(isObject)) return badRequest('request/body/nodes must be array of objects');
     if ('description' in body && typeof body.description !== 'string') {
       return badRequest(`request/body/description Expected string, received ${body.description === null ? 'null' : typeof body.description}`);
     }
     return undefined;
   }
-  const withWebhookIds = (nodes: any[]) => nodes.map((n) => (n?.type === WEBHOOK && !n.webhookId ? { ...n, webhookId: randomUUID() } : n));
+  // What n8n adds to the nodes it saves: an id for a node without one, and a
+  // webhookId for a node with webhooks that has none.
+  const withServerIds = (nodes: any[]) => nodes.map((n) => ({
+    ...n,
+    id: n.id || randomUUID(),
+    ...(WEBHOOK_TYPES.includes(n.type) && !n.webhookId ? { webhookId: randomUUID() } : {}),
+  }));
 
   // A sub-workflow ID n8n can read without running anything: a string, or a
   // resource locator's { value }, that is not an expression.
@@ -174,8 +200,9 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     // A new workflow is never published, whatever the body says.
     const row = {
       id: newId(), name: body.name, active: false, activeVersionId: null, isArchived: false,
-      nodes: withWebhookIds(body.nodes), connections: body.connections, settings: body.settings,
-      staticData: body.staticData ?? null, description: body.description ?? null,
+      nodes: withServerIds(body.nodes), connections: body.connections, settings: body.settings,
+      staticData: body.staticData ?? null, pinData: body.pinData ?? null, description: body.description ?? null,
+      ...(atLeast('3.3') ? { nodeGroups: body.nodeGroups ?? [] } : {}),
       createdAt: t, updatedAt: t, versionId: randomUUID(),
     };
     workflows.set(row.id, row);
@@ -188,12 +215,11 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     if (!row) return notFound();
     if (row.isArchived) return badRequest('Cannot update an archived workflow.');
     Object.assign(row, {
-      name: body.name, nodes: withWebhookIds(body.nodes), connections: body.connections, settings: body.settings,
+      name: body.name, nodes: withServerIds(body.nodes), connections: body.connections, settings: body.settings,
       versionId: randomUUID(), updatedAt: now(),
     });
     // Left out means unchanged, as in n8n.
-    if ('description' in body) row.description = body.description;
-    if ('staticData' in body) row.staticData = body.staticData;
+    for (const k of ['description', 'staticData', 'pinData', 'nodeGroups']) if (k in body) row[k] = body[k];
     // Saving a published workflow publishes the new version too. When that is
     // refused, the new content stays saved and the old version stays published.
     if (row.activeVersionId != null) return setPublished(row, true);

@@ -168,36 +168,105 @@ test('two instances share no state', async () => {
 
 // ---- What a workflow body may hold
 
-test('create with id or active in the body is 400', async () => {
-  const n8n = one();
-  for (const extra of [{ id: 'one0000000000abc' }, { active: false }]) {
-    const r = await call(n8n, 'POST', W, wf('A', extra));
-    assert.equal(r.status, 400, JSON.stringify(extra));
-    assert.match(r.body.message, new RegExp(`request/body/${Object.keys(extra)[0]} is read-only`));
+const VERSIONS = ['2.14', '2.22', '3.3'] as const;
+const ADDITIONAL = 'request/body must NOT have additional properties';
+// What n8n's schema marks read-only, on every version; 3.3 adds activeVersionId.
+const READ_ONLY = ['id', 'active', 'createdAt', 'updatedAt', 'isArchived', 'versionId', 'triggerCount', 'meta', 'tags', 'activeVersion'];
+
+test('a read-only key in the body is 400 naming it, on create and update, on every version', async () => {
+  for (const v of VERSIONS) {
+    const n8n = one(v);
+    const a = await create(n8n, wf('A'));
+    const keys = v === '3.3' ? [...READ_ONLY, 'activeVersionId'] : READ_ONLY;
+    for (const key of keys) {
+      for (const [method, path] of [['POST', W], ['PUT', `${W}/${a.id}`]]) {
+        const r = await call(n8n, method, path, wf('A2', { [key]: null }));
+        assert.equal(r.status, 400, `${v} ${method} ${key}`);
+        assert.equal(r.body.message, `request/body/${key} is read-only`);
+      }
+    }
+    assert.equal(n8n.workflows.size, 1);
+    assert.equal(n8n.workflows.get(a.id).name, 'A');
   }
-  assert.equal(n8n.workflows.size, 0);
 });
 
-test('update with id or active in the body is 400 too, and changes nothing', async () => {
-  const n8n = one();
-  const a = await create(n8n, wf('A'));
-  for (const extra of [{ id: a.id }, { active: true }]) {
-    assert.equal((await call(n8n, 'PUT', `${W}/${a.id}`, wf('A2', extra))).status, 400);
+test('an unknown top-level key is 400: "must NOT have additional properties" on 2.x, "Unrecognized key" on 3.3', async () => {
+  for (const v of VERSIONS) {
+    const n8n = one(v);
+    const a = await create(n8n, wf('A'));
+    // activeVersionId is no key at all in 2.x's schema.
+    for (const key of v === '3.3' ? ['color'] : ['color', 'activeVersionId']) {
+      for (const [method, path] of [['POST', W], ['PUT', `${W}/${a.id}`]]) {
+        const r = await call(n8n, method, path, wf('A', { [key]: {} }));
+        assert.equal(r.status, 400, `${v} ${method} ${key}`);
+        assert.equal(r.body.message, v === '3.3' ? `request/body Unrecognized key(s) in object: '${key}'` : ADDITIONAL);
+      }
+    }
+    assert.equal(n8n.workflows.size, 1);
   }
-  assert.equal(n8n.workflows.get(a.id).name, 'A');
 });
 
-test('an unknown top-level key is 400 "must NOT have additional properties", on create and update', async () => {
-  const n8n = one();
-  const a = await create(n8n, wf('A'));
-  for (const key of ['tags', 'meta', 'pinData', 'shared', 'versionId']) {
+test('pinData is accepted on every version, kept when left out, and null when never sent', async () => {
+  for (const v of VERSIONS) {
+    const n8n = one(v);
+    const pinData = { Set: [{ json: { a: 1 } }] };
+    const a = await create(n8n, wf('A', { pinData }));
+    assert.deepEqual(a.pinData, pinData, v);
+    assert.equal((await create(n8n, wf('B'))).pinData, null, v);
+    const kept = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A2'));
+    assert.deepEqual(kept.body.pinData, pinData, v);
+    const cleared = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A3', { pinData: null }));
+    assert.equal(cleared.body.pinData, null, v);
+    const listed = (await call(n8n, 'GET', W)).body.data;
+    assert.ok(listed.every((w: any) => 'pinData' in w), `${v}: the list has pinData`);
+  }
+});
+
+test('nodeGroups: 3.3 takes it on create and update and has it on every row, [] by default', async () => {
+  const n8n = one('3.3');
+  const groups = [{ id: 'g1', name: 'Group', nodeIds: ['n1'] }];
+  const a = await create(n8n, wf('A', { nodeGroups: groups }));
+  assert.deepEqual(a.nodeGroups, groups);
+  const b = await create(n8n, wf('B'));
+  assert.deepEqual(b.nodeGroups, []);
+  assert.deepEqual((await call(n8n, 'GET', `${W}/${b.id}`)).body.nodeGroups, []);
+  assert.ok((await call(n8n, 'GET', W)).body.data.every((w: any) => Array.isArray(w.nodeGroups)));
+  assert.deepEqual((await call(n8n, 'PUT', `${W}/${a.id}`, wf('A2'))).body.nodeGroups, groups, 'left out, kept');
+  assert.deepEqual((await call(n8n, 'PUT', `${W}/${b.id}`, wf('B2', { nodeGroups: groups }))).body.nodeGroups, groups);
+});
+
+test('nodeGroups: 2.14 and 2.22 refuse it and have no such field', async () => {
+  for (const v of ['2.14', '2.22'] as const) {
+    const n8n = one(v);
+    const a = await create(n8n, wf('A'));
+    assert.ok(!('nodeGroups' in a), v);
     for (const [method, path] of [['POST', W], ['PUT', `${W}/${a.id}`]]) {
-      const r = await call(n8n, method, path, wf('A', { [key]: {} }));
-      assert.equal(r.status, 400, `${method} ${key}`);
-      assert.equal(r.body.message, 'request/body must NOT have additional properties');
+      const r = await call(n8n, method, path, wf('A', { nodeGroups: [] }));
+      assert.equal(r.status, 400, `${v} ${method}`);
+      assert.equal(r.body.message, ADDITIONAL);
     }
   }
-  assert.equal(n8n.workflows.size, 1);
+});
+
+test('shared, and parentFolderId on 3.3, name projects and folders the fake does not model: 404', async () => {
+  for (const v of VERSIONS) {
+    const n8n = one(v);
+    const a = await create(n8n, wf('A'));
+    for (const [method, path] of [['POST', W], ['PUT', `${W}/${a.id}`]]) {
+      const r = await call(n8n, method, path, wf('A', { shared: [] }));
+      assert.equal(r.status, 404, `${v} ${method}`);
+      assert.match(r.body.message, /fake n8n has no rule for projects/);
+    }
+  }
+  const n8n = one('3.3');
+  const a = await create(n8n, wf('A'));
+  for (const [method, path] of [['POST', W], ['PUT', `${W}/${a.id}`]]) {
+    const r = await call(n8n, method, path, wf('A', { parentFolderId: 'folder1' }));
+    assert.equal(r.status, 404, method);
+    assert.match(r.body.message, /fake n8n has no rule for folders/);
+  }
+  const old = one('2.22');
+  assert.equal((await call(old, 'POST', W, wf('A', { parentFolderId: 'folder1' }))).body.message, ADDITIONAL);
 });
 
 test('a body without name, nodes, connections or settings is 400', async () => {
@@ -210,6 +279,7 @@ test('a body without name, nodes, connections or settings is 400', async () => {
     assert.equal(r.body.message, `request/body must have required property '${key}'`);
   }
   assert.equal((await call(n8n, 'POST', W, wf('A', { nodes: {} }))).status, 400, 'nodes must be a list');
+  assert.equal((await call(n8n, 'POST', W, wf('A', { nodes: [null] }))).status, 400, 'nodes must be objects');
   assert.equal((await call(n8n, 'POST', W, 'A')).status, 400, 'a body that is not an object');
 });
 
@@ -221,8 +291,6 @@ test('staticData is accepted, kept, and null when never sent', async () => {
 });
 
 // ---- description, which n8n versions treat differently
-
-const ADDITIONAL = 'request/body must NOT have additional properties';
 
 test('2.14 refuses description on create and update', async () => {
   const n8n = one('2.14');
@@ -308,17 +376,33 @@ test('update of a workflow that does not exist is 404', async () => {
   assertNotFound(await call(one(), 'PUT', `${W}/one0000000000999`, wf('A')));
 });
 
-test('a webhook node saved without webhookId gets one from the server, on create and update', async () => {
+test('every node type with webhooks gets a webhookId from the server when saved without one, on create and update', async () => {
   const n8n = one();
-  const hook = { id: 'n1', name: 'Hook', type: 'n8n-nodes-base.webhook', typeVersion: 2, position: [0, 0], parameters: { path: 'x' } };
-  const kept = { ...hook, id: 'n2', name: 'Kept', webhookId: 'given-id' };
-  const other = { id: 'n3', name: 'Set', type: 'n8n-nodes-base.set', typeVersion: 3, position: [0, 0], parameters: {} };
-  const a = await create(n8n, wf('A', { nodes: [hook, kept, other] }));
-  assert.match(a.nodes[0].webhookId, /^[0-9a-f-]{36}$/);
-  assert.equal(a.nodes[1].webhookId, 'given-id');
-  assert.ok(!('webhookId' in a.nodes[2]));
-  const u = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { nodes: [hook] }));
+  const types = [
+    'n8n-nodes-base.webhook', 'n8n-nodes-base.wait', 'n8n-nodes-base.form', 'n8n-nodes-base.formTrigger',
+    '@n8n/n8n-nodes-langchain.chatTrigger', '@n8n/n8n-nodes-langchain.mcpTrigger',
+  ];
+  const nodes = types.map((type, i) => ({ id: `n${i}`, name: `N${i}`, type, typeVersion: 1, position: [0, 0], parameters: {} }));
+  const kept = { ...nodes[0], id: 'k', name: 'Kept', webhookId: 'given-id' };
+  const other = { id: 'o', name: 'Set', type: 'n8n-nodes-base.set', typeVersion: 3, position: [0, 0], parameters: {} };
+  const a = await create(n8n, wf('A', { nodes: [...nodes, kept, other] }));
+  for (let i = 0; i < types.length; i++) assert.match(a.nodes[i].webhookId, /^[0-9a-f-]{36}$/, types[i]);
+  assert.equal(a.nodes[types.length].webhookId, 'given-id');
+  assert.ok(!('webhookId' in a.nodes[types.length + 1]));
+  const u = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { nodes: [nodes[1]] }));
   assert.match(u.body.nodes[0].webhookId, /^[0-9a-f-]{36}$/);
+});
+
+test('a node saved without an id gets one from the server, on create and update, on every version', async () => {
+  for (const v of VERSIONS) {
+    const n8n = one(v);
+    const bare = { name: 'Set', type: 'n8n-nodes-base.set', typeVersion: 3, position: [0, 0], parameters: {} };
+    const a = await create(n8n, wf('A', { nodes: [bare, { ...bare, id: 'given', name: 'Set2' }] }));
+    assert.match(a.nodes[0].id, /^[0-9a-f-]{36}$/, v);
+    assert.equal(a.nodes[1].id, 'given', v);
+    const u = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { nodes: [bare] }));
+    assert.match(u.body.nodes[0].id, /^[0-9a-f-]{36}$/, v);
+  }
 });
 
 // ---- Publish and unpublish
