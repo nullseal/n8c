@@ -709,6 +709,43 @@ export function buildProgram(): Command {
       } finally { await store.close(); }
     });
 
+  // --- refs: how the files name other workflows ---
+  const refs = program.command('refs').description('workflow references in the files');
+  refs.action(() => refs.help());
+  refs.command('convert')
+    .description('replace raw n8n workflow IDs in the files with {{n8c:workflow:<localId>}}, then set workflowRefs to "token"; asks no n8n')
+    .option('--dry-run', 'change nothing; print what would change in each file')
+    .action(async (opts) => {
+      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
+      try {
+        const { convertRefs, withTokenRefs } = await import('./engine/refs-convert.ts');
+        refForm(ctx, readConfig(process.cwd())); // a workflowRefs that is neither value is an error here too
+        const r = await convertRefs(root, ctx, { dryRun: !!opts.dryRun });
+        const section = (title: string, lines: string[]) => { if (lines.length) console.log([notice(`! ${title}:`), ...lines.map((l) => `    ${maskSecrets(l)}`)].join('\n')); };
+        const n = r.files.length;
+        console.log(n ? ok(`${opts.dryRun ? 'would convert' : 'converted'} ${n} file${n > 1 ? 's' : ''}:`) : 'no ID to convert.');
+        for (const f of r.files) {
+          console.log(`    ${f.file}: ${f.edits.length} ID${f.edits.length > 1 ? 's' : ''}`);
+          if (opts.dryRun) for (const e of f.edits) console.log(dim(`        line ${e.line}: ${e.from} → ${e.to}`));
+        }
+        section('put back as it was', r.putBack);
+        section('not converted, because the files cannot be evaluated', r.unread);
+        section('raw IDs that are left: write the token there by hand', r.left);
+        section('IDs that match no workflow here, left as they are', r.unknown);
+        if (opts.dryRun) { console.log('nothing was changed. A real run also checks that each file still gives the same, and puts back one that does not.'); return; }
+        if (r.putBack.length) process.exitCode = 1;
+        if (r.putBack.length || r.unread.length) {
+          console.log(notice('workflowRefs was not changed: fix the files above and run this again, or set it to "token" in n8c.config.json yourself.'));
+          return;
+        }
+        const file = join(process.cwd(), 'n8c.config.json');
+        const before = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
+        const after = withTokenRefs(before);
+        if (after !== before) writeFileSync(file, after);
+        console.log(ok('n8c.config.json: workflowRefs is now "token"'));
+      } finally { await store.close(); }
+    });
+
   // --- drop: delete one or more versions from history ---
   program.command('drop <generations...>')
     .description('delete generation versions from history (each drops across every kind); live docs untouched')
