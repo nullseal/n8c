@@ -1,11 +1,37 @@
 import { debugRequest, debugResponse } from '../debug.ts';
 import { registerSecret, maskSecrets } from '../mask.ts';
 
+// The unmasked text of each error req threw, out of reach of anything that prints.
+// n8c reads n8n's words in a few places to decide what to do (a retry, a success, a
+// missing field): masking must never change that decision, only what is shown.
+const rawText = new WeakMap<object, string>();
+
+// The text to match on: an error from req as n8n wrote it, any other as it reads.
+export function rawMessage(e: unknown): string {
+  return (e !== null && typeof e === 'object' && rawText.get(e)) || String((e as any)?.message ?? e);
+}
+
 function masked(e: unknown): Error {
-  if (!(e instanceof Error)) return new Error(maskSecrets(String(e)));
-  e.message = maskSecrets(e.message);
-  e.stack = maskSecrets(String(e.stack)); // V8 copies the message into the stack
-  return e;
+  const text = e instanceof Error ? e.message : String(e);
+  if (e instanceof Error) {
+    try {
+      e.message = maskSecrets(text);
+      e.stack = maskSecrets(String(e.stack)); // V8 copies the message into the stack
+      rawText.set(e, text);
+      return e;
+    } catch { /* a read-only message: see below */ }
+  }
+  // Something that is not an Error, or one whose message cannot be assigned: a
+  // DOMException, which is what a fetch timeout or abort throws. A plain Error takes
+  // its place with the masked text and what callers read (name, status, code), so a
+  // timeout is still recognisable as one.
+  const out: any = new Error(maskSecrets(text));
+  if (e instanceof Error) {
+    out.name = e.name;
+    for (const k of ['status', 'code']) if (k in e) out[k] = (e as any)[k];
+  }
+  rawText.set(out, text);
+  return out;
 }
 
 // How many GET /workflows/{id} listWorkflows({ descriptions: true }) runs at once.
@@ -55,7 +81,13 @@ export abstract class N8nClientBase {
     // 204 No Content has no body, and .json() rejects an empty one (n8n answers a
     // workflow transfer this way).
     if (res.status === 204) return undefined;
-    return res.json();
+    try { return await res.json(); }
+    catch (e) {
+      // A parse error quotes the start of the text, where a secret may sit. Only that
+      // is replaced: a body that failed to arrive is reported as itself.
+      if (!(e instanceof SyntaxError)) throw e;
+      throw new Error(`n8n ${method} ${path} answered ${res.status} with something that isn't JSON`);
+    }
   }
 
   // GET every page: the n8n Public API paginates (default 100) via `nextCursor`.

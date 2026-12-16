@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { N8nClientBase } from '../src/n8n/base.ts';
+import { N8nClientBase, rawMessage } from '../src/n8n/base.ts';
 import { N8nClientV2 } from '../src/n8n/v2.ts';
 import { N8nClientV3 } from '../src/n8n/v3.ts';
 import { registerSecret, maskSecrets } from '../src/mask.ts';
@@ -241,14 +241,47 @@ test('something thrown that is not an Error becomes a masked Error', async () =>
   await assert.rejects(client.listWorkflows(), (e: any) => e instanceof Error && e.message === 'gave up on ***');
 });
 
-test('a success answer n8n could not have meant as JSON is masked in the parse error', async () => {
-  // V8 quotes the first 10 characters of the text: the secret must fit in them.
+test('a success answer that is not JSON gets n8c\'s own message, which quotes none of it', async () => {
   registerSecret('bjs1x');
   const fetchImpl = async () => new Response('bjs1x', { status: 200 });
   const client = new N8nClientV3('https://n8n.example.com', 'KEY', fetchImpl as any);
   await assert.rejects(client.listWorkflows(), (e: any) => {
-    assert.ok(e instanceof SyntaxError);
-    assert.ok(!e.message.includes('bjs1x'), e.message);
+    assert.equal(e.message, 'n8n GET /api/v1/workflows answered 200 with something that isn\'t JSON');
     return true;
   });
+});
+
+test('a body that fails to arrive is not reported as "not JSON"', async () => {
+  const fetchImpl = async () => ({ ok: true, status: 200, json: async () => { throw new TypeError('terminated'); } });
+  const client = new N8nClientV3('https://n8n.example.com', 'KEY', fetchImpl as any);
+  await assert.rejects(client.listWorkflows(), (e: any) => e instanceof TypeError && e.message === 'terminated');
+});
+
+// A fetch timeout is a DOMException, whose message cannot be assigned: the error that
+// comes out must still say what it was, so a caller can recognise a timeout.
+test('a fetch timeout arrives as an error named TimeoutError, not as an unrelated TypeError', async () => {
+  const fetchImpl = async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); };
+  const client = new N8nClientV3('https://n8n.example.com', 'KEY', fetchImpl as any);
+  await assert.rejects(client.listWorkflows(), (e: any) => {
+    assert.equal(e.name, 'TimeoutError');
+    assert.equal(e.message, 'The operation was aborted due to timeout');
+    assert.equal(e.code, 23, 'the DOMException code is kept');
+    return true;
+  });
+});
+
+test('an error with a read-only message keeps its name and status, and its text is masked', async () => {
+  registerSecret('base-readonly-secret');
+  class ReadOnly extends Error {
+    status = 504;
+    constructor() { super(); this.name = 'GatewayError'; }
+    get message() { return 'gateway gave up on base-readonly-secret'; }
+  }
+  const fetchImpl = async () => { throw new ReadOnly(); };
+  const client = new N8nClientV3('https://n8n.example.com', 'KEY', fetchImpl as any);
+  const e = await client.listWorkflows().catch((err) => err);
+  assert.equal(e.name, 'GatewayError');
+  assert.equal(e.status, 504);
+  assert.equal(e.message, 'gateway gave up on ***');
+  assert.equal(rawMessage(e), 'gateway gave up on base-readonly-secret');
 });
