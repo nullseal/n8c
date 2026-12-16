@@ -677,7 +677,8 @@ test('the check names every node that fails it', async () => {
 test('the check skips disabled nodes, other sources, expressions, the workflow itself, other node types and errorWorkflow', async () => {
   const n8n = one();
   const missing = 'one0000000000999';
-  const self = await create(n8n, pwf('Self'));
+  // Set on create: 3.3 checks errorWorkflow on update, which is not what this is about.
+  const self = await create(n8n, pwf('Self', { settings: { errorWorkflow: missing } }));
   const nodes = [
     exec('Disabled', missing, { disabled: true }),
     exec('Parameter', missing, {}, { source: 'parameter' }),
@@ -689,7 +690,7 @@ test('the check skips disabled nodes, other sources, expressions, the workflow i
     exec('Itself', self.id),
     { ...exec('Tool', missing), type: '@n8n/n8n-nodes-langchain.toolWorkflow' },
   ];
-  const r = await call(n8n, 'PUT', `${W}/${self.id}`, pwf('Self', { nodes, settings: { errorWorkflow: missing } }));
+  const r = await call(n8n, 'PUT', `${W}/${self.id}`, pwf('Self', { nodes }));
   assert.equal(r.status, 200);
   const on = await publish(n8n, self.id);
   assert.equal(on.status, 200, JSON.stringify(on.body));
@@ -748,6 +749,99 @@ test('update of a published workflow whose check fails is 400, with the new cont
     // 2.x marks the new version published before it checks it; 3.3 checks first.
     assert.equal(row.activeVersionId, v === '3.3' ? on.versionId : row.versionId, v);
     assert.equal(row.active, true);
+  }
+});
+
+// ---- The error workflow check 3.3 makes on update
+
+const ERROR_TRIGGER = { id: 'error', name: 'Error Trigger', type: 'n8n-nodes-base.errorTrigger', typeVersion: 1, position: [0, 0], parameters: {} };
+
+// A published error workflow and a workflow that may point at it.
+async function errorSetup(version: '2.14' | '2.22' | '3.3' = '3.3', handler: Record<string, any> = {}) {
+  const n8n = one(version);
+  const e = await create(n8n, wf('Handler', { nodes: [ERROR_TRIGGER], ...handler }));
+  const a = await create(n8n, wf('A'));
+  return { n8n, e, a };
+}
+const setErrorWorkflow = (n8n: FakeN8n, id: string, errorWorkflow: unknown) =>
+  call(n8n, 'PUT', `${W}/${id}`, wf('A', { settings: { errorWorkflow } }));
+
+test('3.3: setting errorWorkflow to a published workflow with an Error Trigger that allows the call saves it', async () => {
+  const { n8n, e, a } = await errorSetup();
+  await publish(n8n, e.id);
+  const r = await setErrorWorkflow(n8n, a.id, e.id);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.settings.errorWorkflow, e.id);
+});
+
+test('3.3: errorWorkflow naming a workflow that does not exist, or is not published, is 400 and changes nothing', async () => {
+  const { n8n, e, a } = await errorSetup();
+  const before = structuredClone(n8n.workflows.get(a.id));
+  const missing = await setErrorWorkflow(n8n, a.id, 'one0000000000999');
+  assert.equal(missing.status, 400);
+  assert.equal(missing.body.message, 'The selected error workflow does not exist or you do not have access to it.');
+  const unpublished = await setErrorWorkflow(n8n, a.id, e.id);
+  assert.equal(unpublished.status, 400);
+  assert.equal(unpublished.body.message, 'The selected error workflow has no published version.');
+  assert.deepEqual(n8n.workflows.get(a.id), before);
+});
+
+test('3.3: the published version of the error workflow must have an enabled Error Trigger', async () => {
+  const n8n = one('3.3');
+  const off = await create(n8n, pwf('Off', { nodes: [{ ...ERROR_TRIGGER, disabled: true }] }));
+  await publish(n8n, off.id);
+  // Published without one, then saved with one in a version whose publish was refused.
+  const draft = await create(n8n, pwf('Draft'));
+  await publish(n8n, draft.id);
+  const refused = await call(n8n, 'PUT', `${W}/${draft.id}`, pwf('Draft', { nodes: [ERROR_TRIGGER, exec('Call', 'one0000000000999')] }));
+  assert.equal(refused.status, 400);
+  assert.equal(n8n.workflows.get(draft.id).nodes[1].type, 'n8n-nodes-base.errorTrigger', 'the draft has one');
+  const a = await create(n8n, wf('A'));
+  for (const target of [off.id, draft.id]) {
+    const r = await setErrorWorkflow(n8n, a.id, target);
+    assert.equal(r.status, 400, target);
+    assert.equal(r.body.message, 'The published version of the selected error workflow has no active Error Trigger node.');
+  }
+});
+
+test('3.3: the error workflow must allow this workflow to call it', async () => {
+  const cases: [Record<string, unknown>, boolean][] = [
+    [{}, true], [{ callerPolicy: 'workflowsFromSameOwner' }, true], [{ callerPolicy: 'any' }, true],
+    [{ callerPolicy: 'none' }, false], [{ callerPolicy: 'workflowsFromAList' }, false],
+    [{ callerPolicy: 'workflowsFromAList', callerIds: 'one00000000000zz' }, false],
+  ];
+  for (const [settings, allowed] of cases) {
+    const { n8n, e, a } = await errorSetup('3.3', { settings });
+    await publish(n8n, e.id);
+    const r = await setErrorWorkflow(n8n, a.id, e.id);
+    assert.equal(r.status, allowed ? 200 : 400, JSON.stringify(settings));
+    if (!allowed) assert.equal(r.body.message, 'The selected error workflow does not allow this workflow to call it. Update its "This workflow can be called by" setting.');
+  }
+  const { n8n, e, a } = await errorSetup('3.3', { settings: { callerPolicy: 'workflowsFromAList', callerIds: '' } });
+  n8n.workflows.get(e.id).settings.callerIds = ` one00000000000zz, ${a.id} `;
+  await publish(n8n, e.id);
+  assert.equal((await setErrorWorkflow(n8n, a.id, e.id)).status, 200, 'listed among callerIds');
+});
+
+test('3.3 checks only a changed reference to a fixed workflow: the stored value, DEFAULT, empty and expressions pass', async () => {
+  const { n8n, e, a } = await errorSetup();
+  await publish(n8n, e.id);
+  assert.equal((await setErrorWorkflow(n8n, a.id, e.id)).status, 200);
+  await publish(n8n, e.id, 'unpublish');
+  assert.equal((await setErrorWorkflow(n8n, a.id, e.id)).status, 200, 'the value already stored');
+  assert.equal((await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { settings: { timezone: 'UTC' } }))).status, 200, 'left out');
+  for (const value of ['DEFAULT', '', '={{ $json.id }}', 5]) {
+    assert.equal((await setErrorWorkflow(n8n, a.id, value)).status, 200, String(value));
+  }
+});
+
+test('the error workflow check is 3.3 only, and on update only', async () => {
+  for (const v of VERSIONS) {
+    const n8n = one(v);
+    const settings = { errorWorkflow: 'one0000000000999' };
+    const a = await create(n8n, wf('A', { settings }));
+    assert.deepEqual(a.settings, settings, `${v}: create has no check`);
+    if (v !== '3.3') assert.equal((await setErrorWorkflow(n8n, (await create(n8n, wf('B'))).id, 'one0000000000999')).status, 200, v);
   }
 });
 
@@ -1064,9 +1158,17 @@ test("'lost-after' makes the change, then throws: the answer is lost", async () 
   assert.deepEqual([...n8n.workflows.values()].map((w) => w.name), ['A', 'B']);
 });
 
-test('times must be a positive whole number', () => {
+test('times must be a positive whole number, or Infinity', () => {
   const n8n = one();
-  for (const times of [0, -1, 1.5]) assert.throws(() => n8n.fail({ method: 'GET', path: /./ }, 'lost-before', times), /times/);
+  for (const times of [0, -1, 1.5, NaN, -Infinity]) assert.throws(() => n8n.fail({ method: 'GET', path: /./ }, 'lost-before', times), /times/, String(times));
+  n8n.fail({ method: 'GET', path: /./ }, 'lost-before', Infinity);
+});
+
+test('fail with times Infinity fails every matching call', async () => {
+  const n8n = one();
+  n8n.fail({ method: 'GET', path: /workflows/ }, { status: 503 }, Infinity);
+  for (let i = 0; i < 250; i++) assert.equal((await call(n8n, 'GET', W)).status, 503);
+  assert.equal((await call(n8n, 'POST', W, wf('A'))).status, 200, 'other calls are untouched');
 });
 
 test('a failure set on one instance never touches the other', async () => {

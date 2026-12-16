@@ -21,7 +21,7 @@ export interface FakeN8n {
   workflows: Map<string, any>;        // full server-side rows
   credentials: Map<string, any>;      // including data, so tests can check what was sent
   calls: { method: string; path: string; body?: any }[];
-  // The next `times` matching calls (default 1) fail. 'lost-before': throws, nothing happened.
+  // The next `times` matching calls (default 1; Infinity for all) fail. 'lost-before': throws, nothing happened.
   // 'lost-after': the change is made, then the answer is lost (throws).
   fail(match: { method: string; path: RegExp }, how: FakeFailure, times?: number): void;
 }
@@ -36,12 +36,12 @@ const WORKFLOW_KEYS = ['name', 'nodes', 'connections', 'settings', 'staticData',
 const WORKFLOW_REQUIRED = ['name', 'nodes', 'connections', 'settings'];
 // Marked read-only in the schema, so n8n refuses them by name; 3.3 adds activeVersionId.
 const READ_ONLY = ['id', 'active', 'createdAt', 'updatedAt', 'isArchived', 'versionId', 'triggerCount', 'meta', 'tags', 'activeVersion'];
-// Node types that declare webhooks, so n8n gives each such node a webhookId when it
-// is saved without one. n8n asks the node type; the fake knows only these, not the
-// service triggers (GitHub's and the like) that declare webhooks too.
 // Settings n8n stores only when they differ from its default, 'DEFAULT' meaning the
 // default; see removeDefaultValues.
 const DEFAULT_SETTINGS = ['errorWorkflow', 'timezone', 'saveDataErrorExecution', 'saveDataSuccessExecution', 'saveManualExecutions', 'saveExecutionProgress'];
+// Node types that declare webhooks, so n8n gives each such node a webhookId when it
+// is saved without one. n8n asks the node type; the fake knows only these, not the
+// service triggers (GitHub's and the like) that declare webhooks too.
 const WEBHOOK_TYPES = [
   'n8n-nodes-base.webhook', 'n8n-nodes-base.wait', 'n8n-nodes-base.form', 'n8n-nodes-base.formTrigger',
   '@n8n/n8n-nodes-langchain.chatTrigger', '@n8n/n8n-nodes-langchain.mcpTrigger',
@@ -54,6 +54,7 @@ const EXECUTE_WORKFLOW = 'n8n-nodes-base.executeWorkflow';
 // A poller named otherwise (IMAP's emailReadImap, say) is not counted.
 const MANUAL_TRIGGERS = ['n8n-nodes-base.manualTrigger', '@n8n/n8n-nodes-langchain.manualChatTrigger'];
 const NO_TRIGGER = 'Workflow cannot be activated because it has no trigger node. At least one trigger, webhook, or polling node is required.';
+const ERROR_TRIGGER = 'n8n-nodes-base.errorTrigger';
 
 type Reply = { status: number; body?: unknown };
 const ok = (body: unknown): Reply => ({ status: 200, body });
@@ -77,6 +78,11 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   const workflows = new Map<string, any>();
   const credentials = new Map<string, any>();
   const calls: FakeN8n['calls'] = [];
+  // The nodes of every saved version, by versionId: 3.3's error workflow check reads
+  // the published version, which can differ from the saved nodes. A copy, so a test
+  // that edits a row in place does not rewrite its history.
+  const versions = new Map<string, any[]>();
+  const saveVersion = (row: any) => versions.set(row.versionId, structuredClone(row.nodes));
 
   // Sequential, so a test run is repeatable; skips IDs a test put in the maps itself.
   let seq = 0;
@@ -105,7 +111,8 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   function checkWorkflowBody(body: unknown, creating: boolean): Reply | undefined {
     if (!isObject(body)) return badRequest('request/body must be object');
     const where = `${creating ? 'POST' : 'PUT'} /api/v1/workflows`;
-    // n8n takes projectId on create from 2.33; before that it is just another key.
+    // 3.3 takes projectId on create. 2.22's create schema lists it too; the fake
+    // still answers it there, as on 2.14, as an unknown key.
     if (creating && atLeast('3.3') && 'projectId' in body) return noProjects(where);
     // shared names projects: 3.3 drops it, 2.x hands it to the database as it is.
     if ('shared' in body) return noProjects(where);
@@ -151,6 +158,36 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   };
   const canStart = (node: any) => node.disabled !== true && !MANUAL_TRIGGERS.includes(node.type)
     && (WEBHOOK_TYPES.includes(node.type) || String(node.type).endsWith('Trigger'));
+
+  // A fixed workflow ID in settings.errorWorkflow: not '', 'DEFAULT' or an expression.
+  const errorWorkflowId = (v: unknown): string | undefined =>
+    (typeof v === 'string' && v !== '' && v !== 'DEFAULT' && !v.startsWith('=') ? v : undefined);
+  // Whether the target lets another workflow call it. The fake has one project, so
+  // workflowsFromSameOwner, n8n's default, always allows the call.
+  function callerAllowed(target: any, callerId: string): boolean {
+    const { callerPolicy = 'workflowsFromSameOwner', callerIds } = target.settings ?? {};
+    if (callerPolicy === 'any' || callerPolicy === 'workflowsFromSameOwner') return true;
+    return callerPolicy === 'workflowsFromAList' && typeof callerIds === 'string' && callerIds.split(',').map((id) => id.trim()).includes(callerId);
+  }
+  // 3.3's check on an update that points settings.errorWorkflow at another fixed
+  // workflow, made before anything is saved. A value equal to the stored one is not
+  // checked, so a workflow whose handler has since changed can still be saved.
+  function errorWorkflowRefusal(row: any, sent: any): Reply | undefined {
+    const next = errorWorkflowId(sent?.errorWorkflow);
+    if (next === undefined || next === errorWorkflowId(row.settings?.errorWorkflow)) return undefined;
+    const target = workflows.get(next);
+    if (!target) return badRequest('The selected error workflow does not exist or you do not have access to it.');
+    if (target.activeVersionId == null) return badRequest('The selected error workflow has no published version.');
+    // A row a test put in the map has no saved versions: its nodes stand in.
+    const published = versions.get(target.activeVersionId) ?? target.nodes;
+    if (!published.some((n: any) => n.type === ERROR_TRIGGER && n.disabled !== true)) {
+      return badRequest('The published version of the selected error workflow has no active Error Trigger node.');
+    }
+    if (!callerAllowed(target, row.id)) {
+      return badRequest('The selected error workflow does not allow this workflow to call it. Update its "This workflow can be called by" setting.');
+    }
+    return undefined;
+  }
 
   // n8n's checks before publishing, in its order: not archived; a node that can
   // start the workflow; and every enabled Execute Workflow node that loads a fixed
@@ -240,6 +277,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
       createdAt: t, updatedAt: t, versionId: randomUUID(),
     };
     workflows.set(row.id, row);
+    saveVersion(row);
     return ok(row);
   }
 
@@ -248,6 +286,10 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     if (refused) return refused;
     if (!row) return notFound();
     if (row.isArchived) return badRequest('Cannot update an archived workflow.');
+    if (atLeast('3.3')) {
+      const refused = errorWorkflowRefusal(row, body.settings);
+      if (refused) return refused;
+    }
     // A new version only when the graph changes, compared as sent, before the
     // server adds node ids: a rename or a settings change keeps the versionId.
     const changed = (k: string) => k in body && !isDeepStrictEqual(body[k], row[k]);
@@ -258,6 +300,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
       settings: removeDefaultValues({ ...row.settings, ...body.settings }),
       versionId: newVersion ? randomUUID() : row.versionId, updatedAt: now(),
     });
+    if (newVersion) saveVersion(row);
     // Left out means unchanged, as in n8n.
     for (const k of ['description', 'staticData', 'pinData', 'nodeGroups']) if (k in body) row[k] = body[k];
     if (row.activeVersionId == null) return ok(row);
@@ -277,6 +320,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     if (row.isArchived) return ok(row);
     // An archived workflow is never published; n8n saves it as a new version.
     Object.assign(row, { isArchived: true, activeVersionId: null, active: false, versionId: randomUUID(), updatedAt: now() });
+    saveVersion(row);
     return ok(row);
   }
 
@@ -379,7 +423,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   return {
     base, fetch: fakeFetch as typeof fetch, workflows, credentials, calls,
     fail(match, how, times = 1) {
-      if (!Number.isInteger(times) || times < 1) throw new Error(`fake n8n: fail() times must be a positive whole number, not ${times}`);
+      if (!(Number.isInteger(times) || times === Infinity) || times < 1) throw new Error(`fake n8n: fail() times must be a positive whole number or Infinity, not ${times}`);
       const status = (how as any)?.status;
       if (how !== 'lost-before' && how !== 'lost-after' && !(Number.isInteger(status) && status >= 200 && status <= 599)) {
         throw new Error(`fake n8n: fail() takes 'lost-before', 'lost-after' or { status: 200..599 }, not ${JSON.stringify(how)}`);
