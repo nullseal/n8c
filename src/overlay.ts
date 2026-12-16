@@ -1,7 +1,8 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { codeOnly } from './build/code-only.ts';
 
 // The per-environment overlay: n8c.overlay.<env>.ts next to n8c.config.json holds
 // everything that differs in one environment, so the shared files stay the same
@@ -44,9 +45,11 @@ export function importUrl(file: string, opts?: { windows?: boolean }): string {
   return `${pathToFileURL(file, opts).href}?t=${Date.now()}-${++importSeq}`;
 }
 
-// The values each loaded overlay's variables gave. A key can be made from one
-// (`replace: { [vars.require('OLD_KEY')]: … }`), and no message may print it.
+// The values each loaded overlay's variables gave. A key or a localId can be made
+// from one (`replace: { [vars.require('OLD_KEY')]: … }`), and no message may print it.
 const variableValues = new WeakMap<object, string[]>();
+// Overlays whose shape has been checked, so applyOverlay and checkOverlay check each once.
+const checked = new WeakSet<object>();
 
 // The overlay for ctx.env, or undefined when that environment has no overlay file.
 // Like apply.ts, the default export may be a value, a function or an async function.
@@ -54,19 +57,44 @@ export async function loadOverlay(cwd: string, ctx: FileContext): Promise<EnvOve
   const file = overlayPath(cwd, ctx.env);
   if (!existsSync(file)) return undefined;
   const name = basename(file);
+  const code = codeOnly(readFileSync(file, 'utf8'));
+  if (!code.trim()) return {};
+  // Node loads a file with no import or export as CommonJS, whose default export
+  // reads as {}: an overlay that would quietly change nothing.
+  if (!/(?<![\w$.])export\b/.test(code)) {
+    throw new Error(`${name}: has no \`export default\`, so it would change nothing — export the overlay object, or a function that returns one`);
+  }
   const seen: string[] = [];
-  const keep = <T>(v: T): T => { if (typeof v === 'string') seen.push(v); return v; };
-  const vars: Vars = { require: (n) => keep(ctx.vars.require(n)), optional: (n) => keep(ctx.vars.optional(n)) };
+  const NONE = Symbol('none');
+  let varsError: unknown = NONE; // the error Vars itself threw: it names a variable, it holds no value
+  const read = <T>(get: () => T): T => {
+    let v: T;
+    try { v = get(); } catch (e) { varsError = e; throw e; }
+    if (typeof v === 'string' && v !== '') seen.push(v);
+    return v;
+  };
+  const vars: Vars = { require: (n) => read(() => ctx.vars.require(n)), optional: (n) => read(() => ctx.vars.optional(n)) };
   let value: unknown;
   try {
     const def = (await import(importUrl(file))).default;
     value = await (typeof def === 'function' ? def({ env: ctx.env, vars }) : def);
   } catch (e) {
-    throw new Error(`${name}: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+    throw evaluationError(name, e, e === varsError ? [] : seen);
   }
   const overlay = checkShape(value, name, hider(seen));
   variableValues.set(overlay, seen);
+  checked.add(overlay);
   return overlay;
+}
+
+// What the file threw, named by the file. Its message is left out when it holds part
+// of a variable's value: JSON.parse(vars.require('SA')) quotes the text it could not
+// parse, and the original error, which would carry it, is not attached.
+function evaluationError(file: string, e: unknown, values: readonly string[]): Error {
+  const message = e instanceof Error ? e.message : String(e);
+  if (!leaks(message, values)) return new Error(`${file}: ${message}`, { cause: e });
+  const kind = e instanceof Error ? e.name : typeof e;
+  return new Error(`${file}: evaluating it failed (${kind}); the message is not shown, because it holds part of a variable's value`);
 }
 
 // ---- shape -------------------------------------------------------------------
@@ -89,19 +117,29 @@ function typeOf(v: unknown): string {
 
 // A readable path: settings.callerPolicy, nodes["wf-1"]["Call API"].parameters.url, exclude[1].
 // A key `hide` picks shows as [<key>].
-function at(path: Seg[], hide = (_key: string) => false): string {
+function at(path: Seg[], hide: (key: string) => boolean): string {
   return path.map((s, i) => typeof s === 'number' ? `[${s}]`
     : hide(s) ? '[<key>]'
     : /^[A-Za-z_$][\w$]*$/.test(s) ? (i ? '.' : '') + s
     : `[${JSON.stringify(s)}]`).join('');
 }
 
-// Picks the keys that contain a variable's value. Shorter values are flags and
-// ports, not secrets, and would hide keys a reader needs.
+// Picks the keys and localIds made from a variable's value: equal to one, or
+// holding one of MIN_SECRET or more characters. A shorter value (a flag, a port)
+// inside a longer key does not count, or RETRIES=1 would hide "wf-1".
 const MIN_SECRET = 6;
 function hider(values: readonly string[]): (key: string) => boolean {
-  const secrets = values.filter((v) => v.length >= MIN_SECRET);
-  return (key) => secrets.some((v) => key.includes(v));
+  return (key) => values.some((v) => key === v || (v.length >= MIN_SECRET && key.includes(v)));
+}
+
+// Whether text holds part of a variable's value: any MIN_SECRET characters of it
+// in a row, or all of a shorter one. An error may quote only a window of its input.
+function leaks(text: string, values: readonly string[]): boolean {
+  return values.some((v) => {
+    const n = Math.min(MIN_SECRET, v.length);
+    for (let i = 0; i + n <= v.length; i++) if (text.includes(v.slice(i, i + n))) return true;
+    return false;
+  });
 }
 
 function distance(a: string, b: string): number {
@@ -120,9 +158,11 @@ function nearest(name: string, candidates: readonly string[]): string | undefine
   return best;
 }
 
-// The first undefined value, by path. A sparse array's hole counts too.
-function findUndefined(v: unknown, path: Seg[]): Seg[] | undefined {
-  if (v === undefined) return path;
+// The first undefined value by path (a sparse array's hole counts too), or the
+// first key "undefined": what `{ [vars.optional('X')]: … }` makes of a missing variable.
+function findUndefined(v: unknown, path: Seg[]): { path: Seg[]; key: boolean } | undefined {
+  if (v === undefined) return { path, key: false };
+  if (isPlainObject(v) && Object.hasOwn(v, 'undefined')) return { path, key: true };
   const entries: [Seg, unknown][] = Array.isArray(v) ? Array.from(v, (x, i) => [i, x])
     : isPlainObject(v) ? Object.entries(v) : [];
   for (const [k, x] of entries) {
@@ -137,6 +177,7 @@ function findUndefined(v: unknown, path: Seg[]): Seg[] | undefined {
 function checkShape(value: unknown, file: string, hide: (key: string) => boolean): EnvOverlay {
   const fail = (msg: string): never => { throw new Error(`${file}: ${msg}`); };
   const where = (path: Seg[]): string => at(path, hide);
+  const q = (s: string): string => hide(s) ? '<hidden>' : `"${s}"`;
   const object = (v: unknown, path: Seg[]): Record<string, any> =>
     isPlainObject(v) ? v : fail(`${where(path)} must be an object, got ${typeOf(v)}`);
   const string = (v: unknown, path: Seg[], what = 'a string'): void => {
@@ -144,7 +185,7 @@ function checkShape(value: unknown, file: string, hide: (key: string) => boolean
   };
   const known = (o: Record<string, any>, path: Seg[], keys: string[]): void => {
     for (const k of Object.keys(o)) {
-      if (!keys.includes(k)) fail(`${path.length ? where(path) + ': ' : ''}unknown key "${k}" — did you mean "${nearest(k, keys)}"?`);
+      if (!keys.includes(k)) fail(`${path.length ? where(path) + ': ' : ''}unknown key ${q(k)} — did you mean "${nearest(k, keys)}"?`);
     }
   };
   const strings = (v: unknown, path: Seg[], what: string, empty: string | null): void => {
@@ -160,7 +201,8 @@ function checkShape(value: unknown, file: string, hide: (key: string) => boolean
   // Before the shape: `settings: vars.optional('X')` should read as the missing
   // variable it is, not as "settings must be an object".
   const hole = findUndefined(o, []);
-  if (hole) fail(`${where(hole)} ${UNDEFINED}`);
+  if (hole?.key) fail(`${hole.path.length ? where(hole.path) : 'the overlay'} has a key "undefined" — usually a variable that is not set; give it a value`);
+  if (hole) fail(`${where(hole.path)} ${UNDEFINED}`);
   known(o, [], KEYS);
 
   if ('exclude' in o) strings(o.exclude, ['exclude'], 'an array of localIds', null);
@@ -204,6 +246,15 @@ function checkShape(value: unknown, file: string, hide: (key: string) => boolean
 
 // ---- apply ---------------------------------------------------------------------
 
+// An overlay that did not come from loadOverlay gets the same check, once.
+function valid(overlay: EnvOverlay): EnvOverlay {
+  if (!checked.has(overlay)) {
+    checkShape(overlay, 'overlay', hider(variableValues.get(overlay) ?? []));
+    checked.add(overlay);
+  }
+  return overlay;
+}
+
 export function isExcluded(overlay: EnvOverlay | undefined, localId: string): boolean {
   return overlay?.exclude?.includes(localId) ?? false;
 }
@@ -228,20 +279,20 @@ function clone<T>(v: T): T {
 }
 
 // JSON Merge Patch (RFC 7396): objects merge deeply, anything else replaces, null
-// removes. `target` is already a copy, so it is changed in place.
-function mergePatch(target: unknown, patch: Record<string, unknown>, path: Seg[]): Record<string, any> {
+// removes. `target` is already a copy, so it is changed in place. No value is
+// undefined: the overlay's shape has been checked.
+function mergePatch(target: unknown, patch: Record<string, unknown>): Record<string, any> {
   const out = isPlainObject(target) ? target : {};
   for (const [k, v] of Object.entries(patch)) {
-    if (v === undefined) throw new Error(`overlay: ${at([...path, k])} ${UNDEFINED}`);
     if (v === null) delete out[k];
-    else put(out, k, isPlainObject(v) ? mergePatch(own(out, k), v, [...path, k]) : clone(v));
+    else put(out, k, isPlainObject(v) ? mergePatch(own(out, k), v) : clone(v));
   }
   return out;
 }
 
 type NodePatch = { parameters?: Record<string, unknown>; credentials?: Record<string, string> };
 
-function patchNodes(wf: Record<string, any>, patches: Record<string, NodePatch> | undefined, path: Seg[]): void {
+function patchNodes(wf: Record<string, any>, patches: Record<string, NodePatch> | undefined): void {
   if (!patches) return;
   const nodes: unknown[] = Array.isArray(wf.nodes) ? wf.nodes : [];
   for (const [name, patch] of Object.entries(patches)) {
@@ -250,7 +301,7 @@ function patchNodes(wf: Record<string, any>, patches: Record<string, NodePatch> 
     // it, and a guessed node would get this environment's values in the wrong place.
     if (hits.length !== 1) continue;
     const [node] = hits;
-    if (patch.parameters) put(node, 'parameters', mergePatch(node.parameters, patch.parameters, [...path, name, 'parameters']));
+    if (patch.parameters) put(node, 'parameters', mergePatch(node.parameters, patch.parameters));
     if (patch.credentials) {
       const creds = isPlainObject(node.credentials) ? node.credentials : {};
       for (const [type, id] of Object.entries(patch.credentials)) put(creds, type, { id });
@@ -259,10 +310,11 @@ function patchNodes(wf: Record<string, any>, patches: Record<string, NodePatch> 
   }
 }
 
-// Where replace walks. It changes text, never what n8c and n8n link things by: a
-// node's id, a credential binding's localId, meta. Nor a node's name: it is also a
-// key in connections, which replace leaves alone like every key, so changing one
-// without the other would cut the workflow's wires.
+// Where replace walks. It leaves keys, a node's id, a credential binding's localId
+// and meta alone, and a node's name too: the name is also a key in connections,
+// so changing one without the other would cut the workflow's wires. Expressions
+// that name a node ($('…')) are text and do change, so checkOverlay reports a
+// replace key found in a node name.
 type Role = 'root' | 'workflow' | 'nodes' | 'node' | 'bindings' | 'binding' | 'value';
 
 function child(role: Role, key: string): Role | null {
@@ -294,7 +346,7 @@ function replaceText(s: string, keys: string[], replace: Record<string, string>,
 }
 
 function replaceAll(body: unknown, kind: string, replace: Record<string, string>, matched: Set<string>): unknown {
-  const keys = Object.keys(replace).filter((k) => k !== '').sort((a, b) => b.length - a.length);
+  const keys = Object.keys(replace).sort((a, b) => b.length - a.length);
   const walk = (v: unknown, role: Role): unknown => {
     if (typeof v === 'string') return replaceText(v, keys, replace, matched);
     if (Array.isArray(v)) return v.map((x) => walk(x, role === 'nodes' ? 'node' : 'value'));
@@ -315,10 +367,11 @@ function replaceAll(body: unknown, kind: string, replace: Record<string, string>
 // checkOverlay over the whole tree and stop on its problems.
 export function applyOverlay(kind: string, localId: string, body: unknown, overlay: EnvOverlay | undefined): { body: unknown; replaced: string[]; touched: boolean } {
   if (!overlay) return { body, replaced: [], touched: false };
+  valid(overlay);
   let out: any = clone(body);
   if (kind === 'workflows' && isPlainObject(out)) {
-    patchNodes(out, own(overlay.nodes, localId), ['nodes', localId]);
-    if (overlay.settings) put(out, 'settings', mergePatch(own(out, 'settings'), overlay.settings, ['settings']));
+    patchNodes(out, own(overlay.nodes, localId));
+    if (overlay.settings) put(out, 'settings', mergePatch(own(out, 'settings'), overlay.settings));
     const active = own(overlay.active, localId);
     if (active !== undefined) put(out, 'active', active);
   }
@@ -362,32 +415,40 @@ function hint(name: string, candidates: readonly string[], otherwise: string): s
 // nothing do nothing, so the shared files' values — another environment's —
 // would be sent instead: the caller must stop on any problem.
 export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
+  valid(overlay);
   const file = fileName(tree.env);
   const problems: string[] = [];
   const hide = hider(variableValues.get(overlay) ?? []);
   const say = (path: Seg[], msg: string): void => { problems.push(`${file}: ${at(path, hide)}: ${msg}`); };
+  const q = (s: string): string => hide(s) ? '<hidden>' : `"${s}"`;
   const workflows = tree.ids.workflows ?? [];
   const credentials = tree.ids.credentials ?? [];
   const all = Object.values(tree.ids).flat();
   const excluded = new Set(overlay.exclude ?? []);
 
   const workflow = (path: Seg[], id: string): boolean => {
-    if (!workflows.includes(id)) say(path, `there is no workflow "${id}"${hint(id, workflows, "use a workflow's folder name")}`);
-    else if (excluded.has(id)) say(path, `workflow "${id}" is excluded, so it is not deployed — remove one of the two`);
+    if (!workflows.includes(id)) say(path, `there is no workflow ${q(id)}${hint(id, workflows, "use a workflow's folder name")}`);
+    else if (excluded.has(id)) say(path, `workflow ${q(id)} is excluded, so it is not deployed — remove one of the two`);
     else return true;
     return false;
   };
   const credential = (path: Seg[], id: string, whenExcluded: string): void => {
-    if (!credentials.includes(id)) say(path, `there is no credential "${id}"${hint(id, credentials, "check the credential's folder name")}`);
-    else if (excluded.has(id)) say(path, `credential "${id}" is excluded, ${whenExcluded}`);
+    if (!credentials.includes(id)) say(path, `there is no credential ${q(id)}${hint(id, credentials, "check the credential's folder name")}`);
+    else if (excluded.has(id)) say(path, `credential ${q(id)} is excluded, ${whenExcluded}`);
   };
 
   for (const id of overlay.exclude ?? []) {
-    if (!all.includes(id)) say(['exclude'], `no workflow, credential or prompt has the localId "${id}"${hint(id, all, 'check the folder name')}`);
+    if (!all.includes(id)) say(['exclude'], `no workflow, credential or prompt has the localId ${q(id)}${hint(id, all, 'check the folder name')}`);
   }
   for (const id of Object.keys(overlay.active ?? {})) workflow(['active', id], id);
   for (const key of Object.keys(overlay.replace ?? {})) {
     if (!tree.replaced.includes(key)) say(['replace', key], 'matched nothing in what this environment deploys — fix the text, or remove the key');
+    for (const [wf, nodes] of Object.entries(tree.nodes)) {
+      if (excluded.has(wf)) continue;
+      for (const n of nodes) {
+        if (n.name.includes(key)) say(['replace', key], `node ${q(n.name)} in workflow ${q(wf)} holds this text; replace leaves node names alone, but not the expressions that name the node — rename the node`);
+      }
+    }
   }
   for (const id of Object.keys(overlay.credentials ?? {})) credential(['credentials', id], id, 'so it is not deployed — remove one of the two');
   for (const [wf, byName] of Object.entries(overlay.nodes ?? {})) {
@@ -396,15 +457,16 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
     for (const [name, patch] of Object.entries(byName)) {
       const path = ['nodes', wf, name];
       const hits = nodes.filter((n) => n.name === name);
-      if (hits.length === 0) say(path, `workflow "${wf}" has no node "${name}"${hint(name, nodes.map((n) => n.name), 'use the name n8n shows on the node')}`);
-      if (hits.length > 1) say(path, `workflow "${wf}" has ${hits.length} nodes named "${name}" — rename one, so the patch has a single target`);
+      if (hits.length === 0) say(path, `workflow ${q(wf)} has no node ${q(name)}${hint(name, nodes.map((n) => n.name), 'use the name n8n shows on the node')}`);
+      if (hits.length > 1) say(path, `workflow ${q(wf)} has ${hits.length} nodes named ${q(name)} — rename one, so the patch has a single target`);
       const node = hits.length === 1 ? hits[0] : undefined;
       for (const [type, id] of Object.entries(patch.credentials ?? {})) {
         const where = [...path, 'credentials', type];
         // A misspelt type would add a binding and leave the shared one in use.
         if (node && !node.credentialTypes.includes(type)) {
           const types = node.credentialTypes;
-          say(where, `node "${name}" has no ${type} credential${hint(type, types, types.length ? `it has ${types.join(', ')}` : 'it has none; bind the type in the shared files first')}`);
+          const shown = hide(type) ? '<hidden>' : type;
+          say(where, `node ${q(name)} has no ${shown} credential${hint(type, types, types.length ? `it has ${types.join(', ')}` : 'it has none; bind the type in the shared files first')}`);
         }
         credential(where, id, 'so the node would point at nothing — bind a credential this environment deploys');
       }

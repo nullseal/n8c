@@ -112,8 +112,29 @@ test('importUrl: a file URL with a cache-busting query, valid for a Windows path
 });
 
 test('loadOverlay: an empty or comment-only file is an empty overlay', async () => {
-  await withOverlay('// nothing differs in prod yet\n', async (cwd) => {
-    assert.deepEqual(await loadOverlay(cwd, ctx()), {});
+  for (const src of ['', '// nothing differs in prod yet\n/* not yet */\n']) {
+    await withOverlay(src, async (cwd) => {
+      assert.deepEqual(await loadOverlay(cwd, ctx()), {});
+    });
+  }
+});
+
+// Node loads a file with no import or export as CommonJS, whose default export
+// reads as {}: an overlay that would quietly change nothing.
+test('loadOverlay: a file with code but no export default is an error', async () => {
+  for (const src of [
+    "const overlay = { exclude: ['dev-tools'] };\n",
+    "import type { X } from './n8c.types.ts';\nconst overlay: X = { exclude: [] };\n",
+    "module.exports = { exclude: ['dev-tools'] };\n",
+    "const s = 'export default';\n",
+  ]) {
+    await withOverlay(src, async (cwd) => {
+      await assert.rejects(loadOverlay(cwd, ctx()),
+        /^Error: n8c\.overlay\.prod\.ts: has no `export default`, so it would change nothing — export the overlay object, or a function that returns one$/);
+    });
+  }
+  await withOverlay("const o = { exclude: ['x'] };export default o;\n", async (cwd) => {
+    assert.deepEqual(await loadOverlay(cwd, ctx()), { exclude: ['x'] });
   });
 });
 
@@ -160,6 +181,9 @@ test('loadOverlay: an undefined value is an error naming its path', async () => 
     ["({ vars }) => ({ nodes: { 'wf-1': { 'Call API': { parameters: { url: vars.optional('U') } } } } })", /nodes\["wf-1"\]\["Call API"\]\.parameters\.url is undefined/],
     ["({ vars }) => ({ exclude: ['w1', vars.optional('X')] })", /exclude\[1\] is undefined/],
     ["() => ({ settings: undefined })", /settings is undefined/],
+    ["({ vars }) => ({ replace: { [vars.optional('OLD_HOST')]: 'new.example.com' } })", /replace has a key "undefined"/],
+    ["({ vars }) => ({ nodes: { w1: { [vars.optional('NODE')]: { parameters: {} } } } })", /nodes\.w1 has a key "undefined"/],
+    ["({ vars }) => ({ [vars.optional('KEY')]: 1 })", /the overlay has a key "undefined"/],
   ];
   for (const [fn, re] of cases) {
     await withOverlay(`export default ${fn};\n`, async (cwd) => {
@@ -508,7 +532,7 @@ test('applyOverlay: a replacement is inserted as written, $ patterns included', 
 });
 
 test('applyOverlay: replaced lists only the keys that matched this body', () => {
-  const overlay = { replace: { 'old.example.com': 'new.example.com', 'never.example.com': 'x', '': 'ignored' } };
+  const overlay = { replace: { 'old.example.com': 'new.example.com', 'never.example.com': 'x' } };
   const r = applyOverlay('workflows', 'wf-1', workflow(), overlay);
   assert.deepEqual(r.replaced, ['old.example.com']);
   const meta = applyOverlay('prompts', 'p', { content: 'none', meta: { url: 'old.example.com' } }, overlay);
@@ -801,5 +825,95 @@ test('checkOverlay: a replace key made from a variable is not printed', async ()
       'n8c.overlay.prod.ts: replace[<key>]: matched nothing in what this environment deploys — fix the text, or remove the key',
       'n8c.overlay.prod.ts: replace["old.example.org"]: matched nothing in what this environment deploys — fix the text, or remove the key',
     ]);
+  });
+});
+
+test('applyOverlay: checks an overlay that did not come from loadOverlay', () => {
+  const cases: [any, RegExp][] = [
+    [{ active: { 'wf-1': undefined } }, /^Error: overlay: active\["wf-1"\] is undefined/],
+    [{ credentials: { mongo: { data: { a: undefined } } } }, /^Error: overlay: credentials\.mongo\.data\.a is undefined/],
+    [{ settings: { list: [1, undefined] } }, /^Error: overlay: settings\.list\[1\] is undefined/],
+    [{ replace: { '': 'x' } }, /^Error: overlay: replace has an empty key/],
+    [{ setting: {} }, /^Error: overlay: unknown key "setting" — did you mean "settings"\?/],
+  ];
+  for (const [overlay, re] of cases) assert.throws(() => applyOverlay('workflows', 'wf-1', workflow(), overlay), re);
+});
+
+test('checkOverlay: a replace key inside a node name is a problem', () => {
+  const t = tree({
+    nodes: {
+      'wf-1': [{ name: 'Fetch old.example.com', credentialTypes: [] }],
+      'dev-tools': [{ name: 'Debug old.example.com', credentialTypes: [] }],
+    },
+    replaced: ['old.example.com'],
+  });
+  assert.deepEqual(checkOverlay({ exclude: ['dev-tools'], replace: { 'old.example.com': 'new.example.com' } }, t), [
+    'n8c.overlay.prod.ts: replace["old.example.com"]: node "Fetch old.example.com" in workflow "wf-1" holds this text; replace leaves node names alone, but not the expressions that name the node — rename the node',
+  ]);
+});
+
+test('loadOverlay: an error the file throws is not shown when it holds part of a variable\'s value', async () => {
+  const cases: [string, Record<string, string>][] = [
+    ["({ vars }) => ({ credentials: { sa: { data: JSON.parse(vars.require('SA')) } } })", { SA: 'sk-live-abcdef123456' }],
+    ["({ vars }) => ({ settings: { n: BigInt(vars.require('N')) } })", { N: 'tok-abcdef123' }],
+    ["({ vars }) => { throw new Error('bad ' + vars.require('P')); }", { P: 'abc' }],
+    ["({ vars }) => { throw vars.require('P'); }", { P: 'abcdefgh' }],
+  ];
+  for (const [fn, values] of cases) {
+    await withOverlay(`export default ${fn};\n`, async (cwd) => {
+      await assert.rejects(loadOverlay(cwd, ctx('prod', values)), (e: Error) => {
+        for (const v of Object.values(values)) assert.ok(!e.message.includes(v.slice(0, 6)), e.message);
+        assert.match(e.message, /^n8c\.overlay\.prod\.ts: evaluating it failed \((SyntaxError|TypeError|Error|string)\); the message is not shown, because it holds part of a variable's value$/);
+        assert.equal(e.cause, undefined, 'the original error would carry the value');
+        return true;
+      });
+    });
+  }
+});
+
+test('loadOverlay: a missing variable\'s error is shown whole, even beside other values', async () => {
+  const src = "export default ({ vars }) => ({ settings: { a: vars.require('ENV_LABEL'), b: vars.require('MISSING') } });\n";
+  await withOverlay(src, async (cwd) => {
+    await assert.rejects(loadOverlay(cwd, ctx('prod', { ENV_LABEL: 'prod' })), /^Error: n8c\.overlay\.prod\.ts: variable MISSING is not set for prod$/);
+  });
+});
+
+test('loadOverlay: an error that holds no variable\'s value is shown, an empty value hiding nothing', async () => {
+  const src = "export default ({ vars }) => { vars.require('REGION'); vars.require('EMPTY'); throw new Error('no such region'); };\n";
+  await withOverlay(src, async (cwd) => {
+    await assert.rejects(loadOverlay(cwd, ctx('prod', { REGION: 'eu-west-secret', EMPTY: '' })), (e: Error) => {
+      assert.equal(e.message, 'n8c.overlay.prod.ts: no such region');
+      assert.equal((e.cause as Error).message, 'no such region');
+      return true;
+    });
+  });
+});
+
+test('loadOverlay: an unknown key made from a variable is not printed', async () => {
+  const src = "export default ({ vars }) => ({ credentials: { db: { [vars.require('S')]: 'x' } } });\n";
+  await withOverlay(src, async (cwd) => {
+    await assert.rejects(loadOverlay(cwd, ctx('prod', { S: 's3cr3t-value-123' })),
+      /^Error: n8c\.overlay\.prod\.ts: credentials\.db: unknown key <hidden> — did you mean "name"\?$/);
+  });
+});
+
+test('checkOverlay: a localId made from a variable is not printed, whatever its length', async () => {
+  const src = `export default ({ vars }) => ({
+  exclude: [vars.require('X')],
+  credentials: { [vars.require('C')]: { name: 'x' }, [vars.require('D')]: {} },
+  nodes: { 'wf-1': { 'Call API': { credentials: { httpHeaderAuth: vars.require('C'), [vars.require('T')]: 'api-prod' } } } },
+});
+`;
+  await withOverlay(src, async (cwd) => {
+    const values = { X: 'wf-secret-111', C: 'cred-secret-222', D: 'db', T: 'type-secret-333' };
+    const problems = checkOverlay((await loadOverlay(cwd, ctx('prod', values)))!, tree());
+    assert.deepEqual(problems, [
+      'n8c.overlay.prod.ts: exclude: no workflow, credential or prompt has the localId <hidden> — check the folder name',
+      'n8c.overlay.prod.ts: credentials[<key>]: there is no credential <hidden> — check the credential\'s folder name',
+      'n8c.overlay.prod.ts: credentials[<key>]: there is no credential <hidden> — check the credential\'s folder name',
+      'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials.httpHeaderAuth: there is no credential <hidden> — check the credential\'s folder name',
+      'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials[<key>]: node "Call API" has no <hidden> credential — it has httpHeaderAuth, oAuth2Api',
+    ]);
+    for (const p of problems) for (const v of Object.values(values)) assert.ok(!p.includes(`"${v}"`) && !p.includes(` ${v} `), p);
   });
 });
