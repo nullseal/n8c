@@ -104,3 +104,51 @@ test('a nested withTransaction joins the outer one; a throw rolls the whole tran
     assert.equal((await s.getLive('prompts')).length, 1);
   } finally { await s.close(); }
 });
+
+test('definitionEnvs: every environment with n8n IDs in this file, sorted', async () => {
+  const s = await freshStore();
+  try {
+    assert.deepEqual(await s.definitionEnvs(), []);
+    await s.withTransaction((x) => s.putDefinitions('staging', 'workflows', { a: 'W1' }, x));
+    await s.withTransaction((x) => s.putDefinitions('default', 'credentials', { c: { id: 'C1', name: 'C' } }, x));
+    await s.withTransaction((x) => s.putDefinitions('default', 'workflows', { b: 'W2' }, x));
+    assert.deepEqual(await s.definitionEnvs(), ['default', 'staging']);
+  } finally { await s.close(); }
+});
+
+test('a live doc keeps its resolved body; versions and docs without one are unchanged', async () => {
+  const s = await freshStore();
+  try {
+    const doc = { localId: 'p', name: 'P', body: { content: '{{n8c:workflow:main}}' }, checksum: 'c', resolved: { content: 'W1' } };
+    await s.withTransaction((x) => s.upsertLive('prompts', [doc], x));
+    assert.deepEqual(await s.getLive('prompts'), [doc]);
+    await s.withTransaction((x) => s.upsertLive('prompts', [{ localId: 'p', name: 'P', body: { content: 'x' }, checksum: 'd' }], x));
+    assert.deepEqual(await s.getLive('prompts'), [{ localId: 'p', name: 'P', body: { content: 'x' }, checksum: 'd' }]);
+    await s.withTransaction((x) => s.putLive('prompts', [doc], x));
+    const live = await s.getLive('prompts');
+    await s.withTransaction((x) => s.createSnapshot('prompts', 'v1', live, 'b', x));
+    assert.deepEqual(await s.getVersion('prompts', 'v1'), [{ localId: 'p', name: 'P', body: doc.body, checksum: 'c' }]);
+  } finally { await s.close(); }
+});
+
+test('a database file made before live docs had a resolved body gets the column when it is opened', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = mkdtempSync(join(tmpdir(), 'n8c-sqlite-'));
+  try {
+    const file = join(dir, 'old.sqlite');
+    const old = new DatabaseSync(file);
+    old.exec('CREATE TABLE live (kind TEXT NOT NULL, localId TEXT NOT NULL, name TEXT, body TEXT NOT NULL, checksum TEXT, PRIMARY KEY (kind, localId));');
+    old.exec(`INSERT INTO live VALUES ('prompts', 'p', 'P', '{"v":1}', 'c')`);
+    old.close();
+    const s = new SqliteStore(file);
+    try {
+      await s.init();
+      assert.deepEqual(await s.getLive('prompts'), [{ localId: 'p', name: 'P', body: { v: 1 }, checksum: 'c' }]);
+      await s.withTransaction((x) => s.upsertLive('prompts', [{ localId: 'p', name: 'P', body: { v: 2 }, checksum: 'd', resolved: { v: 3 } }], x));
+      assert.deepEqual((await s.getLive('prompts'))[0].resolved, { v: 3 });
+    } finally { await s.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

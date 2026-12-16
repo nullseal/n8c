@@ -7,8 +7,11 @@ import { toDoc, selectVersionDocs } from './version-docs.ts';
 import { checksum } from '../checksum.ts';
 import type { BackupDb } from '../engine/backup.ts';
 
+const withResolved = (d: Doc, r: any): Doc => (r.resolved === undefined ? d : { ...d, resolved: r.resolved });
+
 export class MongoStore implements Store {
   readonly capabilities: StoreCapabilities = { promptContents: true, backup: true };
+  readonly databaseSetting = 'MONGO_DB';
   private client: MongoClient;
   private dbName: string;
   private cols: Collections;
@@ -25,10 +28,10 @@ export class MongoStore implements Store {
       return rows.map((r: any) => {
         const body: any = r.body ?? {};
         if (body.key === undefined) { body.key = r.key; if (r.content !== undefined) body.content = r.content; if (r.blocks !== undefined) body.blocks = r.blocks; }
-        return { localId: r.localId ?? String(r.key), name: r.name ?? String(r.key), body, checksum: r.checksum ?? checksum(body) };
+        return withResolved({ localId: r.localId ?? String(r.key), name: r.name ?? String(r.key), body, checksum: r.checksum ?? checksum(body) }, r);
       });
     }
-    return rows.map((r: any) => ({ localId: r.localId, name: r.name, body: r.body, checksum: r.checksum }));
+    return rows.map((r: any) => withResolved({ localId: r.localId, name: r.name, body: r.body, checksum: r.checksum }, r));
   }
   async putLive(kind: string, docs: Doc[], session: Session): Promise<void> {
     const s = (session as any).mongo;
@@ -40,7 +43,10 @@ export class MongoStore implements Store {
     const s = (session as any).mongo;
     const col = this.col(kind);
     for (const d of docs) {
-      await col.updateOne({ localId: d.localId, mode: 'live' }, { $set: liveStorageDoc(kind, d) }, { upsert: true, session: s });
+      // $set alone would keep a resolved body the files no longer produce.
+      const update: any = { $set: liveStorageDoc(kind, d) };
+      if (d.resolved === undefined) update.$unset = { resolved: '' };
+      await col.updateOne({ localId: d.localId, mode: 'live' }, update, { upsert: true, session: s });
     }
   }
   private manifests() { return this.db().collection(this.cols.manifests); }
@@ -97,6 +103,10 @@ export class MongoStore implements Store {
       else if (r.mapping) Object.assign(out, r.mapping);              // legacy single-doc fallback
     }
     return out;
+  }
+  async definitionEnvs(): Promise<string[]> {
+    const rows: any[] = await this.db().collection(this.cols.definitions).find({}, { projection: { env: 1 } }).toArray();
+    return [...new Set(rows.map((r) => r.env as string))].sort();
   }
   async withTransaction<T>(fn: (session: Session) => Promise<T>): Promise<T> {
     const mongoSession = this.client.startSession();

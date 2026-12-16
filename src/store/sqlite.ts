@@ -14,27 +14,41 @@ const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof
 // (capabilities.promptContents = false): that collection exists to be read by the
 // n8n load_prompts node at execution time, which can only reach Mongo — so the
 // engine skips the promptContents kind entirely when this store is active.
+const resolvedText = (d: Doc): string | null => (d.resolved === undefined ? null : JSON.stringify(d.resolved));
+
 export class SqliteStore implements Store {
   readonly capabilities: StoreCapabilities = { promptContents: false, backup: false };
+  readonly databaseSetting = 'SQLITE_PATH';
   private db: InstanceType<typeof DatabaseSync>; // DatabaseSync is a runtime value (loaded via require), so query its instance type
   private txDepth = 0;
 
-  constructor(file: string) { this.db = new DatabaseSync(file); this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;'); }
+  constructor(file: string) {
+    this.db = new DatabaseSync(file);
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    // A file made before live docs had a resolved body gets the column on open, not
+    // only on `n8c init`, which an existing project has no reason to run again.
+    const columns = this.db.prepare('PRAGMA table_info(live)').all() as any[];
+    if (columns.length && !columns.some((c) => c.name === 'resolved')) this.db.exec('ALTER TABLE live ADD COLUMN resolved TEXT');
+  }
 
   async getLive(kind: string): Promise<Doc[]> {
-    const rows = this.db.prepare('SELECT localId, name, body, checksum FROM live WHERE kind = ?').all(kind) as any[];
-    return rows.map((r) => ({ localId: r.localId, name: r.name, body: JSON.parse(r.body), checksum: r.checksum }));
+    const rows = this.db.prepare('SELECT localId, name, body, checksum, resolved FROM live WHERE kind = ?').all(kind) as any[];
+    return rows.map((r) => {
+      const d: Doc = { localId: r.localId, name: r.name, body: JSON.parse(r.body), checksum: r.checksum };
+      if (r.resolved !== null) d.resolved = JSON.parse(r.resolved);
+      return d;
+    });
   }
   async putLive(kind: string, docs: Doc[], _s: Session): Promise<void> {
     this.db.prepare('DELETE FROM live WHERE kind = ?').run(kind);
-    const ins = this.db.prepare('INSERT INTO live (kind, localId, name, body, checksum) VALUES (?, ?, ?, ?, ?)');
-    for (const d of docs) ins.run(kind, d.localId, d.name, JSON.stringify(d.body), d.checksum);
+    const ins = this.db.prepare('INSERT INTO live (kind, localId, name, body, checksum, resolved) VALUES (?, ?, ?, ?, ?, ?)');
+    for (const d of docs) ins.run(kind, d.localId, d.name, JSON.stringify(d.body), d.checksum, resolvedText(d));
   }
   async upsertLive(kind: string, docs: Doc[], _s: Session): Promise<void> {
     const up = this.db.prepare(
-      'INSERT INTO live (kind, localId, name, body, checksum) VALUES (?, ?, ?, ?, ?) ' +
-      'ON CONFLICT(kind, localId) DO UPDATE SET name = excluded.name, body = excluded.body, checksum = excluded.checksum');
-    for (const d of docs) up.run(kind, d.localId, d.name, JSON.stringify(d.body), d.checksum);
+      'INSERT INTO live (kind, localId, name, body, checksum, resolved) VALUES (?, ?, ?, ?, ?, ?) ' +
+      'ON CONFLICT(kind, localId) DO UPDATE SET name = excluded.name, body = excluded.body, checksum = excluded.checksum, resolved = excluded.resolved');
+    for (const d of docs) up.run(kind, d.localId, d.name, JSON.stringify(d.body), d.checksum, resolvedText(d));
   }
 
   async createSnapshot(kind: string, versionId: string, docs: Doc[], checksum: string, _s: Session, message?: string, draft?: boolean): Promise<void> {
@@ -72,6 +86,9 @@ export class SqliteStore implements Store {
     for (const r of rows) out[r.localId] = JSON.parse(r.value);
     return out;
   }
+  async definitionEnvs(): Promise<string[]> {
+    return (this.db.prepare('SELECT DISTINCT env FROM definitions ORDER BY env').all() as any[]).map((r) => r.env);
+  }
 
   async withTransaction<T>(fn: (session: Session) => Promise<T>): Promise<T> {
     // node:sqlite is synchronous and has no nested transactions — a depth guard
@@ -88,7 +105,7 @@ export class SqliteStore implements Store {
   async init(): Promise<{ replicaSet: boolean; indexes: string[] }> {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS live (
-        kind TEXT NOT NULL, localId TEXT NOT NULL, name TEXT, body TEXT NOT NULL, checksum TEXT,
+        kind TEXT NOT NULL, localId TEXT NOT NULL, name TEXT, body TEXT NOT NULL, checksum TEXT, resolved TEXT,
         PRIMARY KEY (kind, localId));
       CREATE TABLE IF NOT EXISTS versions (
         kind TEXT NOT NULL, versionId TEXT NOT NULL, localId TEXT NOT NULL, name TEXT, body TEXT NOT NULL, checksum TEXT);

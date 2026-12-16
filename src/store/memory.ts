@@ -19,7 +19,8 @@ export class MemoryStore implements Store {
 
   async createSnapshot(kind: string, versionId: string, docs: Doc[], checksum: string, _s: Session, message?: string, draft?: boolean): Promise<void> {
     if (!this.snaps.has(kind)) this.snaps.set(kind, new Map());
-    this.snaps.get(kind)!.set(versionId, docs);
+    // A version keeps the body as the files wrote it, never a live doc's resolved one.
+    this.snaps.get(kind)!.set(versionId, docs.map(({ resolved: _live, ...d }) => d));
     const list = this.manifest.get(kind) ?? [];
     list.push({ versionId, isActive: false, checksum, createdAt: new Date().toISOString(), message, draft });
     this.manifest.set(kind, list);
@@ -40,6 +41,11 @@ export class MemoryStore implements Store {
   }
   async getDefinitions(env: string, kind: string): Promise<Record<string, unknown>> {
     return this.defs.get(env + ':' + kind) ?? {};
+  }
+  async definitionEnvs(): Promise<string[]> {
+    // The key is env + ':' + kind, and only the env may hold a ':'.
+    const envs = [...this.defs].filter(([, m]) => Object.keys(m).length).map(([k]) => k.slice(0, k.lastIndexOf(':')));
+    return [...new Set(envs)].sort();
   }
   backupDb(): never { throw new Error('backup is only supported for the mongodb store'); }
   async withTransaction<T>(fn: (session: Session) => Promise<T>): Promise<T> { return fn({ id: 'mem' }); }
