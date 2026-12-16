@@ -47,11 +47,20 @@ const WEBHOOK_TYPES = [
   '@n8n/n8n-nodes-langchain.chatTrigger', '@n8n/n8n-nodes-langchain.mcpTrigger',
 ];
 const EXECUTE_WORKFLOW = 'n8n-nodes-base.executeWorkflow';
+// n8n publishes a workflow only if an enabled node can start it: one whose type has
+// a trigger, poll or webhook method. The fake cannot ask node types, so it counts
+// the types with webhooks above and any type whose name ends in Trigger (Execute
+// Workflow Trigger and Error Trigger included), except the manual ones n8n skips.
+// A poller named otherwise (IMAP's emailReadImap, say) is not counted.
+const MANUAL_TRIGGERS = ['n8n-nodes-base.manualTrigger', '@n8n/n8n-nodes-langchain.manualChatTrigger'];
+const NO_TRIGGER = 'Workflow cannot be activated because it has no trigger node. At least one trigger, webhook, or polling node is required.';
 
 type Reply = { status: number; body?: unknown };
 const ok = (body: unknown): Reply => ({ status: 200, body });
 const badRequest = (message: string): Reply => ({ status: 400, body: { message } });
 const notFound = (): Reply => ({ status: 404, body: { message: 'Not Found' } });
+// 2.x routes GET /workflows/{id}/{versionId}, so a POST to an action it lacks matches that path.
+const postNotAllowed = (): Reply => ({ status: 405, body: { message: 'POST method not allowed' } });
 // Projects (and so sharing and transfers) and folders are not modelled: a request
 // that needs one is a missing rule, never a silent pass that leaves everything in
 // one place.
@@ -140,29 +149,38 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     const id = typeof v === 'string' ? v : typeof v?.value === 'string' ? v.value : undefined;
     return id && !id.startsWith('=') ? id : undefined;
   };
-  // n8n's check before publishing: every enabled Execute Workflow node that loads
-  // a fixed workflow from the database must call one that exists and is
-  // published, or the workflow itself. One level only; nothing else is checked.
+  const canStart = (node: any) => node.disabled !== true && !MANUAL_TRIGGERS.includes(node.type)
+    && (WEBHOOK_TYPES.includes(node.type) || String(node.type).endsWith('Trigger'));
+
+  // n8n's checks before publishing, in its order: not archived; a node that can
+  // start the workflow; and every enabled Execute Workflow node that loads a fixed
+  // workflow from the database calls one that is published, or the workflow
+  // itself. One level only. Webhook conflicts and node parameters are not checked.
   function publishRefusal(row: any): Reply | undefined {
+    if (row.isArchived) return badRequest('Cannot activate an archived workflow.');
+    if (!row.nodes.some(canStart)) return badRequest(NO_TRIGGER);
     const problems: string[] = [];
     for (const node of row.nodes) {
-      if (node?.type !== EXECUTE_WORKFLOW || node.disabled) continue;
+      if (node.type !== EXECUTE_WORKFLOW || node.disabled) continue;
+      // Only a source n8n can read as a string, and that is not empty, is skipped.
       const source = node.parameters?.source;
-      if (source !== undefined && source !== 'database') continue;
+      if (typeof source === 'string' && source !== '' && source !== 'database') continue;
       const target = fixedId(node.parameters?.workflowId);
       if (target === undefined || target === row.id) continue;
       const sub = workflows.get(target);
-      if (!sub) problems.push(`node "${node.name}" calls workflow ${target}, which does not exist`);
-      else if (sub.activeVersionId == null) problems.push(`node "${node.name}" calls workflow ${target}, which is not published`);
+      if (sub?.activeVersionId == null) problems.push(`Node "${node.name}" references workflow ${target}${sub ? ` ("${sub.name}")` : ''} which is not published`);
     }
-    return problems.length ? badRequest(`Workflow "${row.name}" cannot be published: ${problems.join('; ')}`) : undefined;
+    return problems.length ? badRequest(`Cannot publish workflow: ${problems.join('; ')}. Please publish all referenced sub-workflows first.`) : undefined;
   }
-  function setPublished(row: any, on: boolean): Reply {
-    if (on) {
-      const refused = publishRefusal(row);
-      if (refused) return refused;
-    }
-    Object.assign(row, { activeVersionId: on ? row.versionId : null, active: on, updatedAt: now() });
+  // Publishing and unpublishing leave updatedAt as it was, as n8n does.
+  function publish(row: any): Reply {
+    const refused = publishRefusal(row);
+    if (refused) return refused;
+    Object.assign(row, { activeVersionId: row.versionId, active: true });
+    return ok(row);
+  }
+  function unpublish(row: any): Reply {
+    Object.assign(row, { activeVersionId: null, active: false });
     return ok(row);
   }
 
@@ -242,21 +260,31 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     });
     // Left out means unchanged, as in n8n.
     for (const k of ['description', 'staticData', 'pinData', 'nodeGroups']) if (k in body) row[k] = body[k];
-    // Saving a published workflow publishes the new version too. When that is
-    // refused, the new content stays saved and the old version stays published.
-    if (row.activeVersionId != null) return setPublished(row, true);
-    return ok(row);
+    if (row.activeVersionId == null) return ok(row);
+    // Saving a published workflow publishes the saved version too, and a refusal
+    // leaves the new content saved. 2.x marks the new version published before it
+    // checks it, so it stays marked; 3.3 checks first and keeps the old one.
+    if (!atLeast('3.3')) Object.assign(row, { activeVersionId: row.versionId, active: true });
+    return publish(row);
   }
 
   function archiveWorkflow(row: any): Reply {
     // Before 2.15 the path matches GET /workflows/{id}/{versionId} instead, so n8n
     // answers 405 whether or not the workflow exists.
-    if (!atLeast('2.22')) return { status: 405, body: { message: 'POST method not allowed' } };
+    if (!atLeast('2.22')) return postNotAllowed();
     if (!row) return notFound();
     // The Public API archives with skipArchived: archiving again answers the row as it is.
     if (row.isArchived) return ok(row);
     // An archived workflow is never published; n8n saves it as a new version.
     Object.assign(row, { isArchived: true, activeVersionId: null, active: false, versionId: randomUUID(), updatedAt: now() });
+    return ok(row);
+  }
+
+  function deleteWorkflow(id: string, row: any): Reply {
+    if (!row) return notFound();
+    // 3.3 refuses to delete a published workflow; 2.x deletes it.
+    if (atLeast('3.3') && row.activeVersionId != null) return { status: 409, body: { message: 'Cannot delete a published workflow. Unpublish it before deleting.' } };
+    workflows.delete(id);
     return ok(row);
   }
 
@@ -271,13 +299,14 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     if (!action) {
       if (method === 'GET') return row ? ok(row) : notFound();
       if (method === 'PUT') return updateWorkflow(row, body);
-      if (method === 'DELETE') return row && workflows.delete(id) ? ok(row) : notFound();
+      if (method === 'DELETE') return deleteWorkflow(id, row);
       return undefined;
     }
     if (method !== 'POST') return undefined;
     // /activate and /deactivate on every version; /publish and /unpublish from 3.x.
-    if (action === 'activate' || (atLeast('3.3') && action === 'publish')) return row ? setPublished(row, true) : notFound();
-    if (action === 'deactivate' || (atLeast('3.3') && action === 'unpublish')) return row ? setPublished(row, false) : notFound();
+    if ((action === 'publish' || action === 'unpublish') && !atLeast('3.3')) return postNotAllowed();
+    if (action === 'activate' || action === 'publish') return row ? publish(row) : notFound();
+    if (action === 'deactivate' || action === 'unpublish') return row ? unpublish(row) : notFound();
     if (action === 'archive') return archiveWorkflow(row);
     return undefined;
   }
