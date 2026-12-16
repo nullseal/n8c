@@ -105,15 +105,17 @@ for (const [name, Cls] of classes) {
     assert.deepEqual(errs, [], "n8c's own marker is dropped without a warning");
   });
 
-  test(`${name}: a dropped description with real text warns, naming the workflow, every time`, async (t) => {
+  test(`${name}: an update whose description is refused warns every time there is real text, and says so on the client`, async (t) => {
     const errs: string[] = [];
-    t.mock.method(console, 'error', (...a: unknown[]) => { errs.push(a.join(' ')); });
+    t.mock.method(console, 'error', (...a: any[]) => { errs.push(a.join(' ')); });
     const { client } = make(Cls, refusesDescription);
+    assert.deepEqual(client.descriptionRefused, { create: false, update: false });
     await client.updateWorkflow('W1', { name: 'Refunds', description: 'Handles refunds\n[n8c-managed]' });
     await client.updateWorkflow('W2', { name: 'Orders', description: 'Takes orders' });
     assert.equal(errs.length, 2);
-    assert.equal(errs[0], '  ⚠ workflow "Refunds" was saved without its description: this n8n refuses workflow descriptions (n8n 2.16 added them). `n8c plan` keeps listing the description as a change until you remove it from the workflow\'s files or upgrade n8n.');
+    assert.equal(errs[0], '  ⚠ workflow "Refunds" was saved without its description: this n8n refuses workflow descriptions (n8n stores them from 2.16 on). The description stays in your files, and `n8c plan` does not list it as a change again until you edit it.');
     assert.match(errs[1], /^ {2}⚠ workflow "Orders" was saved without its description/);
+    assert.deepEqual(client.descriptionRefused, { create: false, update: true });
   });
 
   test(`${name}: an "additional properties" 400 on a body without description is rethrown as is`, async () => {
@@ -243,6 +245,28 @@ test('V2: a create refused for "additional properties" is POSTed again without d
     ['POST', `${API}/api/v1/workflows`, { name: 'Y' }],
     ['PUT', `${API}/api/v1/workflows/W1/transfer`, { destinationProjectId: 'PROJ1' }],
   ]);
+});
+
+// n8n 2.17 to about 2.41 refuse `description` when creating and take it when updating.
+test('V2: a description refused on create is still sent on update', async (t) => {
+  const errs: string[] = [];
+  t.mock.method(console, 'error', (...a: any[]) => { errs.push(a.join(' ')); });
+  const { client, calls } = make(N8nClientV2, (m, u, body) => (m === 'POST' ? refusesDescription(m, u, body) : { body: { id: 'W1' } }));
+  await client.createWorkflow({ name: 'Refunds', description: 'Handles refunds' });
+  await client.updateWorkflow('W1', { name: 'Refunds', description: 'Handles refunds' });
+  await client.createWorkflow({ name: 'Orders', description: '[n8c-managed]' });
+  assert.deepEqual(calls.map((c) => [c[0], c[2].description]), [
+    ['POST', 'Handles refunds'], ['POST', undefined], ['PUT', 'Handles refunds'], ['POST', undefined],
+  ]);
+  assert.deepEqual(client.descriptionRefused, { create: true, update: false });
+  assert.deepEqual(errs, ['  ⚠ workflow "Refunds" was created without its description: this n8n refuses one when creating a workflow. Its next update sends it (n8n before 2.16 refuses it there too).']);
+});
+
+test('V2: a description refused on update is still sent on create', async () => {
+  const { client, calls } = make(N8nClientV2, (m, u, body) => (m === 'PUT' ? refusesDescription(m, u, body) : { body: { id: 'W1' } }));
+  await client.updateWorkflow('W1', { name: 'A', description: '[n8c-managed]' });
+  await client.createWorkflow({ name: 'B', description: '[n8c-managed]' });
+  assert.equal(calls.at(-1)![2].description, '[n8c-managed]');
 });
 
 test('V2: activate -> /activate, deactivate -> /deactivate', async () => {
@@ -390,4 +414,88 @@ test('V3 inherits the archive fallback from V2', async (t) => {
   const { client, calls } = make(N8nClientV3, (m, u) => (u.endsWith('/archive') ? { status: 404 } : { body: {} }));
   await client.archiveWorkflow('W1');
   assert.equal(calls.at(-1)![0], 'DELETE');
+});
+
+// ---- A create whose answer does not say whether n8n made the item: `unclear`.
+
+for (const [name, Cls] of classes) {
+  for (const [what, create] of [
+    ['workflow', (c: N8nClientV2) => c.createWorkflow({ name: 'X' })],
+    ['credential', (c: N8nClientV2) => c.createCredential({ name: 'X' })],
+  ] as const) {
+    test(`${name}: create ${what}: a lost connection, a timeout, a 408, a 5xx and an answer that is not JSON are unclear; any other refusal is clear`, async () => {
+      const failing = (thrown: unknown) => new Cls('https://n8n.test', 'KEY', (async () => { throw thrown; }) as any);
+      assert.equal((await rejection(create(failing(new TypeError('fetch failed'))))).unclear, true);
+      const timeout = await rejection(create(failing(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))));
+      assert.deepEqual([timeout.name, timeout.unclear], ['TimeoutError', true]);
+      for (const [reply, unclear] of [
+        [{ status: 500 }, true], [{ status: 503 }, true], [{ status: 408 }, true], [{ text: '<html>' }, true],
+        [{ status: 400 }, undefined], [{ status: 401 }, undefined], [{ status: 429 }, undefined],
+      ] as [Reply, boolean | undefined][]) {
+        assert.equal((await rejection(create(make(Cls, () => reply).client))).unclear, unclear, JSON.stringify(reply));
+      }
+    });
+  }
+
+  test(`${name}: an answer without an id is returned as it is`, async () => {
+    const { client } = make(Cls, () => ({ body: {} }));
+    assert.deepEqual(await client.createWorkflow({ name: 'X' }), {});
+  });
+}
+
+for (const { kind, create } of kinds) {
+  const createWith = (c: N8nClientV2, onCreated: (made: any) => Promise<void>) =>
+    (kind === 'workflow' ? c.createWorkflow({ name: 'X' }, onCreated) : c.createCredential({ name: 'X' }, onCreated));
+
+  test(`V2: create ${kind} hands over the new item before moving it, and not at all when it got no id`, async () => {
+    const seen: string[] = [];
+    const { client, calls } = make(N8nClientV2, (m) => (m === 'PUT' ? { status: 204 } : { body: { id: 'NEW' } }), 'PROJ1');
+    await createWith(client, async (made) => { seen.push(`${made.id} after ${calls.map((c) => c[0]).join(',')}`); });
+    assert.deepEqual(seen, ['NEW after POST']);
+    await createWith(make(N8nClientV2, () => ({ body: {} }), 'PROJ1').client, async () => { seen.push('no id'); });
+    assert.equal(seen.length, 1);
+  });
+
+  test(`V3: create ${kind} hands over the new item too`, async () => {
+    const seen: string[] = [];
+    const { client } = make(N8nClientV3);
+    await createWith(client, async (made) => { seen.push(made.id); });
+    assert.deepEqual(seen, ['NEW']);
+  });
+
+  test(`V2: create ${kind} whose move failed says whether the new item was deleted again (a clear answer) or is still there`, async () => {
+    const lost = async (url: string, init: any) => {
+      if (init.method === 'PUT') throw new TypeError('fetch failed');
+      return new Response(JSON.stringify({ id: 'NEW' }));
+    };
+    const removed = await rejection(create(new N8nClientV2('https://n8n.test', 'KEY', lost as any, 'PROJ1')));
+    assert.deepEqual([removed.removed, removed.unclear, removed.status], [true, undefined, undefined]);
+    const { client } = make(N8nClientV2, (m) => (m === 'PUT' ? { status: 403 } : m === 'DELETE' ? { status: 500 } : { body: { id: 'NEW' } }), 'PROJ1');
+    const left = await rejection(create(client));
+    assert.deepEqual([left.removed, left.unclear], [false, undefined]);
+  });
+
+  test(`V2: a ${kind} created earlier is moved into the project again; V3 and no project need nothing`, async () => {
+    const move = (c: N8nClientV2) => (kind === 'workflow' ? c.placeWorkflow('W1') : c.placeCredential('W1'));
+    const path = kind === 'workflow' ? 'workflows' : 'credentials';
+    const { client, calls } = make(N8nClientV2, () => ({ status: 204 }), 'PROJ1');
+    await move(client);
+    assert.deepEqual(calls, [['PUT', `${API}/api/v1/${path}/W1/transfer`, { destinationProjectId: 'PROJ1' }]]);
+    const there = make(N8nClientV2, () => ({ status: 400, text: "{\"message\":\"You can't transfer it into the project that's already owning it.\"}" }), 'PROJ1');
+    await move(there.client);
+    const refused = await rejection(move(make(N8nClientV2, () => ({ status: 403, text: 'no scope' }), 'PROJ1').client));
+    assert.match(refused.message, new RegExp(`moving ${kind} W1 into n8nProjectId PROJ1 failed`));
+    assert.equal(refused.status, 403);
+    for (const c of [make(N8nClientV2), make(N8nClientV3, undefined, 'PROJ1')]) { await move(c.client); assert.deepEqual(c.calls, []); }
+  });
+}
+
+test('listWorkflows({ everywhere: true }) leaves the project out, and only a V2 client with a project creates elsewhere first', async () => {
+  const { client, calls } = make(N8nClientV2, () => ({ body: { data: [] } }), 'PROJ1');
+  await client.listWorkflows({ everywhere: true });
+  await client.listWorkflows();
+  assert.deepEqual(calls.map((c) => c[1]), [B, `${B}?projectId=PROJ1`]);
+  assert.equal(client.createsElsewhere, true);
+  assert.equal(make(N8nClientV2).client.createsElsewhere, false);
+  assert.equal(make(N8nClientV3, undefined, 'PROJ1').client.createsElsewhere, false);
 });

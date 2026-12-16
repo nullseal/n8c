@@ -9,23 +9,42 @@ import { stripManagedMarker } from '../layout.ts';
 // releases (2.4, 2.8): see the README. Archive (2.15) has a fallback below.
 // 2.x and 3.x share the draft/publish model, so V3 inherits updateWorkflow and
 // listWorkflows from here.
+
+// A workflow or credential n8n just made, handed over before anything else is done
+// with it, so its ID can be saved first.
+export type OnCreated = (made: { id: string; updatedAt?: string }) => Promise<void>;
+
+// Sends a create. When the answer does not say whether n8n made the item (the
+// connection was lost, the request timed out, a 5xx, a body that is not JSON) the
+// error says so with `unclear`: sending the create again could make a second one.
+// Any other HTTP status is a refusal: nothing was made.
+export async function sendCreate<T>(send: () => Promise<T>): Promise<T> {
+  try { return await send(); }
+  catch (e: any) {
+    if (e?.status === undefined || e.status === 408 || e.status >= 500) e.unclear = true;
+    throw e;
+  }
+}
+
 export class N8nClientV2 extends N8nClientBase {
-  async createWorkflow(body: unknown): Promise<{ id: string }> {
-    return this.createThenMove('workflow', 'workflow:move', await this.sendWorkflow(body, (b) => this.req('POST', '/api/v1/workflows', b)),
-      (id, project) => this.transferWorkflow(id, project), (id) => this.deleteWorkflow(id));
+  async createWorkflow(body: unknown, onCreated?: OnCreated): Promise<{ id: string }> {
+    const created = await this.sendWorkflow('create', body, (b) => sendCreate(() => this.req('POST', '/api/v1/workflows', b)));
+    return this.createThenMove('workflow', created, onCreated, (id) => this.deleteWorkflow(id));
   }
 
-  // n8n 2.0-2.15 have no workflow descriptions: their schema refuses the key in any
-  // form (text, "" or null) with 400 "request/body must NOT have additional
+  // What n8n does with a workflow's `description` in a body depends on its version:
+  // 2.0-2.15 refuse it always, 2.16 takes it, 2.17 to about 2.41 refuse it when
+  // creating and take it when updating, later ones take it. They refuse the key in
+  // any form (text, "" or null) with 400 "request/body must NOT have additional
   // properties" (live at 2.14.2). n8c sends one for every workflow built from a
   // nodes/ folder (its [n8c-managed] marker), so on that 400 the body is sent again
-  // without it, and every later call on this client leaves it out up front. If the
+  // without it, and every later call of the same kind leaves it out up front. If the
   // retry fails as well, some other key was refused: that error propagates.
-  private descriptionRefused = false;
-  private async sendWorkflow(body: any, send: (body: unknown) => Promise<any>): Promise<any> {
+  readonly descriptionRefused = { create: false, update: false };
+  private async sendWorkflow(verb: 'create' | 'update', body: any, send: (body: unknown) => Promise<any>): Promise<any> {
     if (!body || typeof body !== 'object' || !('description' in body)) return send(body);
     const { description, ...rest } = body;
-    if (!this.descriptionRefused) {
+    if (!this.descriptionRefused[verb]) {
       try {
         return await send(body);
       } catch (e: any) {
@@ -33,62 +52,85 @@ export class N8nClientV2 extends N8nClientBase {
       }
     }
     const result = await send(rest);
-    this.descriptionRefused = true;
+    this.descriptionRefused[verb] = true;
     // The marker alone is n8c's own text: dropping it needs no word.
     if (stripManagedMarker(description) !== '') {
-      console.error(`  ⚠ workflow "${body.name}" was saved without its description: this n8n refuses workflow descriptions (n8n 2.16 added them). \`n8c plan\` keeps listing the description as a change until you remove it from the workflow's files or upgrade n8n.`);
+      console.error(verb === 'update'
+        ? `  ⚠ workflow "${body.name}" was saved without its description: this n8n refuses workflow descriptions (n8n stores them from 2.16 on). The description stays in your files, and \`n8c plan\` does not list it as a change again until you edit it.`
+        : `  ⚠ workflow "${body.name}" was created without its description: this n8n refuses one when creating a workflow. Its next update sends it (n8n before 2.16 refuses it there too).`);
     }
     return result;
   }
   // POST /credentials honors projectId only from 2.18; earlier 2.x silently creates
   // the credential in the API key's personal project. Create, then move, on every 2.x.
-  async createCredential(body: unknown): Promise<{ id: string; updatedAt?: string }> {
-    return this.createThenMove('credential', 'credential:move', await this.req('POST', '/api/v1/credentials', body),
-      (id, project) => this.transferCredential(id, project), (id) => this.deleteCredential(id));
+  async createCredential(body: unknown, onCreated?: OnCreated): Promise<{ id: string; updatedAt?: string }> {
+    return this.createThenMove('credential', await sendCreate(() => this.req('POST', '/api/v1/credentials', body)), onCreated, (id) => this.deleteCredential(id));
   }
+  // Whether a new item is first made outside n8nProjectId, where the project's own
+  // list does not show it (see createThenMove).
+  get createsElsewhere(): boolean { return !!this.projectId; }
   // Early 2.x rejects or ignores projectId in a create body, so a new item is created
   // first, then moved to the configured project. A failed move rolls the create back:
   // that keeps a retried `apply` from creating a second copy and never leaves an
-  // orphan silently. Recording the mapping instead would make the retry update an item
-  // stuck in the wrong project. n8n answers 400 when the item already belongs to the
-  // target project (the key's own personal project): there is nothing to move, so
-  // that counts as success. A credential's 400 says "…already owning it"; from n8n 2.3
-  // a single workflow's says "…the same destination it already belongs to".
-  private async createThenMove<T extends { id?: unknown }>(
-    kind: string, scope: string, created: T,
-    move: (id: string, projectId: string) => Promise<unknown>, remove: (id: string) => Promise<unknown>,
-  ): Promise<T> {
-    const project = this.projectId;
-    if (!project || !created?.id) return created;
+  // orphan silently. `onCreated` gets the new item before the move, so its ID is safe
+  // should n8c stop in between; place…() then finishes the move. The error of a
+  // failed move says with `removed` whether the new item was deleted again.
+  private async createThenMove<T extends { id?: unknown }>(kind: 'workflow' | 'credential', created: T, onCreated: OnCreated | undefined, remove: (id: string) => Promise<unknown>): Promise<T> {
+    if (!created?.id) return created;
+    await onCreated?.(created as any);
+    if (!this.projectId) return created;
     const id = String(created.id);
     try {
-      await move(id, project);
+      await this.move(kind, id);
     } catch (moveError: any) {
-      if (moveError?.status === 400 && /already owning it|same destination it already belongs to/.test(rawMessage(moveError))) return created;
-      // 403 is a missing scope; anything else (e.g. 400 for a project that does not exist) is not.
-      const hint = moveError?.status === 403
-        ? `The API key most likely lacks the ${scope} scope.`
-        : `Check that n8nProjectId ${project} exists and the API key can access it (moving needs the ${scope} scope).`;
-      const what = `Created ${kind} ${id}, but moving it into n8nProjectId ${project} failed (${moveError?.message}). ${hint}`;
+      const what = `Created ${kind} ${id}, but moving it into n8nProjectId ${this.projectId} failed (${moveError?.message}). ${this.moveHint(kind, moveError)}`;
       let message: string;
+      let removed = false;
       try {
         await remove(id);
+        removed = true;
         message = `${what} The new ${kind} was deleted again, so re-running \`n8c apply\` does not create a second copy.`;
       } catch (removeError: any) {
         message = `${what} Deleting it again also failed (${removeError?.message}): ${kind} ${id} was left in the API key's personal project and must be removed by hand.`;
       }
-      const err: any = new Error(message, { cause: moveError });
-      err.status = moveError?.status;
-      throw err;
+      throw Object.assign(new Error(message, { cause: moveError }), { status: moveError?.status, removed });
     }
     return created;
+  }
+  // n8n answers 400 when the item already belongs to the target project (the key's own
+  // personal project): there is nothing to move, so that counts as success. A
+  // credential's 400 says "…already owning it"; from n8n 2.3 a single workflow's says
+  // "…the same destination it already belongs to".
+  private async move(kind: 'workflow' | 'credential', id: string): Promise<void> {
+    try {
+      await (kind === 'workflow' ? this.transferWorkflow(id, this.projectId!) : this.transferCredential(id, this.projectId!));
+    } catch (e: any) {
+      if (e?.status !== 400 || !/already owning it|same destination it already belongs to/.test(rawMessage(e))) throw e;
+    }
+  }
+  private moveHint(kind: string, e: any): string {
+    // 403 is a missing scope; anything else (e.g. 400 for a project that does not exist) is not.
+    return e?.status === 403
+      ? `The API key most likely lacks the ${kind}:move scope.`
+      : `Check that n8nProjectId ${this.projectId} exists and the API key can access it (moving needs the ${kind}:move scope).`;
+  }
+  // Finishes a create that stopped between making the item and moving it. Nothing to
+  // do for an item that is in the project already.
+  async placeWorkflow(id: string): Promise<void> { return this.place('workflow', id); }
+  async placeCredential(id: string): Promise<void> { return this.place('credential', id); }
+  private async place(kind: 'workflow' | 'credential', id: string): Promise<void> {
+    if (!this.createsElsewhere) return;
+    try { await this.move(kind, id); }
+    catch (e: any) {
+      throw Object.assign(new Error(`moving ${kind} ${id} into n8nProjectId ${this.projectId} failed (${e?.message}). ${this.moveHint(kind, e)}`, { cause: e }), { status: e?.status });
+    }
   }
   async activateWorkflow(id: string): Promise<any> { return this.req('POST', `/api/v1/workflows/${id}/activate`); }
   async deactivateWorkflow(id: string): Promise<any> { return this.req('POST', `/api/v1/workflows/${id}/deactivate`); }
 
   async updateWorkflow(id: string, body: unknown): Promise<any> {
     try {
-      return await this.sendWorkflow(body, (b) => super.updateWorkflow(id, b));
+      return await this.sendWorkflow('update', body, (b) => super.updateWorkflow(id, b));
     } catch (e: any) {
       // A PUT on a published workflow also re-publishes it. When n8n refuses that
       // publish for a missing permission it still keeps the new version as a draft,
@@ -138,8 +180,10 @@ export class N8nClientV2 extends N8nClientBase {
     }
   }
 
-  async listWorkflows(opts: { descriptions?: boolean } = {}): Promise<any[]> {
-    const rows = await super.listWorkflows(opts);
+  // `everywhere`: every workflow the API key can see, whatever n8nProjectId says. A
+  // new workflow is not in the project yet when its create stops before the move.
+  async listWorkflows(opts: { descriptions?: boolean; everywhere?: boolean } = {}): Promise<any[]> {
+    const rows = opts.everywhere ? await this.reqAll('/api/v1/workflows') : await super.listWorkflows(opts);
     // 2.x: `active` is deprecated; activeVersionId is the truth. Normalize so
     // plan/pull never read the deprecated field on 2.x/3.x.
     return rows.map((w: any) => ('activeVersionId' in w ? { ...w, active: w.activeVersionId != null } : w));

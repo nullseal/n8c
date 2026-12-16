@@ -339,7 +339,7 @@ test('n8n 2.0-2.15: apply deploys a workflow without its description and says so
   await runCli(['plan']);
   await runCli(['apply']);
   assert.match(cap.text(), /Apply complete: 1 applied, 0 failed\./);
-  assert.match(cap.errText(), /workflow "Greeter" was saved without its description: this n8n refuses workflow descriptions/);
+  assert.match(cap.errText(), /workflow "Greeter" was created without its description: this n8n refuses one when creating a workflow/);
   const posts = fake.calls.filter((c) => c.method === 'POST' && c.url === '/api/v1/workflows');
   assert.deepEqual(posts.map((c) => c.body.description), ['says hi\n[n8c-managed]', undefined]);
 });
