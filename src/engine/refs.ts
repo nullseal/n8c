@@ -87,7 +87,7 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
   const listed = (raw: string): string | undefined => (Object.hasOwn(opts.listedIds, raw) ? opts.listedIds[raw] : undefined);
   // Longest first, so an ID that starts another listed ID cannot cut it short.
   const textIds = Object.keys(opts.listedIds).filter((id) => id.length >= MIN_TEXT_ID).sort((a, b) => b.length - a.length);
-  const words = textIds.length ? `${WORD_EDGE_BEFORE}(?:${textIds.map(escapeRegExp).join('|')})${WORD_EDGE_AFTER}` : undefined;
+  const textRe = textPattern(textIds.length ? `${WORD_EDGE_BEFORE}(?:${textIds.map(escapeRegExp).join('|')})${WORD_EDGE_AFTER}` : undefined);
 
   const visitor: Visitor = {
     id(value, at) {
@@ -108,7 +108,7 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
       return { value, dropCache };
     },
     text(value, at) {
-      return scanText(value, words, {
+      return scanText(value, textRe, {
         token: (localId, written) => resolve(localId, written, at),
         malformed: (written) => problem('malformed-token', written, at),
         word(raw) {
@@ -124,6 +124,35 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
   return { body: out, uses, pending: [...pending].sort(), problems };
 }
 
+// The opposite direction, for a body pulled from n8n: every raw ID that
+// localIdOf knows becomes a token, wherever resolveRefs would look for one.
+// A converted locator drops its cached fields, which would show this
+// environment's ID and name in the files.
+export function toTokens<T>(body: T, localIdOf: (n8nId: string) => string | undefined): T {
+  const tokenFor = (raw: string): string | undefined => {
+    const localId = localIdOf(raw);
+    // A folder name with spaces or braces cannot be read back from a token.
+    return typeof localId === 'string' && TOKENABLE.test(localId) ? tokenOf(localId) : undefined;
+  };
+  const textRe = textPattern(ANY_TEXT_ID);
+  return walkBody(body, {
+    id(value) {
+      const token = TOKEN_START.test(value) ? undefined : tokenFor(value);
+      return token === undefined ? { value, dropCache: false } : { value: token, dropCache: true };
+    },
+    text: (value) => scanText(value, textRe, {
+      token: (_localId, written) => written,
+      malformed: () => {},
+      word: (raw) => tokenFor(raw) ?? raw,
+    }),
+  });
+}
+
+const TOKENABLE = /^[^\s{}]+$/;
+// Every whole word long enough to be a raw ID in text. n8n IDs are letters and
+// digits, so a whole word is exactly a run of them.
+const ANY_TEXT_ID = `${WORD_EDGE_BEFORE}[\\p{L}\\p{N}]{${MIN_TEXT_ID},}`;
+
 // ---- text ----
 
 interface TextHooks {
@@ -137,11 +166,15 @@ const VALID_TOKEN_AT = /\{\{n8c:workflow:([^\s{}]+)\}\}/y;
 // plus a closing brace or two if they follow.
 const MALFORMED_AT = /\{\{\s*n8c:[^\s{}]*(?:\s*\}{1,2})?/y;
 
+// What scanText looks for: the opening of a token (group 1) or, if given, a
+// word that may be a raw ID. Compiled once per call, not once per string.
+const textPattern = (words: string | undefined): RegExp => new RegExp(`(\\{\\{\\s*n8c:)${words ? `|${words}` : ''}`, 'gu');
+
 // One left-to-right pass, so a replacement is never scanned again and an ID
 // inside a token is never read as a raw ID. Everything not matched is copied
 // character for character.
-function scanText(text: string, words: string | undefined, hooks: TextHooks): string {
-  const re = new RegExp(`(\\{\\{\\s*n8c:)${words ? `|${words}` : ''}`, 'gu');
+function scanText(text: string, re: RegExp, hooks: TextHooks): string {
+  re.lastIndex = 0;
   let out = '';
   let last = 0;
   for (let m = re.exec(text); m; m = re.exec(text)) {

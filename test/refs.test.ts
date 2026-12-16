@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveRefs, type RefOptions } from '../src/engine/refs.ts';
+import { resolveRefs, toTokens, type RefOptions } from '../src/engine/refs.ts';
 
 // Made-up n8n IDs. The default environment's are the ones workflow-ids.json lists;
 // legacy has a short ID, as old n8n installations used.
@@ -460,4 +460,122 @@ test('resolveRefs: an array body gets indexed paths', () => {
   const r = resolveRefs([{ text: 'DefOrders0000001' }], STAGING);
   assert.deepEqual(r.body, [{ text: 'StgOrders0000001' }]);
   assert.deepEqual(r.uses.map((u) => u.path), ['[0].text']);
+});
+
+// ---- toTokens ----
+
+const reverse = (ids: Record<string, string>) => {
+  const byId = new Map(Object.entries(ids).map(([localId, id]) => [id, localId]));
+  return (n8nId: string) => byId.get(n8nId);
+};
+const FROM_DEFAULT = reverse(DEFAULT_IDS);
+const FROM_STAGING = reverse(STAGING_IDS);
+
+// A locator as toTokens leaves it once converted: no cached fields.
+function withoutCache(body: any): any {
+  const out = structuredClone(body);
+  for (const n of out.nodes ?? []) {
+    const id = n.parameters?.workflowId;
+    if (id && typeof id === 'object') { delete id.cachedResultName; delete id.cachedResultUrl; }
+  }
+  return out;
+}
+
+test('toTokens: ID fields in both shapes become tokens, and a converted locator loses its cached fields', () => {
+  const body = wf([
+    exec('A', 'DefOrders0000001'),
+    exec('B', locator('DefBilling000002')),
+    node('Tool', TOOL, { workflowId: locator('Unknown000000099') }),
+    node('Retriever', RETRIEVER, { workflowId: '12' }),
+    exec('Already', '{{n8c:workflow:alerts}}'),
+    exec('Numeric', 12),
+  ], { errorWorkflow: 'DefAlerts0000003', callerIds: 'DefOrders0000001,  12 ,Unknown000000099' });
+  const t = toTokens(body, FROM_DEFAULT);
+  assert.deepEqual(t.nodes.map((n: any) => n.parameters.workflowId), [
+    '{{n8c:workflow:orders}}',
+    { __rl: true, mode: 'list', value: '{{n8c:workflow:billing}}' },
+    locator('Unknown000000099'),
+    '{{n8c:workflow:legacy}}',
+    '{{n8c:workflow:alerts}}',
+    '{{n8c:workflow:legacy}}',
+  ]);
+  assert.deepEqual(t.settings, { errorWorkflow: '{{n8c:workflow:alerts}}', callerIds: '{{n8c:workflow:orders}},  {{n8c:workflow:legacy}} ,Unknown000000099' });
+  assert.equal(toTokens(wf([], { errorWorkflow: 'DEFAULT' }), FROM_DEFAULT).settings.errorWorkflow, 'DEFAULT');
+});
+
+test('toTokens: raw IDs in ordinary text become tokens as whole words of 8 characters or more', () => {
+  const t = toTokens(wf([node('Route', CODE, { jsCode: ROUTING + "\nif (id === 12) return '12';" })]), FROM_DEFAULT);
+  assert.equal(t.nodes[0].parameters.jsCode, ROUTING
+    .replace("'DefOrders0000001'", "'{{n8c:workflow:orders}}'")
+    .replace('"DefBilling000002"', '"{{n8c:workflow:billing}}"')
+    .replace('`DefAlerts0000003`', '`{{n8c:workflow:alerts}}`')
+    .replace('/workflow/DefOrders0000001?', '/workflow/{{n8c:workflow:orders}}?') + "\nif (id === 12) return '12';");
+});
+
+test('toTokens: an expression in an ID field is converted as text, and tokens or broken tokens in text stay', () => {
+  const expr = "={{ $json.vip ? 'DefBilling000002' : '{{n8c:workflow:orders}}' }} {{n8c:broken";
+  const t = toTokens(wf([exec('Dynamic', expr)]), FROM_DEFAULT);
+  assert.equal(t.nodes[0].parameters.workflowId, "={{ $json.vip ? '{{n8c:workflow:billing}}' : '{{n8c:workflow:orders}}' }} {{n8c:broken");
+});
+
+test('toTokens: the n8n API node, identities and meta are never touched', () => {
+  const body = {
+    ...wf([
+      node('Other n8n', 'n8n-nodes-base.n8n', { workflowId: { __rl: true, mode: 'id', value: 'DefOrders0000001' } }),
+      node('Call DefOrders0000001', CODE, { jsCode: '' }, { id: 'DefOrders0000001', webhookId: 'DefBilling000002', credentials: { a: { id: 'DefAlerts0000003', name: 'x' } } }),
+    ]),
+    connections: { 'Call DefOrders0000001': { main: [[]] } },
+    meta: { n8cLocalId: 'orders', templateId: 'DefOrders0000001' },
+  };
+  assert.deepEqual(toTokens(body, FROM_DEFAULT), body);
+});
+
+test('toTokens: a localId that cannot be written as a token leaves the raw ID', () => {
+  const odd = (id: string) => (id === 'DefOrders0000001' ? 'my folder' : ({} as any)[id]);
+  const body = wf([exec('Call', 'DefOrders0000001'), node('Code', CODE, { jsCode: "go('DefOrders0000001'); constructor;" })]);
+  assert.deepEqual(toTokens(body, odd), body);
+});
+
+test('toTokens: the input body is not changed', () => {
+  const body = deepFreeze(wf([exec('Call', locator('DefOrders0000001'))], { errorWorkflow: 'DefAlerts0000003' }));
+  const copy = structuredClone(body);
+  toTokens(body, FROM_DEFAULT);
+  assert.deepEqual(body, copy);
+});
+
+// A body as n8n returns it for an environment whose IDs are `ids`.
+const pulledBody = (ids: Record<string, string>) => ({
+  ...wf([
+    exec('Call orders', locator(ids.orders)),
+    exec('Call billing', ids.billing),
+    exec('Off', ids.alerts, { disabled: true }),
+    node('Tool', TOOL, { workflowId: locator(ids.legacy) }),
+    node('Route', CODE, { jsCode: `const r = { a: '${ids.orders}', b: "${ids.billing}" }; // ${ids.alerts}x` }),
+    node('Pick', 'n8n-nodes-base.set', { value: `={{ $json.x === '${ids.alerts}' }}` }),
+    node('Unknown', EXEC, { workflowId: { __rl: true, mode: 'id', value: '={{ $json.id }}' } }),
+  ], { errorWorkflow: ids.alerts, callerIds: `${ids.orders}, ${ids.billing}` }),
+  meta: { n8cLocalId: 'caller' },
+});
+
+test('toTokens then resolveRefs gives back the default environment body, apart from the cached fields', () => {
+  const body = pulledBody(DEFAULT_IDS);
+  const tokens = toTokens(body, FROM_DEFAULT);
+  assert.ok(!JSON.stringify(tokens.nodes).includes('DefOrders0000001'), 'the files hold no raw ID');
+  const r = resolveRefs(tokens, DEFAULT);
+  assert.deepEqual(r.body, withoutCache(body));
+  assert.deepEqual([r.pending, r.problems], [[], []]);
+});
+
+test('toTokens then resolveRefs gives back another environment\'s body, apart from the cached fields', () => {
+  const body = pulledBody(STAGING_IDS);
+  const r = resolveRefs(toTokens(body, FROM_STAGING), STAGING);
+  assert.deepEqual(r.body, withoutCache(body));
+  assert.deepEqual([r.pending, r.problems], [[], []]);
+});
+
+test('resolveRefs: a listed ID with regular-expression characters matches only itself', () => {
+  const listed = { ...LISTED, 'Def.Orders+0001': 'orders' };
+  const text = 'a Def.Orders+0001 b DefXOrders+0001 c Def.Orders0001 d DefOrders+0001';
+  const r = resolveRefs(wf([node('Note', CODE, { jsCode: text })]), envOpts(STAGING_IDS, false, listed));
+  assert.equal(r.body.nodes[0].parameters.jsCode, 'a StgOrders0000001 b DefXOrders+0001 c Def.Orders0001 d DefOrders+0001');
 });
