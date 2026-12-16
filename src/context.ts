@@ -45,19 +45,27 @@ function envSettings(config: any, env: string): { n8nVersion: N8nVersion; n8nPro
 }
 
 // An address with a user part (scheme://user[:password]@…) is a secret as a whole,
-// and so are its pieces: everything before the last @, the user part, and the
-// password as written and decoded. Any of them may turn up in an error. The LAST @
-// ends the user part, so a password with an unencoded /, # or ? (which a URL parser
-// would take for the start of a path, a fragment or a query) is still found whole.
+// and so are its pieces: everything before the @ that ends the user part, the user
+// part, and the password as written and decoded. Any of them may turn up in an error.
+// Where the user part ends has two readings, and both are registered: a URL parser's,
+// the last @ before the path, query or fragment (so an @ in `?appName=team@ops` is
+// not taken for it); and the last @ of all, which finds whole a password holding an
+// unencoded /, # or ?, which a parser would take for the start of a path or query.
 function registerAddress(address: string | undefined): void {
   const scheme = address?.indexOf('://') ?? -1;
-  const at = address?.lastIndexOf('@') ?? -1;
-  if (scheme === -1 || at < scheme) return;
-  const userPart = address!.slice(scheme + 3, at);
-  const colon = userPart.indexOf(':');
-  const password = colon === -1 ? '' : userPart.slice(colon + 1);
-  registerSecret([address, address!.slice(0, at), userPart, password]);
-  try { registerSecret(decodeURIComponent(password)); } catch { /* not percent-encoded: registered as written */ }
+  if (scheme === -1) return;
+  const start = scheme + 3;
+  const path = /[/?#]/.exec(address!.slice(start));
+  const hostEnd = path ? start + path.index : address!.length;
+  const ats = new Set([address!.lastIndexOf('@', hostEnd - 1), address!.lastIndexOf('@')]);
+  for (const at of ats) {
+    if (at < start) continue;
+    const userPart = address!.slice(start, at);
+    const colon = userPart.indexOf(':');
+    const password = colon === -1 ? '' : userPart.slice(colon + 1);
+    registerSecret([address, address!.slice(0, at), userPart, password]);
+    try { registerSecret(decodeURIComponent(password)); } catch { /* not percent-encoded: registered as written */ }
+  }
 }
 
 // Registered before anything connects, so even a connection error is masked.
@@ -92,7 +100,8 @@ function databaseIdOf(database: string, vars: Record<string, string | undefined>
 export function readConfig(cwd: string): Record<string, any> | undefined {
   let text: string;
   try {
-    text = readFileSync(join(cwd, 'n8c.config.json'), 'utf8');
+    // Without a byte-order mark: some Windows editors put one at the start.
+    text = readFileSync(join(cwd, 'n8c.config.json'), 'utf8').replace(/^\uFEFF/, '');
   } catch (e: any) {
     if (e?.code === 'ENOENT') return undefined;
     throw new Error(`cannot read n8c.config.json (${e?.code}): check that it is a readable file in the project folder`);

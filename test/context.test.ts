@@ -397,3 +397,34 @@ test('under -e, a tree file reading a variable that is empty in the shell and ab
   const { ctx } = await ctxOf('staging');
   assert.throws(() => ctx.files!.vars.optional('CTX_EMPTY_IN_SHELL'), /CTX_EMPTY_IN_SHELL is set in the shell but not in \.env\.staging/);
 });
+
+// --- both readings of an address ------------------------------------------------------
+// A URL parser ends the user part at the last @ before the path; an unencoded / # or ?
+// in a password moves that point. Both readings are registered, since either may be
+// the one an error repeats.
+
+test('a password stays masked on its own when the path or query also holds an @', async (t) => {
+  stubMongo(t);
+  config({ database: 'mongodb' });
+  process.env.MONGO_URI = 'mongodb://n8c:ctx-pw-q1@db.example.com:27017/admin?appName=team@ops';
+  process.env.MONGO_DB = 'n8c';
+  await buildContext(cwd, 'workflow').catch((e) => assert.doesNotMatch(String(e), /ctx-pw-q1/));
+  assert.equal(maskSecrets('Authentication failed for ctx-pw-q1'), 'Authentication failed for ***');
+  assert.equal(maskSecrets('connecting to mongodb://n8c:ctx-pw-q1@db.example.com'), 'connecting to ***@db.example.com');
+  assert.equal(maskSecrets('mongodb://n8c:ctx-pw-q1@db.example.com:27017/admin?appName=team@ops'), '***');
+});
+
+test('both readings hold for an address with spaces or a line end around it', async () => {
+  config({});
+  process.env.N8N_BASE = '  https://admin:ctx-pw-t2@n8n.example.com/?team=a@b \r\n';
+  await ctxOf();
+  assert.equal(maskSecrets('user admin, password ctx-pw-t2'), 'user admin, password ***');
+  assert.equal(maskSecrets('GET https://admin:ctx-pw-t2@n8n.example.com/?team=a@b'), 'GET ***');
+  assert.equal(maskSecrets('GET https://admin:ctx-pw-t2@n8n.example.com/api'), 'GET ***@n8n.example.com/api');
+});
+
+test('a config file that starts with a byte-order mark is read', async () => {
+  writeFileSync(join(cwd, 'n8c.config.json'), '\uFEFF{ "defaultEnv": "ctx-bom" }');
+  const { env } = await buildContext(cwd, 'workflow');
+  assert.equal(env, 'ctx-bom');
+});
