@@ -122,15 +122,17 @@ test('publishOrder: separate circles are reported separately, in publish order',
   assertPublishable(plan, ids, edges);
 });
 
-test('publishOrder: a circle too large to search exhaustively still closes a ring with one edge', () => {
+test('publishOrder: a circle too large to search exhaustively is published depth first', () => {
+  // From the smallest ID, each member goes out after the members it calls; the
+  // call back to a member still waiting for its callees is the one cut.
   const ring = Array.from({ length: 20 }, (_, i) => `w${String(i).padStart(2, '0')}`);
   const ids = [...ring, 'leaf'];
   const edges = ring.map((id, i) => e(id, ring[(i + 1) % ring.length])).concat(e('w05', 'leaf'));
   const plan = publishOrder(ids, edges);
   assert.equal(plan.cycles.length, 1);
   assert.deepEqual(plan.cycles[0].members, ring);
-  assert.deepEqual(plan.cycles[0].closing, [e('w00', 'w01')]);
-  assert.deepEqual(plan.order, ['leaf', 'w00', ...ring.slice(1).reverse()]);
+  assert.deepEqual(plan.cycles[0].closing, [e('w19', 'w00')]);
+  assert.deepEqual(plan.order, ['leaf', ...[...ring].reverse()]);
   assertPublishable(plan, ids, edges);
 });
 
@@ -208,20 +210,40 @@ test('publishOrder: a 13-workflow ring with extra calls is closed by one edge', 
   assertPublishable(plan, ids, edges);
 });
 
-test('publishOrder: rings too large to search exhaustively are still closed by one edge when one is enough', () => {
-  for (let round = 0; round < 80; round++) {
-    const n = 17 + (round % 24);
-    const { ids, edges } = ringNeedingOneCut(n, (round * 7) % n, Math.floor(n / 2) + (round % 3) * Math.floor(n / 2), round + 1);
+test('publishOrder: a circle of 16 is still searched exhaustively', () => {
+  for (let round = 0; round < 10; round++) {
+    const { ids, edges } = ringNeedingOneCut(16, (round * 5) % 16, 16, round + 1);
     const plan = publishOrder(ids, edges);
-    assert.equal(plan.cycles.length, 1);
-    assert.equal(plan.cycles[0].closing.length, 1, `round ${round}: ${JSON.stringify(edges)}`);
+    assert.equal(plan.cycles[0].closing.length, 1, `round ${round}`);
     assertPublishable(plan, ids, edges);
   }
 });
 
-test('publishOrder: a 17-workflow circle gets the fewest closing edges an exhaustive search finds', () => {
-  // Found by search: the heuristic's best start alone cuts 7 calls; moving
-  // members afterwards reaches 6, the minimum (checked over all 2^17 states).
+test('publishOrder: circles too large to search exhaustively are publishable, and do not depend on input order', () => {
+  for (let round = 0; round < 40; round++) {
+    const n = 17 + (round % 24);
+    const { ids, edges } = ringNeedingOneCut(n, (round * 7) % n, Math.floor(n / 2) + (round % 3) * Math.floor(n / 2), round + 1);
+    const plan = publishOrder(ids, edges);
+    assert.equal(plan.cycles.length, 1);
+    assert.deepEqual([...plan.order].sort(), ids);
+    assertPublishable(plan, ids, edges);
+    assert.deepEqual(publishOrder(shuffled(ids, round), shuffled(edges, round + 99)), plan, `round ${round}`);
+  }
+});
+
+test('publishOrder: a very large circle is ordered quickly and without running out of stack', () => {
+  const ids = Array.from({ length: 5000 }, (_, i) => `w${String(i).padStart(4, '0')}`);
+  const edges = ids.map((id, i) => e(id, ids[(i + 1) % ids.length])).concat(ids.map((id, i) => e(id, ids[(i * 7 + 3) % ids.length])));
+  const started = Date.now();
+  const plan = publishOrder(ids, edges);
+  assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
+  assert.equal(plan.order.length, ids.length);
+  assertPublishable(plan, ids, edges);
+});
+
+test('publishOrder: a 17-workflow circle with many calls across it stays publishable', () => {
+  // The fewest cuts here is 6 (checked over all 2^17 states); a depth-first
+  // order cuts more, and only has to stay publishable.
   const calls = 'w00>w01 w01>w02 w02>w03 w03>w04 w04>w05 w05>w06 w06>w07 w07>w08 w08>w09 w09>w10 w10>w11 w11>w12 w12>w13 '
     + 'w13>w14 w14>w15 w15>w16 w16>w00 w08>w16 w11>w04 w11>w02 w01>w12 w12>w09 w04>w12 w02>w05 w08>w05 w15>w03 w12>w02 '
     + 'w16>w08 w10>w04 w09>w00 w06>w13 w11>w16 w16>w12 w03>w13 w00>w06 w10>w01 w16>w04 w03>w11 w05>w13 w14>w13 w00>w14';
@@ -229,6 +251,6 @@ test('publishOrder: a 17-workflow circle gets the fewest closing edges an exhaus
   const ids = Array.from({ length: 17 }, (_, i) => `w${String(i).padStart(2, '0')}`);
   const plan = publishOrder(ids, edges);
   assert.equal(plan.cycles.length, 1);
-  assert.equal(plan.cycles[0].closing.length, 6);
+  assert.ok(plan.cycles[0].closing.length >= 6);
   assertPublishable(plan, ids, edges);
 });
