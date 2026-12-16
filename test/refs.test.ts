@@ -250,6 +250,8 @@ test('resolveRefs: odd shapes pass through as they are', () => {
     { name: 'x', nodes: 'not a list', settings: 'not an object' },
     { name: 'x', nodes: [null, 'text', { ...exec('No params', 'x'), parameters: null }], settings: { errorWorkflow: null, callerIds: [] } },
     { name: 'x', nodes: [exec('Expression', '={{ $json.id }}'), exec('Locator expression', { __rl: true, mode: 'id', value: '={{ $json.id }}' })], settings: { errorWorkflow: '={{ $json.id }}' } },
+    { name: 'x', nodes: [], connections: 'not an object', pinData: 'not an object' },
+    { name: 'x', nodes: [node('A', CODE, {})], connections: { A: { main: [[{ node: 7 }]] } } },
   ];
   for (const body of bodies) {
     const r = resolveRefs(body, STAGING);
@@ -401,18 +403,53 @@ test('resolveRefs: the n8n API node is never touched', () => {
   assert.deepEqual([r.uses, r.problems], [[], []]);
 });
 
-test('resolveRefs: node ids, webhook ids, credentials, node names, connections and meta are never touched', () => {
+test('resolveRefs: node ids, webhook ids, credentials and meta are never touched', () => {
   const body = {
-    ...wf([node('Call DefOrders0000001', CODE, { jsCode: '' }, {
+    ...wf([node('Call', CODE, { jsCode: '' }, {
       id: 'DefOrders0000001', webhookId: 'DefBilling000002',
       credentials: { httpHeaderAuth: { id: 'DefAlerts0000003', name: '{{n8c:workflow:orders}}' } },
     })]),
-    connections: { 'Call DefOrders0000001': { main: [[{ node: 'DefBilling000002', type: 'main', index: 0 }]] } },
     meta: { n8cLocalId: 'DefOrders0000001', templateId: '{{n8c:workflow:orders}}' },
   };
   const r = resolveRefs(body, STAGING);
   assert.deepEqual(r.body, body);
   assert.deepEqual([r.uses, r.problems], [[], []]);
+});
+
+test('resolveRefs: the n8n API node is never touched in its tool form either', () => {
+  const api = node('Other n8n tool', 'n8n-nodes-base.n8nTool', { workflowId: { __rl: true, mode: 'id', value: 'DefOrders0000001' }, note: '{{n8c:workflow:orders}}' });
+  const r = resolveRefs(wf([api]), STAGING);
+  assert.deepEqual(r.body.nodes[0], api);
+  assert.deepEqual([r.uses, r.problems], [[], []]);
+});
+
+test('resolveRefs: a node name is ordinary text, and its connections, pin data and expressions follow it', () => {
+  const body = {
+    ...wf([
+      node('Start', 'n8n-nodes-base.manualTrigger', {}),
+      node('Call DefOrders0000001', CODE, { jsCode: 'return [];' }),
+      node('Use', 'n8n-nodes-base.set', { value: "={{ $('Call DefOrders0000001').item.json.x }}" }),
+    ]),
+    connections: {
+      Start: { main: [[{ node: 'Call DefOrders0000001', type: 'main', index: 0 }]] },
+      'Call DefOrders0000001': { main: [[{ node: 'Use', type: 'main', index: 0 }], null] },
+    },
+    pinData: { 'Call DefOrders0000001': [{ json: { x: 1 } }] },
+  };
+  const r = resolveRefs(body, STAGING);
+  assert.deepEqual(r.body.nodes.map((n: any) => n.name), ['Start', 'Call StgOrders0000001', 'Use']);
+  assert.equal(r.body.nodes[2].parameters.value, "={{ $('Call StgOrders0000001').item.json.x }}");
+  assert.deepEqual(r.body.connections, {
+    Start: { main: [[{ node: 'Call StgOrders0000001', type: 'main', index: 0 }]] },
+    'Call StgOrders0000001': { main: [[{ node: 'Use', type: 'main', index: 0 }], null] },
+  });
+  assert.deepEqual(r.body.pinData, { 'Call StgOrders0000001': [{ json: { x: 1 } }] });
+  // uses and problems name the node as the files do.
+  assert.deepEqual(r.uses.map((u) => [u.path, u.node]), [
+    ['nodes[1].name', 'Call DefOrders0000001'],
+    ['nodes[2].parameters.value', 'Use'],
+  ]);
+  assert.deepEqual(resolveRefs(body, DEFAULT).body, body);
 });
 
 test('resolveRefs: a body that is plain text is ordinary text', () => {
@@ -522,9 +559,8 @@ test('toTokens: the n8n API node, identities and meta are never touched', () => 
   const body = {
     ...wf([
       node('Other n8n', 'n8n-nodes-base.n8n', { workflowId: { __rl: true, mode: 'id', value: 'DefOrders0000001' } }),
-      node('Call DefOrders0000001', CODE, { jsCode: '' }, { id: 'DefOrders0000001', webhookId: 'DefBilling000002', credentials: { a: { id: 'DefAlerts0000003', name: 'x' } } }),
+      node('Call', CODE, { jsCode: '' }, { id: 'DefOrders0000001', webhookId: 'DefBilling000002', credentials: { a: { id: 'DefAlerts0000003', name: 'x' } } }),
     ]),
-    connections: { 'Call DefOrders0000001': { main: [[]] } },
     meta: { n8cLocalId: 'orders', templateId: 'DefOrders0000001' },
   };
   assert.deepEqual(toTokens(body, FROM_DEFAULT), body);
@@ -553,7 +589,9 @@ const pulledBody = (ids: Record<string, string>) => ({
     node('Route', CODE, { jsCode: `const r = { a: '${ids.orders}', b: "${ids.billing}" }; // ${ids.alerts}x` }),
     node('Pick', 'n8n-nodes-base.set', { value: `={{ $json.x === '${ids.alerts}' }}` }),
     node('Unknown', EXEC, { workflowId: { __rl: true, mode: 'id', value: '={{ $json.id }}' } }),
+    node(`Run ${ids.orders}`, CODE, { jsCode: `$('Run ${ids.orders}')` }, { id: 'node-run' }),
   ], { errorWorkflow: ids.alerts, callerIds: `${ids.orders}, ${ids.billing}` }),
+  connections: { Route: { main: [[{ node: `Run ${ids.orders}`, type: 'main', index: 0 }]] } },
   meta: { n8cLocalId: 'caller' },
 });
 
@@ -585,4 +623,12 @@ test('resolveRefs: a "__proto__" key in user data stays an ordinary key', () => 
   const r = resolveRefs(body, STAGING);
   assert.ok(Object.hasOwn(r.body.pinData, '__proto__'));
   assert.equal(JSON.stringify(r.body), '{"name":"x","nodes":[],"pinData":{"__proto__":{"target":"StgOrders0000001"}}}');
+});
+
+test('resolveRefs: "__proto__" keys anywhere in the body survive, so an existing tree comes out the same', () => {
+  const text = '{"__proto__":{"a":1},"name":"x","nodes":[{"__proto__":{"b":2},"name":"Call","type":"n8n-nodes-base.executeWorkflow",'
+    + '"parameters":{"__proto__":{"c":3},"workflowId":{"__proto__":{"d":4},"__rl":true,"mode":"list","value":"Old0000000000001"}}}],'
+    + '"connections":{"__proto__":{"main":[]}},"settings":{"__proto__":{"e":5},"errorWorkflow":"Old0000000000002"}}';
+  const r = resolveRefs(JSON.parse(text), envOpts({}, true, {}));
+  assert.equal(JSON.stringify(r.body), text);
 });

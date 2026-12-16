@@ -20,16 +20,13 @@ export interface RefOptions {
 const EXECUTE_WORKFLOW = 'n8n-nodes-base.executeWorkflow';
 // Nodes whose parameters.workflowId names a workflow of the same n8n.
 const WORKFLOW_ID_NODES = new Set([EXECUTE_WORKFLOW, '@n8n/n8n-nodes-langchain.toolWorkflow', '@n8n/n8n-nodes-langchain.retrieverWorkflow']);
-// The n8n API node talks to whichever n8n its credential points to, so an ID in
-// it may belong to another instance entirely: never rewrite it.
-const N8N_API_NODE = 'n8n-nodes-base.n8n';
+// The n8n API node (and its AI tool form) talks to whichever n8n its credential
+// points to, so an ID in it may belong to another instance entirely: never
+// rewrite it.
+const N8N_API_NODES = new Set(['n8n-nodes-base.n8n', 'n8n-nodes-base.n8nTool']);
 // Node keys that are identities, not references: n8n's own node id and webhook
-// path, credential bindings (another piece maps those), and the node name, which
-// connections and expressions refer to by its exact text.
-const FIXED_NODE_KEYS = new Set(['id', 'name', 'webhookId', 'credentials']);
-// Workflow keys left as they are: meta is n8n's bookkeeping; connections are
-// keyed by node names, which stay as written.
-const FIXED_WORKFLOW_KEYS = new Set(['meta', 'connections']);
+// path, and credential bindings (another piece maps those).
+const FIXED_NODE_KEYS = new Set(['id', 'webhookId', 'credentials']);
 // n8n's "no error workflow" setting value.
 const NO_ERROR_WORKFLOW = 'DEFAULT';
 
@@ -218,28 +215,34 @@ const isIdValue = (v: unknown): v is string | number =>
 
 function walkBody<T>(body: T, v: Visitor): T {
   if (!isRecord(body)) return walk(body, '', undefined, v) as T;
-  const out: Record<string, unknown> = {};
-  for (const [k, x] of Object.entries(body)) {
-    if (FIXED_WORKFLOW_KEYS.has(k)) out[k] = structuredClone(x);
-    else if (k === 'nodes' && Array.isArray(x)) out[k] = x.map((n, i) => walkNode(n, `nodes[${i}]`, v));
-    else if (k === 'settings' && isRecord(x)) out[k] = walkSettings(x, v);
-    else out[k] = walk(x, k, undefined, v);
-  }
-  return out as T;
+  // Nodes first: a node name is ordinary text, and where it changes, the
+  // connections and pin data that name the node change with it (expressions
+  // naming it are ordinary text, so they change the same way).
+  const renamed = new Map<string, string>();
+  const nodes = Array.isArray(body.nodes) ? body.nodes.map((n, i) => walkNode(n, `nodes[${i}]`, v, renamed)) : undefined;
+  // fromEntries, here and below, defines own keys: a "__proto__" key stays a key
+  // (assigning out[k] would set the prototype instead).
+  return Object.fromEntries(Object.entries(body).map(([k, x]) => {
+    if (k === 'meta') return [k, structuredClone(x)];
+    if (k === 'nodes' && nodes) return [k, nodes];
+    if (k === 'connections') return [k, renameConnections(x, renamed)];
+    if (k === 'settings' && isRecord(x)) return [k, walkSettings(x, v)];
+    if (k === 'pinData' && isRecord(x)) return [k, renameKeys(walk(x, k, undefined, v) as Record<string, unknown>, renamed)];
+    return [k, walk(x, k, undefined, v)];
+  })) as T;
 }
 
 // Ordinary values: every string is text.
 function walk(value: unknown, path: string, node: string | undefined, v: Visitor): unknown {
   if (typeof value === 'string') return v.text(value, { path, node, blocks: false });
   if (Array.isArray(value)) return value.map((x, i) => walk(x, `${path}[${i}]`, node, v));
-  // fromEntries defines own keys, so user data holding a "__proto__" key keeps it
-  // (assigning out[k] would set the prototype instead).
   if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([k, x]) => [k, walk(x, childPath(path, k), node, v)]));
   return value;
 }
 
-function walkNode(n: unknown, path: string, v: Visitor): unknown {
-  if (!isRecord(n) || n.type === N8N_API_NODE) return structuredClone(n);
+// Uses and problems name the node as the files do, even when its name changes.
+function walkNode(n: unknown, path: string, v: Visitor, renamed: Map<string, string>): unknown {
+  if (!isRecord(n) || N8N_API_NODES.has(n.type as string)) return structuredClone(n);
   const name = typeof n.name === 'string' ? n.name : undefined;
   const type = n.type as string;
   const params = isRecord(n.parameters) ? n.parameters : undefined;
@@ -250,31 +253,42 @@ function walkNode(n: unknown, path: string, v: Visitor): unknown {
   // n8n checks, when publishing, that a sub-workflow an enabled Execute Workflow
   // node calls by fixed ID is published.
   const blocks = type === EXECUTE_WORKFLOW && n.disabled !== true;
-  const out: Record<string, unknown> = {};
-  for (const [k, x] of Object.entries(n)) {
+  const out = Object.fromEntries(Object.entries(n).map(([k, x]) => {
     const p = childPath(path, k);
-    if (FIXED_NODE_KEYS.has(k)) out[k] = structuredClone(x);
-    else if (k === 'parameters' && hasIdField) {
-      const po: Record<string, unknown> = {};
-      for (const [pk, px] of Object.entries(params!)) {
+    if (FIXED_NODE_KEYS.has(k)) return [k, structuredClone(x)];
+    if (k === 'parameters' && hasIdField) {
+      return [k, Object.fromEntries(Object.entries(params!).map(([pk, px]) => {
         const pp = childPath(p, pk);
-        po[pk] = pk === 'workflowId' ? idField(px, { path: pp, node: name, blocks }, v) : walk(px, pp, name, v);
-      }
-      out[k] = po;
-    } else out[k] = walk(x, p, name, v);
-  }
+        return [pk, pk === 'workflowId' ? idField(px, { path: pp, node: name, blocks }, v) : walk(px, pp, name, v)];
+      }))];
+    }
+    return [k, walk(x, p, name, v)];
+  }));
+  if (name !== undefined && out.name !== name) renamed.set(name, out.name as string);
   return out;
 }
 
+// connections: { [source node name]: { [type]: [[{ node: target name, type, index }]] } }
+function renameConnections(c: unknown, renamed: Map<string, string>): unknown {
+  if (!isRecord(c)) return structuredClone(c);
+  const targets = (x: unknown): unknown => {
+    if (Array.isArray(x)) return x.map(targets);
+    if (!isRecord(x)) return x;
+    return Object.fromEntries(Object.entries(x).map(([k, y]) => [k, k === 'node' && typeof y === 'string' ? renamed.get(y) ?? y : targets(y)]));
+  };
+  return renameKeys(Object.fromEntries(Object.entries(c).map(([k, x]) => [k, targets(x)])), renamed);
+}
+
+const renameKeys = (o: Record<string, unknown>, renamed: Map<string, string>): Record<string, unknown> =>
+  Object.fromEntries(Object.entries(o).map(([k, x]) => [renamed.get(k) ?? k, x]));
+
 function walkSettings(s: Record<string, unknown>, v: Visitor): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, x] of Object.entries(s)) {
+  return Object.fromEntries(Object.entries(s).map(([k, x]) => {
     const at: Site = { path: childPath('settings', k), blocks: false };
-    if (k === 'errorWorkflow' && x !== NO_ERROR_WORKFLOW) out[k] = idField(x, at, v);
-    else if (k === 'callerIds' && isIdValue(x)) out[k] = keep(x, idList(String(x), at, v));
-    else out[k] = walk(x, at.path, undefined, v);
-  }
-  return out;
+    if (k === 'errorWorkflow' && x !== NO_ERROR_WORKFLOW) return [k, idField(x, at, v)];
+    if (k === 'callerIds' && isIdValue(x)) return [k, keep(x, idList(String(x), at, v))];
+    return [k, walk(x, at.path, undefined, v)];
+  }));
 }
 
 // A string or a resource locator { __rl, mode, value, cachedResultName, cachedResultUrl }.
@@ -282,15 +296,13 @@ function idField(x: unknown, at: Site, v: Visitor): unknown {
   if (isIdValue(x)) return keep(x, v.id(String(x), at).value);
   if (isRecord(x) && isIdValue(x.value)) {
     const r = v.id(String(x.value), { ...at, path: childPath(at.path, 'value') });
-    const out: Record<string, unknown> = {};
-    for (const [k, y] of Object.entries(x)) {
-      if (k === 'value') out[k] = keep(y, r.value);
+    return Object.fromEntries(Object.entries(x).flatMap(([k, y]) => {
+      if (k === 'value') return [[k, keep(y, r.value)]];
       // The cache only echoes the value, so it is not a reference of its own:
       // kept as written, or dropped where it would show another environment.
-      else if (k === 'cachedResultName' || k === 'cachedResultUrl') { if (!r.dropCache) out[k] = y; }
-      else out[k] = walk(y, childPath(at.path, k), at.node, v);
-    }
-    return out;
+      if (k === 'cachedResultName' || k === 'cachedResultUrl') return r.dropCache ? [] : [[k, y]];
+      return [[k, walk(y, childPath(at.path, k), at.node, v)]];
+    }));
   }
   return walk(x, at.path, at.node, v);
 }
