@@ -223,6 +223,20 @@ test('n8nHost is N8N_BASE\'s host and port, without credentials or path', async 
   assert.equal((await ctxOf()).ctx.n8nHost, undefined);
 });
 
+test('n8nHost: none when an @ follows the host part, which may then be part of a password', async () => {
+  config({});
+  // An unencoded / or \\ in a password ends the host part early: what a URL parser
+  // reads as the host is then the start of the user part.
+  for (const base of ['https://someone/pass@n8n.example.com', 'https://someone\\pass@n8n.example.com',
+    'https://n8n.example.com/path@x', 'https://n8n.example.com?team=a@b', 'https://n8n.example.com#a@b']) {
+    process.env.N8N_BASE = base;
+    assert.equal((await ctxOf()).ctx.n8nHost, undefined, base);
+  }
+  process.env.N8N_BASE = 'https://a@b:c@n8n.example.com/x';
+  assert.equal((await ctxOf()).ctx.n8nHost, 'n8n.example.com', 'every @ before the host part is the user part');
+  delete process.env.N8N_BASE;
+});
+
 test('databaseId is a short hash that tells sqlite files apart without naming them', async () => {
   config({});
   const a = (await ctxOf()).ctx.databaseId!;

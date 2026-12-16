@@ -77,9 +77,15 @@ export function registerConnectionSecrets(vars: Record<string, string | undefine
 }
 
 // N8N_BASE's host and port: what a state file or a message may show of the server.
+// None when an @ follows the host part: an unencoded / or \\ in a password ends the
+// host part early, and what the parser then took for the host is part of the password.
 function hostOf(base: string | undefined): string | undefined {
   if (!base) return undefined;
-  try { return new URL(base).host || undefined; } catch { return undefined; }
+  try {
+    const url = new URL(base);
+    if ((url.pathname + url.search + url.hash).includes('@')) return undefined;
+    return url.host || undefined;
+  } catch { return undefined; }
 }
 
 // A short sha256 that lets a state file recognise its database without revealing
