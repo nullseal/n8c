@@ -197,6 +197,45 @@ test('loadOverlay: an undefined value is an error naming its path', async () => 
   }
 });
 
+// JSON drops or changes these, so the value sent would not be the one written.
+test('loadOverlay: a value JSON cannot carry is an error naming its path', async () => {
+  const cases: [string, RegExp][] = [
+    ["() => ({ settings: { timezone: () => 'UTC' } })", /settings\.timezone is a function, which JSON cannot carry — call it, or give its value$/],
+    ["() => ({ credentials: { db: { data: { uri: Promise.resolve('x') } } } })", /credentials\.db\.data\.uri is a promise — an `await` is probably missing$/],
+    ["() => ({ replace: { a: Symbol('s') } })", /replace\.a is a symbol, which JSON cannot carry — give a string$/],
+    ['() => ({ nodes: { w: { A: { parameters: { n: 10n } } } } })', /nodes\.w\.A\.parameters\.n is a bigint, which JSON cannot carry — give a number or a string$/],
+    ['() => ({ nodes: { w: { A: { parameters: { n: NaN } } } } })', /parameters\.n is NaN or Infinity, which JSON sends as null — give a finite number, or null to remove the key$/],
+    ['() => ({ nodes: { w: { A: { parameters: { n: [1, -Infinity] } } } } })', /parameters\.n\[1\] is NaN or Infinity/],
+    ["() => ({ nodes: { w: { A: { parameters: { url: new URL('https://api.example.com') } } } } })",
+      /parameters\.url is an instance of URL, which JSON would not send as it is — give a string or a plain object \(String\(value\) for a URL, value\.toISOString\(\) for a Date\)$/],
+    ['() => ({ credentials: { db: { data: { since: new Date(0) } } } })', /credentials\.db\.data\.since is an instance of Date, which/],
+    ['() => ({ credentials: { db: { data: new Map() } } })', /credentials\.db\.data is an instance of Map, which/],
+    ['() => ({ credentials: { db: { data: Object.create({}) } } })', /credentials\.db\.data is an object that is not plain, which/],
+    ['() => ({ credentials: { db: { data: Object.create(Object.create(null)) } } })', /credentials\.db\.data is an object that is not plain, which/],
+    ['() => ({ active: { w: false }, bogus: 1n })', /bogus is a bigint/],
+  ];
+  for (const [fn, re] of cases) {
+    await withOverlay(`export default ${fn};\n`, async (cwd) => {
+      await assert.rejects(loadOverlay(cwd, ctx()), (e: Error) => {
+        assert.match(e.message, /^n8c\.overlay\.prod\.ts: /);
+        assert.match(e.message, re);
+        return true;
+      });
+    });
+  }
+  await withOverlay('export default new Map();\n', async (cwd) => {
+    await assert.rejects(loadOverlay(cwd, ctx()), /default export must be an object \(or a function returning one\), got an instance of Map$/);
+  });
+  await withOverlay('export default { nodes: Object.create(null) };\n', async (cwd) => {
+    assert.deepEqual({ ...(await loadOverlay(cwd, ctx())) }, { nodes: Object.create(null) }, 'an object without a prototype is plain');
+  });
+});
+
+test('applyOverlay: an overlay that did not come from loadOverlay may not hold values JSON cannot carry', () => {
+  assert.throws(() => applyOverlay('workflows', 'wf-1', workflow(), { nodes: { 'wf-1': { 'Call API': { parameters: { at: new Date(0) } } } } }),
+    /^Error: overlay: nodes\["wf-1"\]\["Call API"\]\.parameters\.at is an instance of Date/);
+});
+
 test('loadOverlay: each key must have its documented shape', async () => {
   const cases: [string, RegExp][] = [
     ["{ exclude: 'w1' }", /exclude must be an array of localIds, got string/],
@@ -205,6 +244,7 @@ test('loadOverlay: each key must have its documented shape', async () => {
     ['{ active: [] }', /active must be an object, got an array/],
     ['{ settings: null }', /settings must be an object, got null/],
     ['{ replace: { old: 1 } }', /replace\.old must be a string, got number/],
+    ['{ replace: { old: {} } }', /replace\.old must be a string, got an object/],
     ['{ settings: { availableInMcp: false } }', /settings: unknown key "availableInMcp" — did you mean "availableInMCP"\?/],
     ["{ settings: { label: 'prod' } }", /settings: unknown key "label" — did you mean "timezone"\?/],
     ["{ replace: { '': 'x' } }", /replace has an empty key/],
@@ -656,6 +696,30 @@ test('applyOverlay: replace runs last, over what the other rules put in', () => 
   assert.deepEqual(cred, { name: 'new.example.com', type: 'mongoDb', data: { uri: 'mongodb://new.example.com' } });
 });
 
+// What n8n gets is the body as JSON, so replace must see a URL or a Date as the
+// text JSON.stringify makes of it.
+test('applyOverlay: a body value with toJSON becomes what would be sent, before patching', () => {
+  const body = workflow();
+  const p0 = body.nodes[0].parameters;
+  p0.url = new URL('http://old.example.com:6333/v1');
+  p0.since = new Date(0);
+  p0.custom = { toJSON: (key: string) => `key=${key} old.example.com` };
+  p0.list = [{ toJSON: (key: string) => `item ${key}` }];
+  p0.nested = { toJSON: () => ({ at: new Date(0), url: 'old.example.com' }) };
+  const r = applyOverlay('workflows', 'wf-1', body, { replace: { 'old.example.com': 'new.example.com' } });
+  const p = node(r.body, 'Call API').parameters;
+  assert.equal(p.url, 'http://new.example.com:6333/v1');
+  assert.equal(p.since, '1970-01-01T00:00:00.000Z');
+  assert.equal(p.custom, 'key=custom new.example.com');
+  assert.deepEqual(p.list, ['item 0']);
+  assert.deepEqual(p.nested, { at: '1970-01-01T00:00:00.000Z', url: 'new.example.com' });
+  assert.ok(p0.url instanceof URL, 'the input is not changed');
+  const same = applyOverlay('workflows', 'wf-1', body, {});
+  assert.equal(same.touched, false, 'the same JSON is not a change');
+  assert.equal(node(same.body, 'Call API').parameters.since, '1970-01-01T00:00:00.000Z');
+  assert.equal(applyOverlay('workflows', 'wf-1', body, undefined).body, body, 'no overlay: the body as given');
+});
+
 test('applyOverlay: a body that is not an object only gets replace', () => {
   assert.deepEqual(applyOverlay('prompts', 'p', 'old text', { replace: { old: 'new' }, settings: { timezone: 'UTC' } }), { body: 'new text', replaced: ['old'], touched: true, added: [] });
   assert.deepEqual(applyOverlay('workflows', 'wf-1', ['old'], { replace: { old: 'new' }, active: { 'wf-1': false } }).body, ['new']);
@@ -902,6 +966,13 @@ test('findForbidden: a node without a name, a body that is a string, and other v
   assert.deepEqual(findForbidden({ n: 1, b: true, z: null, d: undefined }, ['1', 'true', 'null']), []);
   assert.deepEqual(findForbidden({ list: { nodes: [{ name: 'Nested', u: 'old.example.com' }] } }, ['old.example.com']),
     [{ text: 'old.example.com', path: 'list.nodes[0].u' }], 'only the body\'s own nodes name a node');
+});
+
+test('findForbidden: a value with toJSON is searched as what would be sent', () => {
+  assert.deepEqual(findForbidden({ url: new URL('http://old.example.com/x'), at: [new Date(0)] }, ['old.example.com', '1970']), [
+    { text: 'old.example.com', path: 'url' },
+    { text: '1970', path: 'at[0]' },
+  ]);
 });
 
 test('findForbidden: does not change the body', () => {

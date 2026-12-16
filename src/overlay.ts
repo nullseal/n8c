@@ -116,10 +116,19 @@ function isPlainObject(v: unknown): v is Record<string, any> {
   return proto === Object.prototype || proto === null;
 }
 
+// What an object that is not plain is: its class, when it has one other than Object.
+function instance(v: object): string {
+  const name: unknown = (v as any).constructor?.name;
+  return name && name !== 'Object' ? `an instance of ${name}` : 'an object that is not plain';
+}
+
 // What a value is, for an error message. Never the value itself: it may come
 // from a variable, and variables hold secrets.
 function typeOf(v: unknown): string {
-  return v === null ? 'null' : Array.isArray(v) ? 'an array' : typeof v;
+  if (v === null) return 'null';
+  if (Array.isArray(v)) return 'an array';
+  if (isPlainObject(v)) return 'an object';
+  return typeof v === 'object' ? instance(v) : typeof v;
 }
 
 // A readable path: settings.callerPolicy, nodes["wf-1"]["Call API"].parameters.url, exclude[1].
@@ -165,16 +174,35 @@ function nearest(name: string, candidates: readonly string[]): string | undefine
   return best;
 }
 
-// The first undefined value by path (a sparse array's hole counts too), or the
-// first key "undefined": what `{ [vars.optional('X')]: … }` makes of a missing variable.
-function findUndefined(v: unknown, path: Seg[]): { path: Seg[]; key: boolean } | undefined {
-  if (v === undefined) return { path, key: false };
-  if (isPlainObject(v) && Object.hasOwn(v, 'undefined')) return { path, key: true };
-  const entries: [Seg, unknown][] = Array.isArray(v) ? Array.from(v, (x, i) => [i, x])
-    : isPlainObject(v) ? Object.entries(v) : [];
-  for (const [k, x] of entries) {
-    const hole = findUndefined(x, [...path, k]);
-    if (hole) return hole;
+// The first value JSON cannot carry, by path: JSON would drop it, change it or
+// throw, so what is sent would not be what was written. That is undefined (a
+// sparse array's hole too) and a key "undefined", both what a variable that is
+// not set makes (`{ [vars.optional('X')]: … }`); a function; a promise, from a
+// forgotten await; a symbol, a bigint, NaN or Infinity; and an object that is not
+// plain, such as a URL, a Date or a Map.
+function findBad(v: unknown, path: Seg[]): { path: Seg[]; problem: string } | undefined {
+  const bad = (problem: string) => ({ path, problem });
+  if (v === undefined) return bad(UNDEFINED);
+  if (typeof v === 'function') return bad('is a function, which JSON cannot carry — call it, or give its value');
+  if (typeof v === 'symbol') return bad('is a symbol, which JSON cannot carry — give a string');
+  if (typeof v === 'bigint') return bad('is a bigint, which JSON cannot carry — give a number or a string');
+  if (typeof v === 'number' && !Number.isFinite(v)) return bad('is NaN or Infinity, which JSON sends as null — give a finite number, or null to remove the key');
+  if (v === null || typeof v !== 'object') return undefined;
+  if (typeof (v as any).then === 'function') return bad('is a promise — an `await` is probably missing');
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) {
+      const found = findBad(v[i], [...path, i]);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  if (!isPlainObject(v)) {
+    return bad(`is ${instance(v)}, which JSON would not send as it is — give a string or a plain object (String(value) for a URL, value.toISOString() for a Date)`);
+  }
+  if (Object.hasOwn(v, 'undefined')) return bad('has a key "undefined" — usually a variable that is not set; give it a value');
+  for (const [k, x] of Object.entries(v)) {
+    const found = findBad(x, [...path, k]);
+    if (found) return found;
   }
   return undefined;
 }
@@ -207,9 +235,8 @@ function checkShape(value: unknown, file: string, hide: (key: string) => boolean
   const o = value as Record<string, any>;
   // Before the shape: `settings: vars.optional('X')` should read as the missing
   // variable it is, not as "settings must be an object".
-  const hole = findUndefined(o, []);
-  if (hole?.key) fail(`${hole.path.length ? where(hole.path) : 'the overlay'} has a key "undefined" — usually a variable that is not set; give it a value`);
-  if (hole) fail(`${where(hole.path)} ${UNDEFINED}`);
+  const found = findBad(o, []);
+  if (found) fail(`${found.path.length ? where(found.path) : 'the overlay'} ${found.problem}`);
   known(o, [], KEYS);
 
   if ('exclude' in o) strings(o.exclude, ['exclude'], 'an array of localIds', null);
@@ -278,11 +305,20 @@ function put(o: Record<string, any>, key: string, v: unknown): void {
   Object.defineProperty(o, key, { value: v, writable: true, enumerable: true, configurable: true });
 }
 
-function clone<T>(v: T): T {
-  if (Array.isArray(v)) return v.map((x) => clone(x)) as T;
-  if (!isPlainObject(v)) return v;
-  const out = Object.create(Object.getPrototypeOf(v));
-  for (const [k, x] of Object.entries(v)) put(out, k, clone(x));
+// What JSON.stringify sends for a value: the result of its toJSON method, called
+// once with the value's key, when it has one; a URL becomes its href, a Date its ISO text.
+function sent(v: unknown, key: string): unknown {
+  return v !== null && typeof v === 'object' && typeof (v as any).toJSON === 'function' ? (v as any).toJSON(key) : v;
+}
+
+// A deep copy. With `json`, each value is first turned into what would be sent,
+// so replace and findForbidden see a URL's text and not an object.
+function clone<T>(v: T, json = false, key = ''): T {
+  const x: any = json ? sent(v, key) : v;
+  if (Array.isArray(x)) return x.map((y, i) => clone(y, json, String(i))) as T;
+  if (!isPlainObject(x)) return x;
+  const out = Object.create(Object.getPrototypeOf(x));
+  for (const [k, y] of Object.entries(x)) put(out, k, clone(y, json, k));
   return out;
 }
 
@@ -415,7 +451,10 @@ export function applyOverlay(kind: string, localId: string, body: unknown, overl
   const hide = hider(values);
   const added: Seg[][] = [];
   const fail = (path: Seg[], msg: string): never => { throw new Error(`${file}: ${at(path, hide)}: ${msg}`); };
-  let out: any = clone(body);
+  // The body as JSON would send it, so a value with toJSON (a URL, a Date) is text
+  // that replace can change; only with an overlay, so without one nothing changes.
+  const before = clone(body, true);
+  let out: any = clone(before);
   if (kind === 'workflows' && isPlainObject(out)) {
     patchNodes(out, localId, own(overlay.nodes, localId), { fail, added });
     if (overlay.settings) put(out, 'settings', mergePatch(own(out, 'settings'), overlay.settings, ['settings'], { fail, added: null }));
@@ -430,7 +469,7 @@ export function applyOverlay(kind: string, localId: string, body: unknown, overl
   const matched = new Set<string>();
   if (overlay.replace) out = replaceAll(out, kind, overlay.replace, matched);
   const replaced = Object.keys(overlay.replace ?? {}).filter((k) => matched.has(k));
-  return { body: out, replaced, touched: !isDeepStrictEqual(body, out), added: added.map((p) => at(p, hide)) };
+  return { body: out, replaced, touched: !isDeepStrictEqual(before, out), added: added.map((p) => at(p, hide)) };
 }
 
 // ---- check ---------------------------------------------------------------------
@@ -552,7 +591,8 @@ export function findForbidden(body: unknown, forbid: string[]): ForbiddenHit[] {
     const where = at(path, (seg) => holds(seg).length > 0) || '(body)';
     for (const text of found) hits.push(node === undefined ? { text, path: where } : { text, path: where, node });
   };
-  const walk = (v: unknown, path: Seg[], node: string | undefined): void => {
+  const walk = (value: unknown, path: Seg[], node: string | undefined): void => {
+    const v = sent(value, String(path.at(-1) ?? ''));
     if (typeof v === 'string') report(v, path, node);
     else if (Array.isArray(v)) {
       // Only the body's own nodes name a node, and only by a name without the text.
