@@ -481,17 +481,21 @@ test('resolveRefs: a listed ID or token inside an expression is mapped', () => {
 
 test('resolveRefs: an expression in an ID field is ordinary text, so only listed IDs and tokens change', () => {
   const expr = "={{ $json.vip ? 'DefBilling000002' : $json.other ? 'Unlisted00000099' : '{{n8c:workflow:orders}}' }}";
-  const r = resolveRefs(wf([exec('Dynamic', expr), exec('Dynamic locator', { __rl: true, mode: 'id', value: expr, cachedResultName: 'DefOrders0000001' })]), STAGING);
+  const dynamic = { __rl: true, mode: 'id', value: expr, cachedResultName: 'DefOrders0000001', cachedResultUrl: '/workflow/DefOrders0000001' };
+  const r = resolveRefs(wf([exec('Dynamic', expr), exec('Dynamic locator', dynamic)]), STAGING);
   const mapped = "={{ $json.vip ? 'StgBilling000002' : $json.other ? 'Unlisted00000099' : 'StgOrders0000001' }}";
   assert.equal(r.body.nodes[0].parameters.workflowId, mapped);
-  assert.deepEqual(r.body.nodes[1].parameters.workflowId, { __rl: true, mode: 'id', value: mapped, cachedResultName: 'StgOrders0000001' });
+  // Outside the default environment a locator loses its cached fields, whatever its value.
+  assert.deepEqual(r.body.nodes[1].parameters.workflowId, { __rl: true, mode: 'id', value: mapped });
   assert.ok(r.uses.every((u) => !u.blocksPublish));
   assert.deepEqual(r.uses.map((u) => u.path), [
     'nodes[0].parameters.workflowId', 'nodes[0].parameters.workflowId',
     'nodes[1].parameters.workflowId.value', 'nodes[1].parameters.workflowId.value',
-    'nodes[1].parameters.workflowId.cachedResultName',
   ]);
   assert.deepEqual(r.problems, []);
+  // The default environment keeps them, as ordinary text.
+  const dflt = resolveRefs(wf([exec('Dynamic locator', dynamic)]), DEFAULT);
+  assert.deepEqual(dflt.body.nodes[0].parameters.workflowId, { ...dynamic, value: expr.replace('{{n8c:workflow:orders}}', 'DefOrders0000001') });
 });
 
 test('resolveRefs: a prompt, a URL and the workflow description are ordinary text too', () => {
@@ -753,7 +757,6 @@ test('toTokens: ID fields in both shapes become tokens, and a converted locator 
     node('Tool', TOOL, { workflowId: locator('Unknown000000099') }),
     node('Retriever', RETRIEVER, { workflowId: '12' }),
     exec('Already', '{{n8c:workflow:alerts}}'),
-    exec('Numeric', 12),
   ], { errorWorkflow: 'DefAlerts0000003', callerIds: 'DefOrders0000001,  12 ,Unknown000000099' });
   const t = toTokens(body, FROM_DEFAULT);
   assert.deepEqual(t.nodes.map((n: any) => n.parameters.workflowId), [
@@ -762,7 +765,6 @@ test('toTokens: ID fields in both shapes become tokens, and a converted locator 
     locator('Unknown000000099'),
     '{{n8c:workflow:legacy}}',
     '{{n8c:workflow:alerts}}',
-    '{{n8c:workflow:legacy}}',
   ]);
   assert.deepEqual(t.settings, { errorWorkflow: '{{n8c:workflow:alerts}}', callerIds: '{{n8c:workflow:orders}},  {{n8c:workflow:legacy}} ,Unknown000000099' });
   assert.equal(toTokens(wf([], { errorWorkflow: 'DEFAULT' }), FROM_DEFAULT).settings.errorWorkflow, 'DEFAULT');
@@ -852,6 +854,25 @@ test('toTokens then resolveRefs gives back another environment\'s body, apart fr
   const r = resolveRefs(toTokens(body, FROM_STAGING), STAGING);
   assert.deepEqual(r.body, withoutCache(body));
   assert.deepEqual([r.pending, r.problems], [[], []]);
+});
+
+test('toTokens then resolveRefs keeps a numeric ID a number in the default environment', () => {
+  const body = wf([exec('Numeric', 12), exec('Numeric locator', { __rl: true, mode: 'id', value: 12 })], { errorWorkflow: 12, callerIds: 12 });
+  const tokens = toTokens(body, FROM_DEFAULT);
+  assert.deepEqual(tokens, body);
+  assert.deepEqual(resolveRefs(tokens, DEFAULT).body, body);
+  // Elsewhere a listed numeric ID still maps.
+  const staging = resolveRefs(tokens, STAGING).body;
+  assert.deepEqual([staging.nodes[0].parameters.workflowId, staging.nodes[1].parameters.workflowId.value, staging.settings.errorWorkflow, staging.settings.callerIds],
+    ['StgLegacy0000004', 'StgLegacy0000004', 'StgLegacy0000004', 'StgLegacy0000004']);
+});
+
+test('resolveRefs: in the default environment a listed ID in text whose workflow is gone stays, with no problem', () => {
+  const listed = { ...LISTED, DefGone000000009: 'gone' };
+  const body = wf([node('Route', CODE, { jsCode: "go('DefGone000000009')" })]);
+  const r = resolveRefs(body, envOpts(DEFAULT_IDS, true, listed));
+  assert.deepEqual([r.body, r.problems, r.notices], [body, [], []]);
+  assert.deepEqual(r.uses.map((u) => u.localId), ['gone']);
 });
 
 test('resolveRefs: a listed ID with regular-expression characters matches only itself', () => {

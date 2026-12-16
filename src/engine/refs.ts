@@ -70,6 +70,8 @@ interface Visitor {
   // cachedResultUrl. drop: a callerIds entry to leave out.
   id(value: string | number, at: Site): { value: string; dropCache: boolean; drop?: true };
   text(value: string, at: Site): string;
+  // Every locator in an ID field loses its cached fields, whatever its value.
+  dropsCaches: boolean;
 }
 
 export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefUse[]; pending: string[]; problems: RefProblem[]; notices: RefNotice[] } {
@@ -110,6 +112,7 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
   const textRe = textPattern(textIds.length ? `${WORD_EDGE_BEFORE}(?:${textIds.map(escapeRegExp).join('|')})${WORD_EDGE_AFTER}` : undefined);
 
   const w = newWalk({
+    dropsCaches: !isDefault,
     id(raw, at) {
       const value = String(raw);
       const dropCache = !isDefault;
@@ -194,9 +197,12 @@ export function toTokens<T>(body: T, localIdOf: (n8nId: string) => string | unde
   };
   const textRe = textPattern(ANY_TEXT_ID);
   return walkBody(body, newWalk({
+    dropsCaches: false,
     id(raw) {
       const value = String(raw);
-      const token = TOKEN_START.test(value) ? undefined : tokenFor(value);
+      // A number stays a number, as the default environment sends it; elsewhere
+      // a listed one is still mapped.
+      const token = typeof raw !== 'string' || TOKEN_START.test(value) ? undefined : tokenFor(value);
       return token === undefined ? { value, dropCache: false } : { value: token, dropCache: true };
     },
     text: (value) => scanText(value, textRe, {
@@ -441,7 +447,7 @@ const renameKeys = (o: Record<string, unknown>, renamed: Map<string, string>, pr
 function walkSettings(s: Record<string, unknown>, path: string, w: Walk): Record<string, unknown> {
   return walkRecord(s, { path, blocks: false }, w, {
     errorWorkflow: (x, at) => (x === NO_ERROR_WORKFLOW ? x : idField(x, at, w)),
-    callerIds: (x, at) => (isIdValue(x) ? keep(x, idList(String(x), at, w)) : walk(x, at.path, undefined, w)),
+    callerIds: (x, at) => (isIdValue(x) ? keep(x, idList(x, at, w)) : walk(x, at.path, undefined, w)),
   });
 }
 
@@ -449,19 +455,19 @@ function walkSettings(s: Record<string, unknown>, path: string, w: Walk): Record
 function idField(x: unknown, at: Site, w: Walk): unknown {
   const direct = fixedId(x, at, w);
   if (direct) return direct.value;
-  if (isRecord(x)) {
-    const r = fixedId(x.value, { ...at, path: childPath(at.path, 'value') }, w);
-    if (r) {
-      return Object.fromEntries(Object.entries(x).flatMap(([k, y]) => {
-        if (k === 'value') return [[k, r.value]];
-        // The cache only echoes the value, so it is not a reference of its own:
-        // kept as written, or dropped where it would show another environment.
-        if (k === 'cachedResultName' || k === 'cachedResultUrl') return r.dropCache ? [] : [[k, y]];
-        return [[k, walk(y, childPath(at.path, k), at.node, w)]];
-      }));
+  if (!isRecord(x)) return walk(x, at.path, at.node, w);
+  const r = fixedId(x.value, { ...at, path: childPath(at.path, 'value') }, w);
+  return Object.fromEntries(Object.entries(x).flatMap(([k, y]) => {
+    if (k === 'value' && r) return [[k, r.value]];
+    // The cache echoes the value, and may show another environment's workflow:
+    // dropped there. With a fixed ID it is no reference of its own, so it stays
+    // as written; with an expression it is ordinary text.
+    if (k === 'cachedResultName' || k === 'cachedResultUrl') {
+      if (r ? r.dropCache : w.v.dropsCaches) return [];
+      if (r) return [[k, y]];
     }
-  }
-  return walk(x, at.path, at.node, w);
+    return [[k, walk(y, childPath(at.path, k), at.node, w)]];
+  }));
 }
 
 // An ID field's value mapped, or undefined when it names no fixed workflow.
@@ -481,12 +487,13 @@ function fixedId(x: unknown, at: Site, w: Walk): { value: unknown; dropCache: bo
 const constantId = (v: unknown): string | undefined =>
   (typeof v === 'string' && v.length > 1 && v.startsWith('=') && !v.includes('{{') ? v.slice(1) : undefined);
 
-// callerIds: "id1, id2,id3". Each entry is an ID field; the spacing around it stays.
-function idList(list: string, at: Site, w: Walk): string {
-  return list.split(',').flatMap((entry) => {
+// callerIds: "id1, id2,id3" (or one numeric ID). Each entry is an ID field;
+// the spacing around it stays.
+function idList(list: string | number, at: Site, w: Walk): string {
+  return String(list).split(',').flatMap((entry) => {
     const [, lead, core, trail] = /^(\s*)(.*?)(\s*)$/s.exec(entry)!;
     if (core === '') return [entry];
-    const r = w.v.id(core, { ...at, caller: true });
+    const r = w.v.id(typeof list === 'number' ? list : core, { ...at, caller: true });
     return r.drop ? [] : [lead + r.value + trail];
   }).join(',');
 }
