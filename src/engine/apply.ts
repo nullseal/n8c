@@ -135,7 +135,9 @@ const factsOf = new WeakMap<object, TreeFacts>();
 function readListedIds(root: string): Record<string, string> | undefined {
   const file = join(root, 'workflow-ids.json');
   if (!existsSync(file)) return undefined;
-  const ids: unknown = JSON.parse(readFileSync(file, 'utf8'));
+  const text = readFileSync(file, 'utf8');
+  let ids: unknown;
+  try { ids = JSON.parse(text); } catch { ids = undefined; } // not JSON: the same fix
   if (!ids || typeof ids !== 'object' || Array.isArray(ids) || Object.values(ids).some((v) => typeof v !== 'string')) {
     throw new Error(`${join(basename(root), 'workflow-ids.json')}: must map each of the default environment's n8n workflow IDs to a localId (a folder name under workflows/) — fix the file`);
   }

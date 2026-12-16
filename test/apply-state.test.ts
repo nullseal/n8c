@@ -131,7 +131,7 @@ async function setup(t: TestContext, config?: object) {
   fake = await startFake();
   const root = join(dir, 'n8c');
   if (config) writeFileSync(join(dir, 'n8c.config.json'), JSON.stringify(config));
-  put(root, 'credentials', 'c1', 'API', { name: 'API', type: 'httpHeaderAuth' });
+  put(root, 'credentials', 'c1', 'API', { name: 'API', type: 'httpHeaderAuth', data: { name: 'X-Api-Key', value: 'test-token' } });
   put(root, 'workflows', 'w1', 'Main', {
     name: 'Main', connections: {},
     nodes: [{ id: 'n1', name: 'Call', type: 'n8n-nodes-base.httpRequest', typeVersion: 4, position: [0, 0], parameters: {},
@@ -140,6 +140,7 @@ async function setup(t: TestContext, config?: object) {
   process.env.SQLITE_PATH = join(dir, 'n8c.sqlite');
   process.env.N8N_BASE = fake.base;
   process.env.N8N_API_KEY = 'test-key';
+  process.env.N8C_CREDENTIAL_ENCRYPTION_KEY = 'test-encryption-key'; // c1 has data, stored encrypted
   const built = await buildContext(dir, 'workflows');
   store = built.store;
   await store.init();

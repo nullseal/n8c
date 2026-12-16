@@ -80,14 +80,43 @@ export function renderChangedParts(r: { fields?: string[]; nodes?: { name: strin
   return parts.length ? '  (' + parts.join(', ') + ')' : '';
 }
 
-function printPlanSummary(state: { summary: any; resources: any[]; orphans?: any[]; ignored?: any[] }): void {
+// Under a changed workflow, which side each difference comes from: the files, or
+// n8n, each against the version last applied to this environment.
+export function renderPlanSplit(r: { split?: { baseline: true; files: string[]; n8n: string[] } | { baseline: false; changes: string[] } }): string {
+  const s = r.split;
+  if (!s) return '';
+  if ('changes' in s) return dim(`      no version was applied to this environment yet, so n8c cannot tell which side changed: ${s.changes.join(', ')}`);
+  const lines: string[] = [];
+  if (s.files.length) lines.push(dim(`      changes in your files: ${s.files.join(', ')}`));
+  if (s.n8n.length) lines.push(dim(`      changed on n8n: ${s.n8n.join(', ')}`));
+  return lines.join('\n');
+}
+
+// What the files no longer name that n8n keeps: an update merges into what n8n
+// has, so taking it out of the files changes nothing there. Not a change.
+export function renderPlanKept(resources: { kind: string; localId?: string; name: string; kept?: string[] }[]): string {
+  const rows = resources.filter((r) => r.kept?.length);
+  if (!rows.length) return '';
+  const lines = [notice('\n! the files no longer name these, and n8n keeps them on update:')];
+  for (const r of rows) lines.push(dim(`    ${KIND_TO_SINGULAR[r.kind] ?? r.kind}  ${renderResourceId(r)}${r.name}: ${r.kept!.join(', ')}`));
+  lines.push(dim('  give each a value in the files to change it on n8n.'));
+  return lines.join('\n');
+}
+
+// `split`: the plan command's own view — where each difference comes from, and what
+// n8n keeps.
+function printPlanSummary(state: { summary: any; resources: any[]; orphans?: any[]; ignored?: any[] }, opts: { split?: boolean } = {}): void {
   for (const r of state.resources) {
     if (r.action === 'noop') continue;
     const type = KIND_TO_SINGULAR[r.kind] ?? r.kind;
     console.log(`  ${styleStatus(ACTION_STATUS[r.action])} ${ACTION_SIGN[r.action]} ${type}  ${renderResourceId(r)}${r.name}${renderChangedParts(r)}`);
+    const split = opts.split ? renderPlanSplit(r) : '';
+    if (split) console.log(split);
   }
   const s = state.summary;
   console.log(`Plan: ${s.create} to create, ${s.update} to update, ${s.delete} to destroy.`);
+  const kept = opts.split ? renderPlanKept(state.resources) : '';
+  if (kept) console.log(kept);
   // Deleted-locally entities are never destroyed implicitly — say so loudly rather
   // than letting `plan` look like nothing happened.
   const orphansOut = renderPlanOrphans(state.orphans ?? []);
@@ -340,7 +369,7 @@ export function buildProgram(): Command {
           destroy: !!opts.destroy, version: pkgVersion(),
           onCredentialsListError: (message) => { listError = message; },
         });
-        printPlanSummary(state);
+        printPlanSummary(state, { split: true });
         if (!state.serverListed && ctx.n8n) {
           if (listError) {
             console.log(danger('! could not list credentials on n8n — this plan compared files against the local DB only'));

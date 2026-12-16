@@ -25,10 +25,10 @@ function writeWorkflow(nroot: string, id: string, name: string, nodes: any[]) {
   writeFileSync(join(dir, 'metadata.json'), JSON.stringify({ name }));
   writeFileSync(join(dir, 'apply.ts'), `export default ${JSON.stringify({ name, nodes, connections: {} })};\n`);
 }
-function writeCredential(nroot: string, id: string, name: string, type = 'httpHeaderAuth') {
+function writeCredential(nroot: string, id: string, name: string, type = 'httpHeaderAuth', data?: Record<string, string>) {
   const dir = join(nroot, 'credentials', id); mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'metadata.json'), JSON.stringify({ name }));
-  writeFileSync(join(dir, 'apply.ts'), `export default ${JSON.stringify({ name, type })};\n`);
+  writeFileSync(join(dir, 'apply.ts'), `export default ${JSON.stringify({ name, type, data })};\n`);
 }
 const ctxOf = (store: MemoryStore, n8n: any = { listWorkflows: async () => [] }) =>
   ({ env: 'default', encrypted: false, n8n, getDefinitions: (k: string) => store.getDefinitions('default', k) } as any);
@@ -180,7 +180,7 @@ test('applyFromState deletes a credential via deleteCredential (not deleteWorkfl
 test('computePlan: an unmapped credential is create', async () => {
   const { root, nroot } = scaffold();
   try {
-    writeCredential(nroot, 'c1', 'OpenAI');
+    writeCredential(nroot, 'c1', 'OpenAI', 'httpHeaderAuth', { value: 'test-token' });
     const store = new MemoryStore();
     const state = await computePlan(store, nroot, ctxOf(store), { destroy: false, version: '0' });
     assert.equal(state.resources.find((r) => r.localId === 'c1')!.action, 'create');
@@ -194,10 +194,11 @@ const credCtx = (store: MemoryStore, serverCreds: any[]) =>
 
 // `seedLive: false` reproduces a credential that was pulled/mapped but never
 // applied — i.e. no live doc, so there's no baseline for the file's content.
-async function planCredAction(server: any[], mapping: any, opts: { seedLive?: boolean } = {}): Promise<string> {
+// `data`: what the file gives n8n; creating a credential needs some.
+async function planCredAction(server: any[], mapping: any, opts: { seedLive?: boolean; data?: Record<string, string> } = {}): Promise<string> {
   const { root, nroot } = scaffold();
   try {
-    writeCredential(nroot, 'c1', 'OpenAI', 'openAiApi');
+    writeCredential(nroot, 'c1', 'OpenAI', 'openAiApi', opts.data);
     const store = new MemoryStore();
     if (mapping) await store.withTransaction((s) => store.putDefinitions('default', 'credentials', { c1: mapping }, s));
     if (opts.seedLive !== false) {
@@ -234,7 +235,7 @@ test('credential server-diff: name/type drift → update', async () => {
   assert.equal(action, 'update');
 });
 test('credential server-diff: mapped id gone on n8n → create (recreate)', async () => {
-  const action = await planCredAction([], { id: 'N1', name: 'OpenAI', updatedAt: 'T1' });
+  const action = await planCredAction([], { id: 'N1', name: 'OpenAI', updatedAt: 'T1' }, { data: { apiKey: 'test-key' } });
   assert.equal(action, 'create');
 });
 

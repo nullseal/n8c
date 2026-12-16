@@ -1,15 +1,18 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, basename } from 'node:path';
 import type { Store, Doc } from '../store/store.ts';
+import { assertDatabaseForEnv } from '../store/store.ts';
 import type { EntityContext } from '../entities/types.ts';
 import { checksum, canonicalize } from '../checksum.ts';
 import { resolveRefs } from './refs.ts';
 import { readServerFacts, type ServerFacts } from './verify.ts';
-import { buildDocs, activeKinds, refOptionsFor, refLines, forbiddenLines, type RefLookups } from './apply.ts';
+import { buildDocs, readTree, activeKinds, refOptionsFor, refLines, forbiddenLines, hostLines, type RefLookups, type Tree } from './apply.ts';
 import { buildSources } from './build.ts';
-import { planAgainstServer } from './plan.ts';
+import { planAgainstServer, type Split, type Refs } from './plan.ts';
 import { validateAll } from './validate.ts';
 import { entityByKind } from '../entities/index.ts';
+import { prepareWorkflow } from '../entities/workflow.ts';
+import { overlayPath } from '../overlay.ts';
 
 export type Action = 'create' | 'update' | 'noop' | 'delete';
 export interface Resource {
@@ -21,6 +24,11 @@ export interface Resource {
   // only — apply pushes the whole body.
   fields?: string[];
   setActive?: boolean; // workflows: activate/deactivate to reach the desired state
+  // workflows: which side each difference comes from (see plan.ts), what n8n keeps
+  // that the files no longer name, and the workflows this one references.
+  split?: Split;
+  kept?: string[];
+  refs?: Refs;
   archived?: boolean;  // a delete of an already-archived workflow → hard delete, not archive
   // workflows only, deletes only: the n8n id read off the server at plan time. A
   // workflow with no file may have no env mapping either (made in the n8n UI, or
@@ -40,6 +48,9 @@ export interface Resource {
 export interface Orphan { kind: string; localId: string; name: string; archived?: boolean; }
 export interface State {
   env: string; n8cVersion: string; createdAt: string;
+  // What this plan was made against: n8n's host (none when N8N_BASE could hide a
+  // password there) and a hash of the database address. Optional: older state files.
+  target?: { env: string; n8nHost?: string; databaseId?: string };
   desiredChecksum: string;
   // The instance as `plan` saw it — apply re-reads and refuses if something it is
   // about to write has drifted. Optional: state files written before this existed
@@ -87,11 +98,12 @@ export { activeKinds };
 
 // Bundle checksum over ALL desired docs (every kind) — the staleness guard: apply
 // refuses to run if the files changed since plan.
-export async function desiredBundleChecksum(root: string, ctx: EntityContext): Promise<string> {
-  const codeByNode = (await buildSources(dirname(root))).codeByNode;
+// `tree`: every active kind, already read with the built units, so not read again.
+export async function desiredBundleChecksum(root: string, ctx: EntityContext, tree?: Tree): Promise<string> {
+  const t = tree ?? await readTree(root, ctx, (await buildSources(dirname(root))).codeByNode, activeKinds(ctx));
   const parts: string[] = [];
   for (const kind of activeKinds(ctx)) {
-    const docs = await buildDocs(entityByKind[kind], root, ctx, kind === 'workflows' ? codeByNode : {});
+    const docs = await buildDocs(entityByKind[kind], root, ctx, {}, t);
     for (const d of docs) parts.push(`${kind}:${d.localId}:${d.checksum}`);
   }
   return checksum(parts.sort());
@@ -103,15 +115,47 @@ function statusToAction(status: string): Action {
 
 // Compute the plan: desired (files) vs live. Workflows AND credentials diff
 // against the LIVE n8n server; prompts diff against the DB live docs (not
-// server-backed).
-export async function computePlan(store: Store, root: string, ctx: EntityContext, opts: { destroy?: boolean; version: string; onCredentialsListError?: (message: string) => void } ): Promise<State> {
-  const problems = await validateAll(root, ctx, store);
-  if (problems.length) throw new Error(`validation failed (${problems.length}):\n` + problems.map((p) => '  • ' + p).join('\n'));
+// server-backed). The files are read once, for this environment; every problem
+// found before anything is compared is reported at once, and none is written.
+// `onWarning`: what is worth telling but never blocks (default: printed to stderr).
+export async function computePlan(store: Store, root: string, ctx: EntityContext, opts: { destroy?: boolean; version: string; onCredentialsListError?: (message: string) => void; onWarning?: (message: string) => void } ): Promise<State> {
+  const warn = opts.onWarning ?? ((m: string) => console.error(`  ⚠ ${m}`));
+  await assertDatabaseForEnv(store, ctx.env, warn);
+  // Built units (src/<unit>): the same inlined code applyFromState pushes, so plan
+  // compares against n8n what apply would deploy.
+  const codeByNode = (await buildSources(dirname(root))).codeByNode;
+  const tree = await readTree(root, ctx, codeByNode, activeKinds(ctx));
+  const overlayFile = basename(overlayPath('', ctx.env));
+  const problems = await validateAll(root, ctx, store, tree);
+  const notices: string[] = [];
+  for (const e of tree.entries.workflows ?? []) {
+    for (const a of e.added) notices.push(`${overlayFile}: ${a} is not in the files, so the overlay adds it — check the name if that is not meant`);
+  }
 
-  // Baseline capture happens FIRST, right after validation and before any other
-  // server read (Fix 1). An n8n UI edit landing after this point is then detected
-  // as drift at apply time; capturing it AFTER the reads it's meant to protect
-  // (the old order) would silently bake a mid-plan edit into the "before" picture.
+  // prompts + promptContents: references resolved and forbidden text looked for in
+  // what the live doc gets.
+  const promptDocs: Record<string, Doc[]> = {};
+  for (const kind of activeKinds(ctx).filter((k) => k === 'prompts' || k === 'promptContents')) {
+    const r = await resolvePromptDocs(ctx, kind, await buildDocs(entityByKind[kind], root, ctx, {}, tree));
+    problems.push(...r.problems);
+    notices.push(...r.notices);
+    promptDocs[kind] = r.docs;
+  }
+  // Workflows as a push would send them: every reference and forbidden text.
+  const lookups = await refOptionsFor(ctx);
+  problems.push(...hostLines(ctx, lookups.forbid));
+  const credDefs = await ctx.getDefinitions('credentials');
+  for (const e of tree.entries.workflows ?? []) {
+    const p = await prepareWorkflow(ctx, e.localId, e.body, credDefs, { plan: true });
+    problems.push(...p.problems);
+    notices.push(...p.notices);
+  }
+
+  // Baseline capture happens FIRST, right after the files are checked and before any
+  // other server read (Fix 1). An n8n UI edit landing after this point is then
+  // detected as drift at apply time; capturing it AFTER the reads it's meant to
+  // protect (the old order) would silently bake a mid-plan edit into the "before"
+  // picture.
   //
   // The credential list is fetched here once and reused below by the credentials
   // diff, instead of listing twice. Whether the call succeeded is also decided
@@ -139,27 +183,26 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
     try { serverFacts = await readServerFacts(ctx, { credentials: rawCredentials }); } catch { /* no baseline recorded this run */ }
   }
 
-  // Built units (src/<unit>) for the workflow diff below — the same inlined code
-  // applyFromState pushes, so plan compares against n8n what apply would deploy.
-  const codeByNode = (await buildSources(dirname(root))).codeByNode;
   const resources: Resource[] = [];
-
-  // prompts + promptContents: DB-live diff (no n8n). prompts = build-time prompts;
-  // promptContents = runtime docs the load_prompts node reads (Mongo-only — dropped
-  // by activeKinds when the store doesn't serve it). Both are DB-only.
   // Entities that exist in the DB/on n8n but no longer have a file — i.e. you
-  // deleted the directory. Deletes are only PLANNED with --destroy (the instance is
-  // shared); without it they're collected as `orphans` so the plan can still say
-  // they exist instead of silently ignoring them.
+  // deleted the directory, or this environment's overlay excludes it. Deletes are
+  // only PLANNED with --destroy (the instance is shared); without it they're
+  // collected as `orphans` so the plan can still say they exist instead of
+  // silently ignoring them.
   const orphans: Orphan[] = [];
   const ignored: Orphan[] = [];
 
-  for (const dbKind of activeKinds(ctx).filter((k) => k === 'prompts' || k === 'promptContents')) {
-    const desired = await buildDocs(entityByKind[dbKind], root, ctx);
+  // prompts + promptContents: DB-live diff (no n8n). prompts = build-time prompts;
+  // promptContents = runtime docs the load_prompts node reads (Mongo-only — dropped
+  // by activeKinds when the store doesn't serve it). Both are DB-only. A prompt
+  // whose files are unchanged still changes when what its references resolve to
+  // does: the live doc holds the resolved body.
+  for (const [dbKind, desired] of Object.entries(promptDocs)) {
     const liveById = new Map((await store.getLive(dbKind)).map((d) => [d.localId, d]));
     for (const d of desired) {
       const prev = liveById.get(d.localId);
-      const action: Action = !prev ? 'create' : prev.checksum === d.checksum ? 'noop' : 'update';
+      const same = prev !== undefined && prev.checksum === d.checksum && canonicalize(d.resolved ?? d.body) === canonicalize(prev.resolved ?? prev.body);
+      const action: Action = !prev ? 'create' : same ? 'noop' : 'update';
       resources.push({ kind: dbKind, localId: d.localId, name: d.name, action, fromChecksum: prev?.checksum ?? null, toChecksum: d.checksum });
     }
     const desiredIds = new Set(desired.map((d) => d.localId));
@@ -181,13 +224,13 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
   // (`listed` + `rawCredentials` were already fetched above, alongside the
   // baseline capture, so this block reuses them instead of listing again.)
   {
-    const credDefs = await ctx.getDefinitions('credentials');
     const liveById = new Map((await store.getLive('credentials')).map((d) => [d.localId, d]));
     const serverById = new Map<string, any>();
     for (const c of rawCredentials) serverById.set(String(c.id), c);
-    const desired = await buildDocs(entityByKind['credentials'], root, ctx);
+    const desired = await buildDocs(entityByKind['credentials'], root, ctx, {}, tree);
+    const plainById = new Map((tree.entries.credentials ?? []).map((e) => [e.localId, e.body as any]));
     for (const d of desired) {
-      const body = d.body as any;
+      const body = plainById.get(d.localId);
       const mapped = credDefs[d.localId] as { id: string; name: string; updatedAt?: string } | undefined;
       const prev = liveById.get(d.localId);
       // A credential's secret can never be read back from n8n, so the ONLY baseline
@@ -209,6 +252,12 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
       } else {
         action = fileChanged ? 'update' : 'noop';
       }
+      // n8n has no credential without its data; an update may leave the data as it is.
+      if (action === 'create' && body?.data === undefined) {
+        problems.push(Object.hasOwn(tree.overlay?.credentials ?? {}, d.localId)
+          ? `credential "${d.localId}": n8n cannot create a credential without data, and credentials.${d.localId} in ${overlayFile} gives none — add data there, or in credentials/${d.localId}/apply.ts`
+          : `credential "${d.localId}": n8n cannot create a credential without data, and credentials/${d.localId}/apply.ts gives none — add data there, or under credentials.${d.localId}.data in ${overlayFile}`);
+      }
       resources.push({ kind: 'credentials', localId: d.localId, name: d.name, action, fromChecksum: prev?.checksum ?? null, toChecksum: d.checksum });
     }
     // A credential is "known" if it has a live doc OR an env mapping; either way,
@@ -222,8 +271,12 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
     }
   }
 
+  for (const n of new Set(notices)) warn(n);
+  const all = [...new Set(problems)];
+  if (all.length) throw new Error(`validation failed (${all.length}):\n` + all.map((p) => '  • ' + p).join('\n'));
+
   // workflows: diff desired files vs the live n8n server
-  const rows = await planAgainstServer(store, entityByKind['workflows'], root, ctx, codeByNode);
+  const rows = await planAgainstServer(store, entityByKind['workflows'], root, ctx, codeByNode, tree);
   for (const r of rows) {
     if (r.status === 'removed') {
       // File deleted locally. On a shared instance never delete implicitly — report
@@ -238,7 +291,7 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
       // push. Surface it only when the file actually differs, so the operator knows
       // the change is waiting on an unarchive rather than silently not applying.
       if (r.status === 'changed') ignored.push({ kind: 'workflows', localId: r.localId, name: r.name });
-      resources.push({ kind: 'workflows', localId: r.localId, name: r.name, action: 'noop', fromChecksum: r.checksum || null, toChecksum: r.checksum || null });
+      resources.push({ kind: 'workflows', localId: r.localId, name: r.name, action: 'noop', fromChecksum: r.checksum || null, toChecksum: r.checksum || null, refs: r.refs });
       continue;
     }
     const action = statusToAction(r.status);
@@ -249,14 +302,17 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
       nodes: (r.nodes ?? []).filter((n: any) => n.status !== 'identical').map((n: any) => ({ name: n.name, status: n.status })),
       fields: r.fields,
       setActive: r.setActive,
+      split: r.split, kept: r.kept, refs: r.refs,
     });
   }
+  for (const w of unpublishable(tree, rows)) warn(w);
 
   const summary = { create: 0, update: 0, noop: 0, delete: 0 };
   for (const r of resources) summary[r.action]++;
   return {
     env: ctx.env, n8cVersion: opts.version, createdAt: new Date().toISOString(),
-    desiredChecksum: await desiredBundleChecksum(root, ctx),
+    target: { env: ctx.env, n8nHost: ctx.n8nHost, databaseId: ctx.databaseId },
+    desiredChecksum: await desiredBundleChecksum(root, ctx, tree),
     serverFacts,
     // serverListed means "a baseline was recorded", not just "the listing call
     // succeeded" — the two can diverge if the baseline read itself throws right
@@ -265,6 +321,21 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
     serverListed: listed && serverFacts !== undefined,
     summary, resources, orphans, ignored, applied: null,
   };
+}
+
+// n8n refuses to publish a workflow whose enabled Execute Workflow node calls a
+// workflow that is not published. A call to itself is no reason: n8n accepts it.
+function unpublishable(tree: Tree, rows: { localId: string; refs?: Refs }[]): string[] {
+  const active = new Set((tree.entries.workflows ?? []).filter((e) => (e.body as any)?.active === true).map((e) => e.localId));
+  const out: string[] = [];
+  for (const r of rows) {
+    if (!active.has(r.localId)) continue;
+    for (const target of r.refs?.blocksPublish ?? []) {
+      if (target === r.localId || active.has(target)) continue;
+      out.push(`workflow "${r.localId}" is active and calls workflow "${target}", which is not active in this environment — n8n refuses to publish "${r.localId}" until "${target}" is published`);
+    }
+  }
+  return out;
 }
 
 const isRecord = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);

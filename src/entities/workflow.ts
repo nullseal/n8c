@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { EntityDescriptor, EntityContext } from './types.ts';
 import type { Doc } from '../store/store.ts';
 import { checksum } from '../checksum.ts';
-import { WRITABLE, WRITABLE_SETTINGS, WRITABLE_NODE } from '../layout.ts';
+import { WRITABLE, WRITABLE_SETTINGS, WRITABLE_NODE, stripManagedMarker } from '../layout.ts';
 import { readTree, refOptionsFor, refLines, forbiddenLines, hostLines } from '../engine/apply.ts';
 import { resolveRefs, type RefUse } from '../engine/refs.ts';
 
@@ -45,6 +45,33 @@ function writableOnly(b: any): any {
   return out;
 }
 
+// n8n merges the settings an update sends into those it has, and keeps a field the
+// update leaves out, so taking a setting or a field out of the files changes nothing
+// on n8n by itself. These settings can be cleared by sending the value that means
+// n8n's default; anything else stays until the files name a new value.
+export const UNSET_SETTINGS: Readonly<Record<string, unknown>> = { errorWorkflow: 'DEFAULT', timezone: 'DEFAULT', executionTimeout: -1 };
+
+const has = (o: unknown, k: string): boolean => isRecord(o) && Object.hasOwn(o, k) && o[k] !== undefined;
+const hasDescription = (o: unknown): boolean => isRecord(o) && stripManagedMarker(o.description) !== '';
+const hasGroups = (o: unknown): boolean => isRecord(o) && Array.isArray(o.nodeGroups) && o.nodeGroups.length > 0;
+
+// What the last version applied here had, the files no longer have, and n8n still
+// has. `unset`: the settings a push clears (UNSET_SETTINGS). `kept`: the paths n8n
+// keeps on update. `sent`: the body a push sends, before any unset value is put in.
+export function removedFromFiles(previous: unknown, sent: unknown, server: unknown): { unset: string[]; kept: string[] } {
+  const unset: string[] = [];
+  const kept: string[] = [];
+  if (!isRecord(previous) || !isRecord(server)) return { unset, kept };
+  const s = isRecord(sent) ? sent : {};
+  for (const k of WRITABLE_SETTINGS) {
+    if (!has(previous.settings, k) || has(s.settings, k) || !has(server.settings, k)) continue;
+    if (Object.hasOwn(UNSET_SETTINGS, k)) unset.push(k); else kept.push(`settings.${k}`);
+  }
+  if (hasDescription(previous) && s.description === undefined && hasDescription(server)) kept.push('description');
+  if (hasGroups(previous) && !hasGroups(s) && hasGroups(server)) kept.push('nodeGroups');
+  return { unset, kept };
+}
+
 export interface Prepared {
   body: any;          // exactly what a push sends
   uses: RefUse[];     // the workflows it references, by localId
@@ -58,8 +85,10 @@ export interface Prepared {
 // workflow references replaced with this environment's IDs, then forbidden text
 // looked for in that body (pinData is never sent, so never searched) and in the
 // n8n address. The plan compares this very body with n8n. With `plan`, a binding
-// to a credential the plan creates keeps its localId instead of failing.
-export async function prepareWorkflow(ctx: EntityContext, localId: string, body: unknown, credDefs: Record<string, unknown>, opts: { plan?: boolean } = {}): Promise<Prepared> {
+// to a credential the plan creates keeps its localId instead of failing. With
+// `previous` (the body last applied here) and `server` (n8n's), a setting the files
+// no longer name is cleared where n8n lets it be (UNSET_SETTINGS).
+export async function prepareWorkflow(ctx: EntityContext, localId: string, body: unknown, credDefs: Record<string, unknown>, opts: { plan?: boolean; previous?: unknown; server?: unknown } = {}): Promise<Prepared> {
   const b = JSON.parse(JSON.stringify(body)) as any;
   for (const node of b.nodes ?? []) {
     if (!node.credentials) continue;
@@ -80,6 +109,7 @@ export async function prepareWorkflow(ctx: EntityContext, localId: string, body:
     const ids = out.settings.callerIds;
     if (ids === null || (typeof ids === 'string' && ids.trim() === '')) out.settings.callerIds = '';
   }
+  if (isRecord(out.settings)) for (const k of removedFromFiles(opts.previous, out, opts.server).unset) out.settings[k] = UNSET_SETTINGS[k];
   const label = `workflow "${localId}"`;
   const lines = refLines(label, ctx.env, r, lookups);
   return {

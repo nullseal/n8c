@@ -230,3 +230,18 @@ test('desiredByKind gives prompt contents their resolved body, and refuses one w
     await assert.rejects(desiredByKind(p.root, ctx, 'promptContents', {}), /^Error: promptContents cannot be written \(1\):\n  • prompt content "faq": content: \{\{n8c:workflow:gone\}\} names workflow "gone"/);
   } finally { p.done(); }
 });
+
+test('refOptionsFor: every lookup goes by own key, so "constructor" or "__proto__" finds nothing', async () => {
+  const { refOptionsFor } = await import('../src/engine/apply.ts');
+  const { p, ctx } = await setup('staging', STAGING_IDS);
+  try {
+    const r = await refOptionsFor(ctx);
+    assert.equal(r.localIdOf('StgOrders0000001'), 'orders');
+    assert.equal(r.idOf('orders'), 'StgOrders0000001');
+    for (const key of ['constructor', '__proto__', 'toString']) {
+      assert.equal(r.localIdOf(key), undefined, key);
+      assert.equal(r.idOf(key), undefined, key);
+      assert.equal(r.willExist(key), false, key);
+    }
+  } finally { p.done(); }
+});
