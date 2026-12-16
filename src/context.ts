@@ -95,7 +95,7 @@ export function readConfig(cwd: string): Record<string, any> | undefined {
     text = readFileSync(join(cwd, 'n8c.config.json'), 'utf8');
   } catch (e: any) {
     if (e?.code === 'ENOENT') return undefined;
-    throw new Error(`cannot read n8c.config.json (${e?.code ?? e?.message}): check that it is a readable file in the project folder`);
+    throw new Error(`cannot read n8c.config.json (${e?.code}): check that it is a readable file in the project folder`);
   }
   let config: unknown;
   try {

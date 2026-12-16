@@ -351,6 +351,17 @@ test('a config file that is not valid JSON is an error naming it, not an empty c
   await assert.rejects(buildContext(cwd, 'workflow'), /n8c\.config\.json is not valid JSON/);
 });
 
+test('a config parse error never quotes the file, even where Node\'s message would', async () => {
+  for (const text of ['', 'not-json-quoted-a7c3']) {
+    writeFileSync(join(cwd, 'n8c.config.json'), text);
+    await assert.rejects(buildContext(cwd, 'workflow'), (e: any) => {
+      assert.match(e.message, /^n8c\.config\.json is not valid JSON: fix the file/);
+      assert.ok(!e.message.includes('a7c3'), e.message);
+      return true;
+    });
+  }
+});
+
 test('a config file that does not hold an object is an error', async () => {
   for (const text of ['[]', 'null', '"x"', '3']) {
     writeFileSync(join(cwd, 'n8c.config.json'), text);
