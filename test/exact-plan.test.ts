@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { removedFromFiles, prepareWorkflow } from '../src/entities/workflow.ts';
-import { computePlan, desiredBundleChecksum, type State } from '../src/engine/state.ts';
+import { computePlan, desiredBundleChecksum, desiredByKind, type State } from '../src/engine/state.ts';
 import { applyFromState } from '../src/engine/apply-state.ts';
 import { readTree } from '../src/engine/apply.ts';
 import { checksum } from '../src/checksum.ts';
@@ -228,6 +228,22 @@ test('excluding an entity after the plan makes the plan stale, so its saved dele
     assert.equal(await desiredBundleChecksum(p.root, stg.ctx), before, 'nothing excluded: the checksum is the documents\' alone');
     p.overlay('staging', "export default { exclude: ['debug'] };\n");
     assert.notEqual(await desiredBundleChecksum(p.root, stg.ctx), state.desiredChecksum);
+  } finally { p.done(); }
+});
+
+test('forbidden text in a credential fails the plan and the push, naming the field and never the value around it', async () => {
+  const p = project();
+  try {
+    const stg = environment('staging', 'Stg');
+    stg.ctx.encrypted = true;
+    stg.ctx.encryptionKey = 'k'.repeat(32);
+    p.credential('db', { name: 'DB', type: 'postgres', data: { host: 'db.prod.example.com', password: 'hunter2-prod.example.com-x' } });
+    p.overlay('staging', "export default { forbid: ['prod.example.com'] };\n");
+    const lines = ['data.host', 'data.password'].map((at) => `  • credential "db": ${at}: holds "prod.example.com", which n8c.overlay.staging.ts forbids — give this environment's value in the overlay`).join('\n');
+    await assert.rejects(plan(p.root, stg), { message: `validation failed (2):\n${lines}` });
+    await assert.rejects(desiredByKind(p.root, stg.ctx, 'credentials', {}), { message: `credentials cannot be written (2):\n${lines}` });
+    p.overlay('staging', "export default { forbid: ['prod.example.com'], credentials: { db: { data: { host: 'db.stg.example.com', password: 'other-pass' } } } };\n");
+    assert.equal(row((await plan(p.root, stg)).state, 'credentials', 'db').action, 'create');
   } finally { p.done(); }
 });
 
