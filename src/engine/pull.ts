@@ -1,16 +1,31 @@
 import type { Store, Doc, Session } from '../store/store.ts';
 import type { EntityDescriptor, EntityContext } from '../entities/types.ts';
 import { checksum } from '../checksum.ts';
+import { isExcluded, type EnvOverlay } from '../overlay.ts';
+import { readTree } from './apply.ts';
 
+// count: what n8n (or, for a kind only the DB holds, the DB) has. docs: that, and the
+// documents kept for what the overlay excludes.
 export interface PullResult { kind: string; count: number; checksum: string; docs: Doc[]; }
+
+// Live docs and n8n IDs are saved as a whole set per kind, and n8n may not list what
+// this environment's overlay excludes (it is in another project, say). Dropping its
+// document or ID would not be leaving it alone: a reference to it would be refused
+// from then on, and including it again would create a second one.
+export async function withExcluded(store: Store, kind: string, docs: Doc[], overlay: EnvOverlay | undefined): Promise<Doc[]> {
+  const pulled = new Set(docs.map((d) => d.localId));
+  return [...docs, ...(await store.getLive(kind)).filter((d) => isExcluded(overlay, d.localId) && !pulled.has(d.localId))];
+}
+const n8nIdOf = (value: any): string => String(value?.id ?? value);
 
 // Fetch one kind's current reality — from the n8n server for server-backed kinds,
 // else from the DB live docs. Records the per-env localId→n8nId mapping (ids stay
 // stable across envs/re-pulls) but writes NO version: versioning is generation-wide
 // and committed once by commitPullGeneration, so every kind of a pull shares one id.
 export async function pullEntity(
-  store: Store, desc: EntityDescriptor, _root: string, ctx: EntityContext,
+  store: Store, desc: EntityDescriptor, root: string, ctx: EntityContext,
 ): Promise<PullResult> {
+  const { overlay } = await readTree(root, ctx, {}, []);
   let docs: Doc[];
   const defMapping: Record<string, unknown> = {};
   if (desc.hasServer && ctx.n8n && desc.pullFromServer) {
@@ -23,7 +38,13 @@ export async function pullEntity(
   } else {
     docs = await store.getLive(desc.kind);
   }
+  const count = docs.length;
+  docs = await withExcluded(store, desc.kind, docs, overlay);
   if (Object.keys(defMapping).length) {
+    const taken = new Set(Object.values(defMapping).map(n8nIdOf));
+    for (const [localId, value] of Object.entries(await ctx.getDefinitions(desc.kind))) {
+      if (isExcluded(overlay, localId) && !Object.hasOwn(defMapping, localId) && !taken.has(n8nIdOf(value))) defMapping[localId] = value;
+    }
     await store.withTransaction((session: Session) => store.putDefinitions(ctx.env, desc.kind, defMapping, session));
   }
   // Adopt the pulled state as the live baseline for this kind. Two reasons:
@@ -39,7 +60,7 @@ export async function pullEntity(
   // Workflow planning diffs against the n8n server, not live, so this never affects
   // the workflow plan.
   await store.withTransaction((session: Session) => store.putLive(desc.kind, docs, session));
-  return { kind: desc.kind, count: docs.length, checksum: checksum(docs.map((d) => d.checksum).sort()), docs };
+  return { kind: desc.kind, count, checksum: checksum(docs.map((d) => d.checksum).sort()), docs };
 }
 
 // Did this pull change `result.kind`, relative to its member in the active

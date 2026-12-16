@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { Store, Doc } from '../store/store.ts';
 import type { EntityContext } from '../entities/types.ts';
 import { checksum } from '../checksum.ts';
-import type { PullResult } from './pull.ts';
+import { withExcluded, type PullResult } from './pull.ts';
+import { readTree } from './apply.ts';
 import { extractWorkflowPrompts } from './extract-prompts.ts';
 
 // A prompt's provenance key (workflow + node + type + index) — stable identity
@@ -24,9 +25,10 @@ function provKey(s: { workflow: string; nodeName: string; nodeType: string; inde
 // which the load_prompts node reads. Like pullEntity it writes NO version: the
 // generation is committed once, for all kinds, by commitPullGeneration.
 export async function pullPromptsFromNodes(
-  store: Store, ctx: EntityContext,
+  store: Store, root: string, ctx: EntityContext,
 ): Promise<PullResult> {
   if (!ctx.n8n) throw new Error('prompt pull --from-nodes needs an n8n connection (set N8N_BASE)');
+  const { overlay } = await readTree(root, ctx, {}, []);
   const wfs = await ctx.n8n.listWorkflows();
 
   // provenance -> existing localId, so a re-pull reuses ids instead of minting new
@@ -43,7 +45,7 @@ export async function pullPromptsFromNodes(
   for (const v of await store.listVersions('prompts')) seed(await store.getVersion('prompts', v.versionId));
   seed(await store.getLive('prompts'));
 
-  const docs: Doc[] = [];
+  const pulled: Doc[] = [];
   for (const w of wfs as any[]) {
     if (w.isArchived) continue; // never scan archived workflows
     const workflow = (w.meta && w.meta.n8cLocalId) ?? String(w.id);
@@ -51,11 +53,12 @@ export async function pullPromptsFromNodes(
       const source = { workflow, nodeName: e.nodeName, nodeType: e.nodeType, index: e.index };
       const localId = provToLocal.get(provKey(source, e.type)) ?? randomUUID();
       const body = { content: e.content, type: e.type, source };
-      docs.push({ localId, name: `${e.nodeName} [${e.type}]`, body, checksum: checksum(body) });
+      pulled.push({ localId, name: `${e.nodeName} [${e.type}]`, body, checksum: checksum(body) });
     }
   }
 
   // adopt reality as the live baseline → `plan` right after a pull stays clean
+  const docs = await withExcluded(store, 'prompts', pulled, overlay);
   await store.withTransaction((session) => store.putLive('prompts', docs, session));
-  return { kind: 'prompts', count: docs.length, checksum: checksum(docs.map((d) => d.checksum).sort()), docs };
+  return { kind: 'prompts', count: pulled.length, checksum: checksum(docs.map((d) => d.checksum).sort()), docs };
 }

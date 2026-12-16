@@ -502,7 +502,7 @@ export function buildProgram(): Command {
           let result;
           if (kind === 'prompts') {
             const { pullPromptsFromNodes } = await import('./engine/pull-prompts.ts');
-            result = await pullPromptsFromNodes(store, ctx);
+            result = await pullPromptsFromNodes(store, root, ctx);
           } else {
             result = await pullEntity(store, desc, root, ctx);
           }
@@ -546,7 +546,7 @@ export function buildProgram(): Command {
           try { await writeTypesFile(store, ctx, root); console.log('  ' + info('↳ types regenerated')); }
           catch (e: any) { console.error('  ' + `⚠ types skipped: ${maskSecrets(String(e?.message ?? e))}`); }
           for (const p of pulled) {
-            if (!p.result.docs.length) continue;
+            if (!p.result.count) continue; // n8n has none: the folders stay as they are
             try {
               const warns = await exportDocs(p.desc, root, p.result.docs, ctx);
               console.log('  ' + info(`↳ exported ${p.g} to files`));
