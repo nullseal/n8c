@@ -21,7 +21,8 @@ export interface EnvOverlay {
   replace?: Record<string, string>;
   forbid?: string[];
   credentials?: Record<string, { name?: string; data?: Record<string, unknown> }>;
-  nodes?: Record<string, Record<string, { parameters?: Record<string, unknown>; credentials?: Record<string, string> }>>;
+  // credentials: type → credential localId, or null to remove the node's binding for that type.
+  nodes?: Record<string, Record<string, { parameters?: Record<string, unknown>; credentials?: Record<string, string | null> }>>;
 }
 
 const KEYS = ['exclude', 'active', 'settings', 'replace', 'forbid', 'credentials', 'nodes'];
@@ -235,7 +236,7 @@ function checkShape(value: unknown, file: string, hide: (key: string) => boolean
         if ('parameters' in patch) object(patch.parameters, [...path, 'parameters']);
         if ('credentials' in patch) {
           for (const [type, id] of Object.entries(object(patch.credentials, [...path, 'credentials']))) {
-            string(id, [...path, 'credentials', type], 'a credential localId (a string)');
+            if (id !== null) string(id, [...path, 'credentials', type], 'a credential localId (a string), or null to remove the binding');
           }
         }
       }
@@ -290,7 +291,7 @@ function mergePatch(target: unknown, patch: Record<string, unknown>): Record<str
   return out;
 }
 
-type NodePatch = { parameters?: Record<string, unknown>; credentials?: Record<string, string> };
+type NodePatch = { parameters?: Record<string, unknown>; credentials?: Record<string, string | null> };
 
 function patchNodes(wf: Record<string, any>, patches: Record<string, NodePatch> | undefined): void {
   if (!patches) return;
@@ -303,9 +304,15 @@ function patchNodes(wf: Record<string, any>, patches: Record<string, NodePatch> 
     const [node] = hits;
     if (patch.parameters) put(node, 'parameters', mergePatch(node.parameters, patch.parameters));
     if (patch.credentials) {
+      // null removes a binding: a node switched to another sign-in must not keep the
+      // old one, which may point at another environment's credential.
       const creds = isPlainObject(node.credentials) ? node.credentials : {};
-      for (const [type, id] of Object.entries(patch.credentials)) put(creds, type, { id });
-      put(node, 'credentials', creds);
+      for (const [type, id] of Object.entries(patch.credentials)) {
+        if (id === null) delete creds[type];
+        else put(creds, type, { id });
+      }
+      if (Object.keys(creds).length) put(node, 'credentials', creds);
+      else delete node.credentials;
     }
   }
 }
@@ -392,10 +399,11 @@ export interface OverlayNode { name: string; credentialTypes: string[]; }
 // What checkOverlay compares the overlay with. Build it from the shared files
 // before the overlay is applied, excluded entities included.
 export interface OverlayTree {
-  env: string;                          // names the overlay file in every message
-  ids: Record<string, string[]>;        // kind (workflows, credentials, prompts, promptContents) → localIds
-  nodes: Record<string, OverlayNode[]>; // workflow localId → its nodes (nodesOf its body)
-  replaced: string[];                   // replace keys that matched in any body this environment deploys
+  env: string;                            // names the overlay file in every message
+  ids: Record<string, string[]>;          // kind (workflows, credentials, prompts, promptContents) → localIds
+  nodes: Record<string, OverlayNode[]>;   // workflow localId → its nodes (nodesOf its body)
+  credentialType: Record<string, string>; // credential localId → its type (the body's `type`)
+  replaced: string[];                     // replace keys that matched in any body this environment deploys
 }
 
 export function nodesOf(body: unknown): OverlayNode[] {
@@ -421,6 +429,7 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
   const hide = hider(variableValues.get(overlay) ?? []);
   const say = (path: Seg[], msg: string): void => { problems.push(`${file}: ${at(path, hide)}: ${msg}`); };
   const q = (s: string): string => hide(s) ? '<hidden>' : `"${s}"`;
+  const bare = (s: string): string => hide(s) ? '<hidden>' : s;
   const workflows = tree.ids.workflows ?? [];
   const credentials = tree.ids.credentials ?? [];
   const all = Object.values(tree.ids).flat();
@@ -432,9 +441,11 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
     else return true;
     return false;
   };
-  const credential = (path: Seg[], id: string, whenExcluded: string): void => {
+  const credential = (path: Seg[], id: string, whenExcluded: string): boolean => {
     if (!credentials.includes(id)) say(path, `there is no credential ${q(id)}${hint(id, credentials, "check the credential's folder name")}`);
     else if (excluded.has(id)) say(path, `credential ${q(id)} is excluded, ${whenExcluded}`);
+    else return true;
+    return false;
   };
 
   for (const id of overlay.exclude ?? []) {
@@ -462,13 +473,21 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
       const node = hits.length === 1 ? hits[0] : undefined;
       for (const [type, id] of Object.entries(patch.credentials ?? {})) {
         const where = [...path, 'credentials', type];
-        // A misspelt type would add a binding and leave the shared one in use.
-        if (node && !node.credentialTypes.includes(type)) {
-          const types = node.credentialTypes;
-          const shown = hide(type) ? '<hidden>' : type;
-          say(where, `node ${q(name)} has no ${shown} credential${hint(type, types, types.length ? `it has ${types.join(', ')}` : 'it has none; bind the type in the shared files first')}`);
+        if (id === null) {
+          // A misspelt type would remove nothing and leave the old binding in use.
+          const types = node?.credentialTypes;
+          if (types && !types.includes(type)) {
+            say(where, `node ${q(name)} has no ${bare(type)} credential to remove${hint(type, types, types.length ? `it has ${types.join(', ')}` : 'it has none')}`);
+          }
+          continue;
         }
-        credential(where, id, 'so the node would point at nothing — bind a credential this environment deploys');
+        if (!credential(where, id, 'so the node would point at nothing — bind a credential this environment deploys')) continue;
+        // The key is how n8n finds the binding: a misspelt type, or a credential of
+        // another type, would leave the node without the sign-in it needs.
+        const actual: unknown = own(tree.credentialType, id);
+        if (typeof actual === 'string' && actual !== type) {
+          say(where, `credential ${q(id)} has type ${bare(actual)}, not ${bare(type)} — the key must be the credential's type`);
+        }
       }
     }
   }

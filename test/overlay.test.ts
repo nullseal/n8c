@@ -214,7 +214,7 @@ test('loadOverlay: each key must have its documented shape', async () => {
     ['{ nodes: { w1: [] } }', /nodes\.w1 must be an object, got an array/],
     ["{ nodes: { w1: { A: 'x' } } }", /nodes\.w1\.A must be an object, got string/],
     ['{ nodes: { w1: { A: { parameters: [] } } } }', /nodes\.w1\.A\.parameters must be an object, got an array/],
-    ['{ nodes: { w1: { A: { credentials: { httpHeaderAuth: 2 } } } } }', /nodes\.w1\.A\.credentials\.httpHeaderAuth must be a credential localId \(a string\), got number/],
+    ['{ nodes: { w1: { A: { credentials: { httpHeaderAuth: 2 } } } } }', /nodes\.w1\.A\.credentials\.httpHeaderAuth must be a credential localId \(a string\), or null to remove the binding, got number/],
   ];
   for (const [value, re] of cases) {
     await withOverlay(`export default ${value};\n`, async (cwd) => {
@@ -373,6 +373,26 @@ test('applyOverlay: node credentials replace the binding for that type and leave
   });
   assert.deepEqual(node(r.body, 'Call API').credentials, { httpHeaderAuth: { id: 'api-prod' }, oAuth2Api: { id: 'oauth' } });
   assert.deepEqual(node(r.body, 'Shape').credentials, { openAiApi: { id: 'openai-prod' } });
+});
+
+test('applyOverlay: null removes a binding, and a node left with none has no credentials', () => {
+  const r = applyOverlay('workflows', 'wf-1', workflow(), {
+    nodes: { 'wf-1': { 'Call API': { credentials: { oAuth2Api: null, httpHeaderAuth: 'api-prod' } } } },
+  });
+  assert.deepEqual(node(r.body, 'Call API').credentials, { httpHeaderAuth: { id: 'api-prod' } });
+  const none = applyOverlay('workflows', 'wf-1', workflow(), {
+    nodes: { 'wf-1': { 'Call API': { credentials: { oAuth2Api: null, httpHeaderAuth: null } } } },
+  });
+  assert.equal('credentials' in node(none.body, 'Call API'), false);
+  const absent = applyOverlay('workflows', 'wf-1', workflow(), { nodes: { 'wf-1': { Shape: { credentials: { openAiApi: null } } } } });
+  assert.deepEqual(absent.body, workflow(), 'removing a binding the node lacks adds no credentials');
+  assert.equal(absent.touched, false);
+});
+
+test('loadOverlay: null for a credential type is allowed', async () => {
+  await withOverlay("export default { nodes: { 'wf-1': { 'Call API': { credentials: { oAuth2Api: null } } } } };\n", async (cwd) => {
+    assert.deepEqual(await loadOverlay(cwd, ctx()), { nodes: { 'wf-1': { 'Call API': { credentials: { oAuth2Api: null } } } } });
+  });
 });
 
 test('applyOverlay: a node name that is missing or not unique patches nothing (checkOverlay reports it)', () => {
@@ -567,7 +587,7 @@ function tree(over: Record<string, unknown> = {}): any {
     env: 'prod',
     ids: {
       workflows: ['wf-1', 'wf-2', 'dev-tools'],
-      credentials: ['mongo', 'api-dev', 'api-prod', 'cred-dev'],
+      credentials: ['mongo', 'api-dev', 'api-prod', 'cred-dev', 'openai-prod'],
       prompts: ['support'],
       promptContents: ['faq'],
     },
@@ -576,6 +596,7 @@ function tree(over: Record<string, unknown> = {}): any {
       'wf-2': [{ name: 'Start', credentialTypes: [] }, { name: 'Twin', credentialTypes: [] }, { name: 'Twin', credentialTypes: [] }],
       'dev-tools': [{ name: 'Debug', credentialTypes: [] }],
     },
+    credentialType: { mongo: 'mongoDb', 'api-dev': 'httpHeaderAuth', 'api-prod': 'httpHeaderAuth', 'cred-dev': 'oAuth2Api', 'openai-prod': 'openAiApi' },
     replaced: ['http://old.example.com:6333'],
     ...over,
   };
@@ -651,14 +672,38 @@ test('checkOverlay: a credential localId that does not exist or is excluded', ()
   ]);
 });
 
-test('checkOverlay: a credential type the node does not use', () => {
+// Adding a sign-in is one of the overlay's main uses: `authentication` plus a
+// credential on a node that has none in the shared files.
+test('checkOverlay: a binding may add a credential type the node does not have yet', () => {
+  assert.deepEqual(checkOverlay({
+    nodes: { 'wf-1': { Shape: { parameters: { authentication: 'predefinedCredentialType' }, credentials: { openAiApi: 'openai-prod' } } } },
+  }, tree()), []);
+});
+
+test('checkOverlay: the key of a binding must be the credential\'s own type', () => {
   const problems = checkOverlay({
-    nodes: { 'wf-1': { 'Call API': { credentials: { httpHeaderAuht: 'api-prod', openAiApi: 'api-prod' } }, Shape: { credentials: { openAiApi: 'api-prod' } } } },
+    nodes: { 'wf-1': { 'Call API': { credentials: { httpHeaderAuht: 'api-prod', oAuth2Api: 'openai-prod' } }, Shape: { credentials: { openAiApi: 'mongo' } } } },
   }, tree());
   assert.deepEqual(problems, [
-    'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials.httpHeaderAuht: node "Call API" has no httpHeaderAuht credential — did you mean "httpHeaderAuth"?',
-    'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials.openAiApi: node "Call API" has no openAiApi credential — it has httpHeaderAuth, oAuth2Api',
-    'n8c.overlay.prod.ts: nodes["wf-1"].Shape.credentials.openAiApi: node "Shape" has no openAiApi credential — it has none; bind the type in the shared files first',
+    'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials.httpHeaderAuht: credential "api-prod" has type httpHeaderAuth, not httpHeaderAuht — the key must be the credential\'s type',
+    'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials.oAuth2Api: credential "openai-prod" has type openAiApi, not oAuth2Api — the key must be the credential\'s type',
+    'n8c.overlay.prod.ts: nodes["wf-1"].Shape.credentials.openAiApi: credential "mongo" has type mongoDb, not openAiApi — the key must be the credential\'s type',
+  ]);
+  const unknown = tree({ credentialType: {} });
+  assert.deepEqual(checkOverlay({ nodes: { 'wf-1': { Shape: { credentials: { openAiApi: 'mongo' } } } } }, unknown), [], 'a type the tree does not know is not checked');
+});
+
+test('checkOverlay: null must name a binding the node has', () => {
+  const problems = checkOverlay({
+    nodes: { 'wf-1': { 'Call API': { credentials: { oAuth2Api: null, httpHeaderAuht: null, openAiApi: null } }, Shape: { credentials: { openAiApi: null } } } },
+  }, tree());
+  assert.deepEqual(problems, [
+    'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials.httpHeaderAuht: node "Call API" has no httpHeaderAuht credential to remove — did you mean "httpHeaderAuth"?',
+    'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials.openAiApi: node "Call API" has no openAiApi credential to remove — it has httpHeaderAuth, oAuth2Api',
+    'n8c.overlay.prod.ts: nodes["wf-1"].Shape.credentials.openAiApi: node "Shape" has no openAiApi credential to remove — it has none',
+  ]);
+  assert.deepEqual(checkOverlay({ nodes: { 'wf-2': { Twin: { credentials: { x: null } } } } }, tree()), [
+    'n8c.overlay.prod.ts: nodes["wf-2"].Twin: workflow "wf-2" has 2 nodes named "Twin" — rename one, so the patch has a single target',
   ]);
 });
 
@@ -912,7 +957,7 @@ test('checkOverlay: a localId made from a variable is not printed, whatever its 
       'n8c.overlay.prod.ts: credentials[<key>]: there is no credential <hidden> — check the credential\'s folder name',
       'n8c.overlay.prod.ts: credentials[<key>]: there is no credential <hidden> — check the credential\'s folder name',
       'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials.httpHeaderAuth: there is no credential <hidden> — check the credential\'s folder name',
-      'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials[<key>]: node "Call API" has no <hidden> credential — it has httpHeaderAuth, oAuth2Api',
+      'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials[<key>]: credential "api-prod" has type httpHeaderAuth, not <hidden> — the key must be the credential\'s type',
     ]);
     for (const p of problems) for (const v of Object.values(values)) assert.ok(!p.includes(`"${v}"`) && !p.includes(` ${v} `), p);
   });
