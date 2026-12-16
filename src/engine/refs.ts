@@ -178,9 +178,13 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
       const seen = new Set<string>(); // one report per ID and path
       eachString(out, '', undefined, false, w, (s, at, other) => {
         if (!any.test(s)) return;
+        // A token left for a workflow not created yet names its folder, which
+        // may hold a raw ID. Tokens are skipped, and the text on either side is
+        // searched apart, so taking a token out cannot join it into an ID.
+        const parts = s.split(ANY_TOKEN);
         for (const id of left) {
           const key = `${at.path}\n${id}`;
-          if (!s.includes(id) || seen.has(key)) continue;
+          if (!parts.some((part) => part.includes(id)) || seen.has(key)) continue;
           seen.add(key);
           if (other) notice('n8n-api-node', id, at);
           else problem('leftover-id', id, at);
@@ -194,8 +198,8 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
 // The opposite direction, for a body pulled from n8n: every raw ID that
 // localIdOf knows becomes a token, wherever resolveRefs would look for one.
 // A converted locator drops its cached fields, which would show this
-// environment's ID and name in the files.
-export function toTokens<T>(body: T, localIdOf: (n8nId: string) => string | undefined): T {
+// environment's ID and name in the files. notWorkflow: as for resolveRefs.
+export function toTokens<T>(body: T, localIdOf: (n8nId: string) => string | undefined, opts: { notWorkflow?: boolean } = {}): T {
   const tokenFor = (raw: string): string | undefined => {
     const localId = localIdOf(raw);
     // A folder name with spaces or braces cannot be read back from a token.
@@ -216,7 +220,7 @@ export function toTokens<T>(body: T, localIdOf: (n8nId: string) => string | unde
       malformed: () => {},
       word: (raw) => tokenFor(raw) ?? raw,
     }),
-  }), false);
+  }), opts.notWorkflow === true);
 }
 
 const TOKENABLE = /^[^\s{}]+$/;
@@ -233,6 +237,7 @@ interface TextHooks {
 }
 
 const VALID_TOKEN_AT = /\{\{n8c:workflow:([^\s{}]+)\}\}/y;
+const ANY_TOKEN = /\{\{n8c:workflow:[^\s{}]+\}\}/;
 // How much of a broken token to quote and skip: up to the next space or brace,
 // plus a closing brace or two if they follow.
 const MALFORMED_AT = /\{\{\s*n8c:[^\s{}]*(?:\s*\}{1,2})?/y;
@@ -400,15 +405,14 @@ const parseJson = (s: string): unknown => {
   try { return JSON.parse(s); } catch { return undefined; }
 };
 
-// The agent calls workflows from config.tools[] ({ type: 'workflow', workflowId })
-// and runs node tools ({ type: 'node', node: { nodeType, nodeParameters,
-// credentials } }); config.config.guardrails.tools[].tools[] name the workflow
-// tools they guard by the same ID, so they must keep matching them.
+// The agent calls workflows from config.tools[]: workflow tools
+// ({ type: 'workflow', workflowId }) and node tools ({ type: 'node', node:
+// { nodeType, nodeParameters, credentials } }). n8n's inline agent schema is
+// strict and holds nothing else that names a workflow.
 function agentPayload(payload: Record<string, unknown>, at: Site, w: Walk): Record<string, unknown> {
   const other = (x: unknown, p: Site): unknown => walk(x, p.path, p.node, w);
   const record = (special: Record<string, Handler>): Handler => (x, p) => (isRecord(x) ? walkRecord(x, p, w, special) : other(x, p));
   const list = (item: Handler): Handler => (x, p) => (Array.isArray(x) ? x.map((y, i) => item(y, { ...p, path: `${p.path}[${i}]` })) : other(x, p));
-  const workflow: Handler = (x, p) => (isRecord(x) && x.type === 'workflow' ? walkRecord(x, p, w, { workflowId: (y, q) => idField(y, q, w) }) : undefined);
   const nodeTool: Handler = (x, p) => {
     if (!isRecord(x)) return other(x, p);
     if (x.nodeType === N8N_API_NODE) {
@@ -420,14 +424,12 @@ function agentPayload(payload: Record<string, unknown>, at: Site, w: Walk): Reco
       credentials: (y, q) => kept(y, q.path, w),
     });
   };
-  const tool: Handler = (x, p) => workflow(x, p) ?? (isRecord(x) && x.type === 'node' ? walkRecord(x, p, w, { node: nodeTool }) : other(x, p));
-  const guardrailRef: Handler = (x, p) => workflow(x, p) ?? other(x, p);
-  return walkRecord(payload, at, w, {
-    config: record({
-      tools: list(tool),
-      config: record({ guardrails: record({ tools: list(record({ tools: list(guardrailRef) })) }) }),
-    }),
-  });
+  const tool: Handler = (x, p) => {
+    if (isRecord(x) && x.type === 'workflow') return walkRecord(x, p, w, { workflowId: (y, q) => idField(y, q, w) });
+    if (isRecord(x) && x.type === 'node') return walkRecord(x, p, w, { node: nodeTool });
+    return other(x, p);
+  };
+  return walkRecord(payload, at, w, { config: record({ tools: list(tool) }) });
 }
 
 // connections: { [source node name]: { [type]: [[{ node: target name, type, index }]] } }

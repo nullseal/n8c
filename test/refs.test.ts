@@ -43,12 +43,8 @@ function deepFreeze<T>(value: T): T {
 
 // Message an Agent (typeVersion 2 on) with its agent defined inline, as n8n 2.49 stores it.
 const AGENT = 'n8n-nodes-base.messageAnAgent';
-const inlineAgent = (tools: unknown[], guardrailRefs: unknown[] = [], instructions = 'Answer briefly.') => ({
-  config: {
-    name: 'Helper', model: '', instructions,
-    tools,
-    config: { guardrails: { tools: [{ id: 'g1', kind: 'pii', type: 'all', tools: guardrailRefs }] } },
-  },
+const inlineAgent = (tools: unknown[], instructions = 'Answer briefly.') => ({
+  config: { name: 'Helper', model: '', instructions, tools },
 });
 const agentNode = (name: string, inlineAgentParam: unknown, type = AGENT) =>
   node(name, type, { agentSource: 'inline', agentId: { __rl: true, mode: 'list', value: 'agent-0001' }, inlineAgent: inlineAgentParam, message: 'hi' }, { typeVersion: 3.1 });
@@ -325,8 +321,8 @@ test('resolveRefs: odd shapes pass through as they are', () => {
     { name: 'x', nodes: [node('A', CODE, {})], connections: { A: { main: [[{ node: 7 }]] } } },
     { name: 'x', nodes: [
       agentNode('No config', { config: 'text' }),
-      agentNode('No tools', { config: { tools: 'none', config: { guardrails: { tools: [{ tools: 'all' }, 'g'] } } } }),
-      agentNode('Odd tools', inlineAgent([7, { type: 'node', node: 'n' }, { type: 'node', node: { nodeType: TOOL, nodeParameters: 'p' } }], ['w'])),
+      agentNode('No tools', { config: { tools: 'none' } }),
+      agentNode('Odd tools', inlineAgent([7, { type: 'node', node: 'n' }, { type: 'node', node: { nodeType: TOOL, nodeParameters: 'p' } }])),
       agentNode('Not an agent', 7),
     ] },
   ];
@@ -336,7 +332,7 @@ test('resolveRefs: odd shapes pass through as they are', () => {
   }
 });
 
-test('resolveRefs: an inline agent\'s workflow tools, node tools and tool guardrails are ID fields', () => {
+test('resolveRefs: an inline agent\'s workflow tools and node tools are ID fields', () => {
   const agent = inlineAgent([
     { type: 'workflow', workflow: 'Orders', workflowId: 'DefOrders0000001' },
     { type: 'workflow', workflow: 'Billing', workflowId: '{{n8c:workflow:billing}}' },
@@ -348,14 +344,13 @@ test('resolveRefs: an inline agent\'s workflow tools, node tools and tool guardr
     } },
     { type: 'node', name: 'From JSON', node: { nodeType: TOOL, nodeTypeVersion: 2.2, nodeParameters: { source: 'parameter', workflowId: 'Unlisted00000098' } } },
     { type: 'custom', id: 'calc', code: 'return 1;' },
-  ], [{ type: 'workflow', workflowId: 'DefOrders0000001' }, { type: 'node', name: 'Alerts' }], 'Look orders up with DefOrders0000001.');
+  ], 'Look orders up with DefOrders0000001.');
   const r = resolveRefs(wf([agentNode('Ask', agent)]), STAGING);
   const out = r.body.nodes[0].parameters;
   assert.deepEqual(out.inlineAgent.config.tools.map((t: any) => t.workflowId ?? t.node?.nodeParameters?.workflowId), [
     'StgOrders0000001', 'StgBilling000002', 'Unlisted00000099', { __rl: true, mode: 'list', value: 'StgAlerts0000003' }, 'Unlisted00000098', undefined,
   ]);
   assert.deepEqual(out.inlineAgent.config.tools[3].node.credentials, (agent.config.tools[3] as any).node.credentials);
-  assert.deepEqual(out.inlineAgent.config.config.guardrails.tools[0].tools, [{ type: 'workflow', workflowId: 'StgOrders0000001' }, { type: 'node', name: 'Alerts' }]);
   assert.equal(out.inlineAgent.config.instructions, 'Look orders up with StgOrders0000001.');
   // An agent is not a workflow.
   assert.deepEqual(out.agentId, { __rl: true, mode: 'list', value: 'agent-0001' });
@@ -365,9 +360,16 @@ test('resolveRefs: an inline agent\'s workflow tools, node tools and tool guardr
     ['orders', `${at}.tools[0].workflowId`, false],
     ['billing', `${at}.tools[1].workflowId`, false],
     ['alerts', `${at}.tools[3].node.nodeParameters.workflowId.value`, false],
-    ['orders', `${at}.config.guardrails.tools[0].tools[0].workflowId`, false],
   ]);
   assert.deepEqual(r.problems, [{ path: `${at}.tools[2].workflowId`, node: 'Ask', kind: 'unlisted-id', ref: 'Unlisted00000099' }]);
+});
+
+test('resolveRefs: outside its tools an inline agent is ordinary text, a stored agent\'s guardrails included', () => {
+  // n8n's inline agent schema is strict and has no config.config block; only a
+  // stored agent has tool guardrails.
+  const agent = { config: { ...inlineAgent([]).config, config: { guardrails: { tools: [{ id: 'g', kind: 'pii', tools: [{ type: 'workflow', workflowId: 'Unlisted00000099' }] }] } } } };
+  const r = resolveRefs(wf([agentNode('Ask', agent)]), STAGING);
+  assert.deepEqual([r.body.nodes[0].parameters.inlineAgent, r.uses, r.problems], [agent, [], []]);
 });
 
 test('resolveRefs: an inline agent written as JSON text is read as JSON, and rewritten only where it changes', () => {
@@ -455,6 +457,23 @@ test('resolveRefs: a listed ID after an escape, URL-encoded or in a key is repor
     { path: 'nodes[1].parameters.url', node: 'Fetch', kind: 'leftover-id', ref: 'DefAlerts0000003' },
     { path: 'pinData.Code[0].json.DefOrders0000001', kind: 'leftover-id', ref: 'DefOrders0000001' },
   ]);
+});
+
+test('resolveRefs: a token left for a folder whose name holds a raw ID is not a leftover, but an ID beside it is', () => {
+  const folder = 'orders-DefOrders0000001';
+  const opts = { ...STAGING, willExist: (l: string) => l === folder || FILES.includes(l) };
+  const token = `{{n8c:workflow:${folder}}}`;
+  const body = {
+    ...wf([
+      exec('Call', token),
+      // Without the token in between, neither side is an ID.
+      node('Code', CODE, { jsCode: `go('${token}'); a${token}DefBilling000002x; DefOrd${token}ers0000001` }),
+    ]),
+    pinData: { Code: [{ json: { [token]: 1 } }] },
+  };
+  const r = resolveRefs(body, opts);
+  assert.deepEqual(r.pending, [folder]);
+  assert.deepEqual(r.problems, [{ path: 'nodes[1].parameters.jsCode', node: 'Code', kind: 'leftover-id', ref: 'DefBilling000002' }]);
 });
 
 test('resolveRefs: an ID this environment also uses for a workflow is not a leftover', () => {
@@ -785,11 +804,10 @@ test('toTokens: a constant ID written as an expression becomes a token after its
 });
 
 test('toTokens: an inline agent\'s workflow IDs become tokens, in an object or in JSON text', () => {
-  const agent = inlineAgent([{ type: 'workflow', workflow: 'Orders', workflowId: 'DefOrders0000001' }], [{ type: 'workflow', workflowId: 'DefOrders0000001' }]);
+  const agent = inlineAgent([{ type: 'workflow', workflow: 'Orders', workflowId: 'DefOrders0000001' }]);
   const t = toTokens(wf([agentNode('Object', agent), agentNode('Text', JSON.stringify(agent))]), FROM_DEFAULT);
   for (const inline of [t.nodes[0].parameters.inlineAgent, JSON.parse(t.nodes[1].parameters.inlineAgent)]) {
     assert.equal(inline.config.tools[0].workflowId, '{{n8c:workflow:orders}}');
-    assert.equal(inline.config.config.guardrails.tools[0].tools[0].workflowId, '{{n8c:workflow:orders}}');
   }
 });
 
@@ -816,6 +834,20 @@ test('toTokens: a localId that cannot be written as a token leaves the raw ID', 
   assert.deepEqual(toTokens(body, odd), body);
 });
 
+test('toTokens then resolveRefs: a body that is not a workflow has its IDs tokenised under meta and connections too', () => {
+  const prompt = { name: 'Triage', meta: { owner: 'DefOrders0000001' }, connections: { route: 'DefAlerts0000003' }, text: 'Bill via DefBilling000002.' };
+  const tokens = toTokens(prompt, FROM_DEFAULT, { notWorkflow: true });
+  assert.deepEqual(tokens, {
+    name: 'Triage', meta: { owner: '{{n8c:workflow:orders}}' }, connections: { route: '{{n8c:workflow:alerts}}' }, text: 'Bill via {{n8c:workflow:billing}}.',
+  });
+  assert.deepEqual(resolveRefs(tokens, { ...DEFAULT, notWorkflow: true }).body, prompt);
+  const staging = resolveRefs(tokens, { ...STAGING, notWorkflow: true });
+  assert.deepEqual(staging.body, { name: 'Triage', meta: { owner: 'StgOrders0000001' }, connections: { route: 'StgAlerts0000003' }, text: 'Bill via StgBilling000002.' });
+  assert.deepEqual(staging.problems, []);
+  // Without the option the body is a workflow, as before: meta keeps its IDs.
+  assert.equal(toTokens(prompt, FROM_DEFAULT).meta.owner, 'DefOrders0000001');
+});
+
 test('toTokens: the input body is not changed', () => {
   const body = deepFreeze(wf([exec('Call', locator('DefOrders0000001'))], { errorWorkflow: 'DefAlerts0000003' }));
   const copy = structuredClone(body);
@@ -834,7 +866,7 @@ const pulledBody = (ids: Record<string, string>) => ({
     node('Pick', 'n8n-nodes-base.set', { value: `={{ $json.x === '${ids.alerts}' }}` }),
     node('Unknown', EXEC, { workflowId: { __rl: true, mode: 'id', value: '={{ $json.id }}' } }),
     node(`Run ${ids.orders}`, CODE, { jsCode: `$('Run ${ids.orders}')` }, { id: 'node-run' }),
-    agentNode('Ask', inlineAgent([{ type: 'workflow', workflow: 'Billing', workflowId: ids.billing }], [{ type: 'workflow', workflowId: ids.billing }])),
+    agentNode('Ask', inlineAgent([{ type: 'workflow', workflow: 'Billing', workflowId: ids.billing }])),
   ], { errorWorkflow: ids.alerts, callerIds: `${ids.orders}, ${ids.billing}` }),
   connections: { Route: { main: [[{ node: `Run ${ids.orders}`, type: 'main', index: 0 }]] } },
   meta: { n8cLocalId: 'caller' },
@@ -937,7 +969,6 @@ function randomBody(rand: (n: number) => number, localIds: string[], ids: Record
         { type: 'node', name: text(), node: { nodeType: TOOL, nodeTypeVersion: 2, nodeParameters: { ...source(), workflowId: idField() }, credentials: { a: { id: 'cred-1', name: 'c' } } } },
         { type: 'node', name: 'admin', node: { nodeType: 'n8n-nodes-base.n8n', nodeTypeVersion: 1, nodeParameters: { workflowId: raw(), note: text() } } },
       ],
-      config: { guardrails: { tools: [{ id: 'g', kind: 'pii', tools: [{ type: 'workflow', workflowId: idValue() }] }] } },
     },
   });
   const names: string[] = [];
