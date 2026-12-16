@@ -419,6 +419,19 @@ test('warnings: a call n8n would refuse to publish, what the overlay adds, notic
   } finally { p.done(); }
 });
 
+test('warnings: no call is reported to a workflow whose folder is gone, as n8c does not know whether n8n has it published', async () => {
+  const p = project();
+  try {
+    const def = environment('default', 'Def');
+    p.workflow('child', { name: 'Child', active: true, nodes: [trigger], connections: {} });
+    await deploy(p.root, def);
+    const child = await idOf(def, 'child');
+    rmSync(join(p.root, 'workflows', 'child'), { recursive: true });
+    p.workflow('main', { name: 'Main', active: true, nodes: [trigger, exec('Call', child)], connections: {} });
+    assert.deepEqual((await plan(p.root, def)).warnings, []);
+  } finally { p.done(); }
+});
+
 test('plan refuses a database that holds another environment\'s IDs and none of its own', async () => {
   const p = project();
   try {
