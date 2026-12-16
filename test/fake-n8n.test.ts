@@ -320,3 +320,191 @@ test('a webhook node saved without webhookId gets one from the server, on create
   const u = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { nodes: [hook] }));
   assert.match(u.body.nodes[0].webhookId, /^[0-9a-f-]{36}$/);
 });
+
+// ---- Publish and unpublish
+
+const exec = (name: string, workflowId: unknown, extra: Record<string, unknown> = {}, parameters: Record<string, unknown> = {}) => ({
+  id: `node-${name}`, name, type: 'n8n-nodes-base.executeWorkflow', typeVersion: 1.2, position: [0, 0],
+  parameters: { workflowId, ...parameters }, ...extra,
+});
+
+async function publish(n8n: FakeN8n, id: string, verb = 'activate'): Promise<{ status: number; body: any }> {
+  return call(n8n, 'POST', `${W}/${id}/${verb}`);
+}
+
+test('/activate publishes the current version on every version, and /deactivate unpublishes it', async () => {
+  for (const version of ['2.14', '2.22', '3.3'] as const) {
+    const n8n = one(version);
+    const a = await create(n8n, wf('A'));
+    const on = await publish(n8n, a.id);
+    assert.equal(on.status, 200, version);
+    assert.equal(on.body.activeVersionId, a.versionId);
+    assert.equal(on.body.versionId, a.versionId, 'publishing makes no new version');
+    assert.equal(on.body.active, true);
+    assert.notEqual(on.body.updatedAt, a.updatedAt);
+    const off = await call(n8n, 'POST', `${W}/${a.id}/deactivate`);
+    assert.equal(off.status, 200, version);
+    assert.equal(off.body.activeVersionId, null);
+    assert.equal(off.body.active, false);
+    assert.notEqual(off.body.updatedAt, on.body.updatedAt);
+    assert.deepEqual(n8n.workflows.get(a.id), off.body);
+  }
+});
+
+test('/publish and /unpublish exist only on 3.3', async () => {
+  for (const version of ['2.14', '2.22'] as const) {
+    const n8n = one(version);
+    const a = await create(n8n, wf('A'));
+    for (const verb of ['publish', 'unpublish']) {
+      const r = await publish(n8n, a.id, verb);
+      assert.equal(r.status, 404, `${version} ${verb}`);
+      assert.match(r.body.message, /no rule/);
+    }
+    assert.equal(n8n.workflows.get(a.id).activeVersionId, null);
+  }
+  const n8n = one('3.3');
+  const a = await create(n8n, wf('A'));
+  assert.equal((await publish(n8n, a.id, 'publish')).body.activeVersionId, a.versionId);
+  assert.equal((await publish(n8n, a.id, 'unpublish')).body.activeVersionId, null);
+});
+
+test('publish and unpublish of a workflow that does not exist are 404', async () => {
+  const n8n = one();
+  for (const verb of ['activate', 'deactivate', 'publish', 'unpublish']) assertNotFound(await publish(n8n, 'one0000000000999', verb));
+});
+
+test('the real clients publish and unpublish, and V2 reads published from activeVersionId', async () => {
+  const v3 = one('3.3');
+  const c3 = new N8nClientV3(v3.base, 'KEY', v3.fetch);
+  const a = await c3.createWorkflow(wf('A'));
+  await c3.activateWorkflow(a.id);
+  assert.deepEqual(v3.calls.at(-1), { method: 'POST', path: `${W}/${a.id}/publish` });
+  assert.equal((await c3.listWorkflows())[0].active, true);
+  await c3.deactivateWorkflow(a.id);
+  assert.equal((await c3.listWorkflows())[0].active, false);
+
+  const v14 = one('2.14');
+  const c2 = new N8nClientV2(v14.base, 'KEY', v14.fetch);
+  const b = await c2.createWorkflow(wf('B'));
+  await c2.activateWorkflow(b.id);
+  assert.deepEqual(v14.calls.at(-1), { method: 'POST', path: `${W}/${b.id}/activate` });
+  assert.equal(v14.workflows.get(b.id).activeVersionId, v14.workflows.get(b.id).versionId);
+});
+
+// ---- The sub-workflow check n8n makes before publishing
+
+test('publish refuses a fixed call to a workflow that does not exist, naming the node', async () => {
+  const n8n = one();
+  const a = await create(n8n, wf('A', { nodes: [exec('Call B', 'one0000000000999')] }));
+  const r = await publish(n8n, a.id);
+  assert.equal(r.status, 400);
+  assert.match(r.body.message, /"Call B"/);
+  assert.match(r.body.message, /one0000000000999/);
+  assert.equal(n8n.workflows.get(a.id).activeVersionId, null, 'nothing was published');
+});
+
+test('publish refuses a call to an unpublished workflow, and allows it once that one is published', async () => {
+  const n8n = one();
+  const b = await create(n8n, wf('B'));
+  const a = await create(n8n, wf('A', { nodes: [exec('Call B', b.id)] }));
+  const r = await publish(n8n, a.id);
+  assert.equal(r.status, 400);
+  assert.match(r.body.message, /"Call B"/);
+  assert.equal((await publish(n8n, b.id)).status, 200);
+  assert.equal((await publish(n8n, a.id)).status, 200);
+});
+
+test('the check reads the workflow ID as a string or as { value }, with or without source "database"', async () => {
+  const n8n = one();
+  const forms = [
+    exec('Plain', 'one0000000000999'),
+    exec('Locator', { __rl: true, value: 'one0000000000999', mode: 'list' }),
+    exec('Database', 'one0000000000999', {}, { source: 'database' }),
+  ];
+  for (const node of forms) {
+    const a = await create(n8n, wf(node.name, { nodes: [node] }));
+    const r = await publish(n8n, a.id);
+    assert.equal(r.status, 400, node.name);
+    assert.match(r.body.message, new RegExp(`"${node.name}"`));
+  }
+});
+
+test('the check names every node that fails it', async () => {
+  const n8n = one();
+  const a = await create(n8n, wf('A', { nodes: [exec('First', 'one0000000000998'), exec('Second', 'one0000000000999')] }));
+  const r = await publish(n8n, a.id);
+  assert.match(r.body.message, /"First".*"Second"/);
+});
+
+test('the check skips disabled nodes, other sources, expressions, the workflow itself, other node types and errorWorkflow', async () => {
+  const n8n = one();
+  const missing = 'one0000000000999';
+  const self = await create(n8n, wf('Self'));
+  const nodes = [
+    exec('Disabled', missing, { disabled: true }),
+    exec('Parameter', missing, {}, { source: 'parameter' }),
+    exec('Url', missing, {}, { source: 'url' }),
+    exec('Expression', `={{ "${missing}" }}`),
+    exec('Locator expression', { __rl: true, value: `={{ $json.id }}`, mode: 'id' }),
+    exec('No ID', undefined),
+    exec('Empty locator', { __rl: true, value: '', mode: 'list' }),
+    exec('Itself', self.id),
+    { ...exec('Tool', missing), type: '@n8n/n8n-nodes-langchain.toolWorkflow' },
+  ];
+  const r = await call(n8n, 'PUT', `${W}/${self.id}`, wf('Self', { nodes, settings: { errorWorkflow: missing } }));
+  assert.equal(r.status, 200);
+  const on = await publish(n8n, self.id);
+  assert.equal(on.status, 200, JSON.stringify(on.body));
+});
+
+test('the check looks one level deep and does not look for cycles', async () => {
+  const n8n = one();
+  // C <- B <- A, then C is unpublished: A still publishes, since only B is checked.
+  const c = await create(n8n, wf('C'));
+  await publish(n8n, c.id);
+  const b = await create(n8n, wf('B', { nodes: [exec('Call C', c.id)] }));
+  assert.equal((await publish(n8n, b.id)).status, 200);
+  assert.equal((await call(n8n, 'POST', `${W}/${c.id}/deactivate`)).status, 200, 'unpublishing never checks callers');
+  const a = await create(n8n, wf('A', { nodes: [exec('Call B', b.id)] }));
+  assert.equal((await publish(n8n, a.id)).status, 200);
+  // B now calls A back: a cycle, and both stay published.
+  const u = await call(n8n, 'PUT', `${W}/${b.id}`, wf('B', { nodes: [exec('Call A', a.id)] }));
+  assert.equal(u.status, 200);
+  assert.equal(u.body.activeVersionId, u.body.versionId);
+});
+
+// ---- Update of a published workflow publishes it as well
+
+test('update of a published workflow publishes the new version', async () => {
+  const n8n = one();
+  const a = await create(n8n, wf('A'));
+  await publish(n8n, a.id);
+  const u = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A2'));
+  assert.equal(u.status, 200);
+  assert.notEqual(u.body.versionId, a.versionId);
+  assert.equal(u.body.activeVersionId, u.body.versionId);
+  assert.equal(u.body.active, true);
+});
+
+test('update of an unpublished workflow keeps it unpublished and makes no publish check', async () => {
+  const n8n = one();
+  const a = await create(n8n, wf('A'));
+  const u = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { nodes: [exec('Call', 'one0000000000999')] }));
+  assert.equal(u.status, 200);
+  assert.equal(u.body.activeVersionId, null);
+});
+
+test('update of a published workflow whose check fails is 400, with the new content already saved', async () => {
+  const n8n = one();
+  const a = await create(n8n, wf('A'));
+  const on = (await publish(n8n, a.id)).body;
+  const r = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A2', { nodes: [exec('Call B', 'one0000000000999')] }));
+  assert.equal(r.status, 400);
+  assert.match(r.body.message, /"Call B"/);
+  const row = n8n.workflows.get(a.id);
+  assert.equal(row.name, 'A2');
+  assert.equal(row.nodes[0].name, 'Call B');
+  assert.notEqual(row.versionId, on.versionId, 'saved as a new version');
+  assert.equal(row.activeVersionId, on.versionId, 'the previous version stays published');
+  assert.equal(row.active, true);
+});

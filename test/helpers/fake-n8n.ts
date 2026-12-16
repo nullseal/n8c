@@ -33,6 +33,7 @@ const WORKFLOW_KEYS = ['name', 'nodes', 'connections', 'settings', 'staticData']
 const WORKFLOW_REQUIRED = ['name', 'nodes', 'connections', 'settings'];
 const READ_ONLY = ['id', 'active'];
 const WEBHOOK = 'n8n-nodes-base.webhook';
+const EXECUTE_WORKFLOW = 'n8n-nodes-base.executeWorkflow';
 
 type Reply = { status: number; body?: unknown };
 const ok = (body: unknown): Reply => ({ status: 200, body });
@@ -85,6 +86,38 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   }
   const withWebhookIds = (nodes: any[]) => nodes.map((n) => (n?.type === WEBHOOK && !n.webhookId ? { ...n, webhookId: randomUUID() } : n));
 
+  // A sub-workflow ID n8n can read without running anything: a string, or a
+  // resource locator's { value }, that is not an expression.
+  const fixedId = (v: any): string | undefined => {
+    const id = typeof v === 'string' ? v : typeof v?.value === 'string' ? v.value : undefined;
+    return id && !id.startsWith('=') ? id : undefined;
+  };
+  // n8n's check before publishing: every enabled Execute Workflow node that loads
+  // a fixed workflow from the database must call one that exists and is
+  // published, or the workflow itself. One level only; nothing else is checked.
+  function publishRefusal(row: any): Reply | undefined {
+    const problems: string[] = [];
+    for (const node of row.nodes) {
+      if (node?.type !== EXECUTE_WORKFLOW || node.disabled) continue;
+      const source = node.parameters?.source;
+      if (source !== undefined && source !== 'database') continue;
+      const target = fixedId(node.parameters?.workflowId);
+      if (target === undefined || target === row.id) continue;
+      const sub = workflows.get(target);
+      if (!sub) problems.push(`node "${node.name}" calls workflow ${target}, which does not exist`);
+      else if (sub.activeVersionId == null) problems.push(`node "${node.name}" calls workflow ${target}, which is not published`);
+    }
+    return problems.length ? badRequest(`Workflow "${row.name}" cannot be published: ${problems.join('; ')}`) : undefined;
+  }
+  function setPublished(row: any, on: boolean): Reply {
+    if (on) {
+      const refused = publishRefusal(row);
+      if (refused) return refused;
+    }
+    Object.assign(row, { activeVersionId: on ? row.versionId : null, active: on, updatedAt: now() });
+    return ok(row);
+  }
+
   const listed = (row: any) => { const { description: _omitted, ...rest } = row; return rest; };
 
   function page(rows: unknown[], query: URLSearchParams): Reply {
@@ -124,6 +157,9 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     // Left out means unchanged, as in n8n.
     if ('description' in body) row.description = body.description;
     if ('staticData' in body) row.staticData = body.staticData;
+    // Saving a published workflow publishes the new version too. When that is
+    // refused, the new content stays saved and the old version stays published.
+    if (row.activeVersionId != null) return setPublished(row, true);
     return ok(row);
   }
 
@@ -144,6 +180,12 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
       const row = workflows.get(id);
       if (!action && method === 'GET') return row ? ok(row) : notFound();
       if (!action && method === 'PUT') return updateWorkflow(row, body);
+      if (method === 'POST' && action) {
+        // /activate and /deactivate on every version; /publish and /unpublish from 3.x.
+        const on = action === 'activate' || (rank >= 2 && action === 'publish');
+        const off = action === 'deactivate' || (rank >= 2 && action === 'unpublish');
+        if (on || off) return row ? setPublished(row, on) : notFound();
+      }
     }
     return noRule;
   }
