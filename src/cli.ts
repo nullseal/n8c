@@ -8,7 +8,9 @@ import { checksum } from './checksum.ts';
 import { entityByKind } from './entities/index.ts';
 import { listEntity } from './engine/list.ts';
 import { pullEntity, isKindChanged, commitPullGeneration } from './engine/pull.ts';
-import { exportVersion, exportDocs } from './engine/transfer.ts';
+import { exportDocs, planVersion, refForm, writeExport, type ExportPlan, type Kept, type Units } from './engine/transfer.ts';
+import { readTree } from './engine/apply.ts';
+import { assertDatabaseForEnv } from './store/store.ts';
 import { buildSources, unitOverrides } from './engine/build.ts';
 import { createEntity } from './engine/generate.ts';
 import { initProject, initDb } from './engine/init.ts';
@@ -160,6 +162,24 @@ function printSecretWarnings(warnings: string[]): void {
   if (!warnings.length) return;
   console.error(`  ⚠ possible hardcoded secret(s) in exported files (n8c/ is committed — scrub & rotate):`);
   for (const w of warnings) console.error(`    - ${w}`);
+}
+
+// What an export left as it is in the files although it differs, and why.
+function printKept(kept: Kept[], title: string, force: boolean): void {
+  if (!kept.length) return;
+  console.log(notice(`! ${title}`));
+  for (const k of kept) {
+    const why = k.why === undefined ? '' : `kept, because ${k.why}`;
+    console.log(`    ${KIND_TO_SINGULAR[k.kind]}  ${renderResourceId(k)}${k.name}: ${maskSecrets([k.what, why].filter(Boolean).join('; '))}`);
+  }
+  if (!force) console.log(dim('  --force replaces files that differ; it deletes none of these.'));
+}
+
+// The code src/ units put into workflow nodes. One that does not build must block
+// neither a pull nor a rollback of the files: plan reports the build error.
+async function builtUnits(root: string): Promise<Units> {
+  try { return { codeByNode: (await buildSources(dirname(root))).codeByNode }; }
+  catch (e: any) { return { codeByNode: {}, error: String(e.message).split('\n')[0] }; }
 }
 
 // After a restore: the nodes whose restored code a src/<unit> replaces (unitOverrides).
@@ -477,14 +497,21 @@ export function buildProgram(): Command {
     .description('pull all entities from the active env and write them to files (use --no-export to skip files)')
     .option('--no-export', 'pull into the DB only; do not write files')
     .option('-y, --yes', 'skip the overwrite confirmation (for non-interactive use)')
+    .option('--force', 'also write files that pull leaves alone and reports: all of them from an environment that is not the default one, and those that read env or vars or that the overlay changes')
     .option('-m, --message <msg>')
     .action(async (opts) => {
       const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
+        const form = refForm(ctx, readConfig(process.cwd()));
+        await readTree(root, ctx, {}, []); // an overlay or ID list that cannot be read stops it here
+        await assertDatabaseForEnv(store, ctx.env);
+        // Every environment shares the files: from another one, none is written
+        // without --force, and there is nothing to confirm.
+        const writes = opts.export !== false && (ctx.isDefaultEnv !== false || !!opts.force);
         // pull rewrites files under the n8c root to mirror n8n's current state —
         // it OVERWRITES and PRUNES entity dirs, so any un-pulled local edits are
         // lost. Confirm first (unless --no-export, --yes, or the root is empty).
-        if (opts.export !== false && !opts.yes && dirHasEntities(root)) {
+        if (writes && !opts.yes && dirHasEntities(root)) {
           if (!process.stdin.isTTY) throw new Error('pull overwrites files under the n8c root (local edits are lost). Re-run with -y/--yes to confirm in a non-interactive shell.');
           const { createInterface } = await import('node:readline/promises');
           const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -502,9 +529,9 @@ export function buildProgram(): Command {
           let result;
           if (kind === 'prompts') {
             const { pullPromptsFromNodes } = await import('./engine/pull-prompts.ts');
-            result = await pullPromptsFromNodes(store, root, ctx);
+            result = await pullPromptsFromNodes(store, root, ctx, form);
           } else {
-            result = await pullEntity(store, desc, root, ctx);
+            result = await pullEntity(store, desc, root, ctx, form);
           }
           pulled.push({ g, kind, desc, result });
         }
@@ -542,19 +569,25 @@ export function buildProgram(): Command {
         // pulled — no re-read of a stored version). A per-kind failure is reported
         // but never aborts the whole pull (other kinds still export).
         if (opts.export !== false) {
-          // regenerate types first — the exported files `import type` from it
-          try { await writeTypesFile(store, ctx, root); console.log('  ' + info('↳ types regenerated')); }
-          catch (e: any) { console.error('  ' + `⚠ types skipped: ${maskSecrets(String(e?.message ?? e))}`); }
+          if (writes) {
+            // regenerate types first — the exported files `import type` from it
+            try { await writeTypesFile(store, ctx, root); console.log('  ' + info('↳ types regenerated')); }
+            catch (e: any) { console.error('  ' + `⚠ types skipped: ${maskSecrets(String(e?.message ?? e))}`); }
+          } else console.log('  ' + info(`↳ no file was changed: "${ctx.env}" is not the default environment, and every environment shares the files (--force writes them)`));
+          const units = await builtUnits(root);
+          const kept: Kept[] = [];
           for (const p of pulled) {
             if (!p.result.count) continue; // n8n has none: the folders stay as they are
             try {
-              const warns = await exportDocs(p.desc, root, p.result.docs, ctx);
-              console.log('  ' + info(`↳ exported ${p.g} to files`));
-              printSecretWarnings(warns);
+              const done = await exportDocs(p.desc, root, p.result.docs, ctx, { form, units, force: !!opts.force, idList: p.kind === 'workflows' });
+              if (writes) console.log('  ' + info(`↳ exported ${p.g} to files`));
+              printSecretWarnings(done.warnings);
+              kept.push(...done.kept);
             } catch (e: any) {
               console.error('  ' + `⚠ export skipped for ${p.g}: ${maskSecrets(String(e?.message ?? e))}`);
             }
           }
+          printKept(kept, writes ? 'left as they are in the files:' : `the files and "${ctx.env}" differ:`, !!opts.force);
         }
       } finally { await store.close(); }
     });
@@ -621,6 +654,7 @@ export function buildProgram(): Command {
   program.command('restore <generation>')
     .description('roll every kind back to a generation version (rollback); then `plan`/`apply`, or --apply now')
     .option('--apply', 'materialize → plan → apply in one shot (incident rollback)')
+    .option('--force', 'also write files that restore leaves alone and reports: all of them from an environment that is not the default one, and those that read env or vars or that the overlay changes')
     .action(async (ref: string, opts) => {
       const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
@@ -629,18 +663,35 @@ export function buildProgram(): Command {
         // every kind that generation covers.
         const perKind = await readGenerations(store, ctx);
         const vid = resolveGenerationRef(groupByGeneration(perKind), ref);
+        // Every environment shares the files, so from another one none is written
+        // without --force; what --apply deployed then would not be the release.
+        const writes = ctx.isDefaultEnv !== false || !!opts.force;
+        if (opts.apply && !writes) throw new Error(`restore --apply deploys the files it restored, and from "${ctx.env}", which is not the default environment, restore writes no file without --force — add --force`);
+        // Every kind is worked out before the first file changes, and all are written
+        // in one go: a rollback that stops halfway would leave no release at all.
+        const units = await builtUnits(root);
+        const opt = { form: refForm(ctx, readConfig(process.cwd())), units, force: !!opts.force };
+        const plans: ExportPlan[] = [];
         for (const { kind, versions } of perKind) {
           if (!versions.some((v: any) => v.versionId === vid)) continue; // not part of this generation
-          printSecretWarnings(await exportVersion(store, entityByKind[kind], root, vid, ctx));
-          console.log(`restored ${KIND_TO_SINGULAR[kind] ?? kind} → files.`);
-          if (kind === 'workflows') {
-            // A unit that does not build must not block a rollback of the files: plan
-            // reports the build error, and until it builds there is nothing to compare.
-            const units = await buildSources(dirname(root)).catch(() => undefined);
-            if (units) printUnitOverrides(unitOverrides(await store.getVersion(kind, vid), units.codeByNode));
-          }
+          plans.push(await planVersion(store, entityByKind[kind], root, vid, ctx, opt));
         }
-        console.log(`generation ${hash(ref)} (${vid}) restored.`);
+        writeExport(root, plans);
+        const kept = plans.flatMap((p) => p.kept);
+        if (!writes) {
+          console.log(notice(`! nothing was restored: "${ctx.env}" is not the default environment, and every environment shares the files — --force writes them`));
+          printKept(kept, 'the files and the release differ:', false);
+          return;
+        }
+        for (const p of plans) {
+          printSecretWarnings(p.warnings);
+          console.log(`restored ${KIND_TO_SINGULAR[p.kind]} → files.`);
+          if (p.kind !== 'workflows') continue;
+          const restored = (await store.getVersion(p.kind, vid)).filter((d) => p.holds.includes(d.localId));
+          printUnitOverrides(unitOverrides(restored, units.codeByNode));
+        }
+        printKept(kept, 'not restored:', !!opts.force);
+        console.log(`generation ${hash(ref)} (${vid}) restored${kept.length ? ', except what is listed above' : ''}.`);
         if (!opts.apply) { console.log('Run `n8c plan` to preview, `n8c apply` to deploy.'); return; }
         const { computePlan, writeState } = await import('./engine/state.ts');
         const { applyFromState } = await import('./engine/apply-state.ts');

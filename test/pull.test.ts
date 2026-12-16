@@ -80,8 +80,8 @@ test('exportDocs renders straight from docs, no store lookup', async () => {
   const root = mkdtempSync(join(tmpdir(), 'n8c-'));
   try {
     const docs = [{ localId: 'p1', name: 'main', body: { key: 'main', content: 'hi' }, checksum: 'c1' }];
-    const warns = await exportDocs(prompt, root, docs);
-    assert.deepEqual(warns, []);
+    const { warnings, kept } = await exportDocs(prompt, root, docs);
+    assert.deepEqual([warnings, kept], [[], []]);
     const applyTs = readFileSync(join(root, 'prompts', 'p1', 'apply.ts'), 'utf8');
     assert.match(applyTs, /"key": "main"/);
     assert.ok(existsSync(join(root, 'prompts', 'p1', 'metadata.json')));

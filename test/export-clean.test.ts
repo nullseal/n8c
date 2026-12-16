@@ -17,6 +17,8 @@ test('export wipes the entity folder first (drops a stale nodes/ split)', async 
     // pre-existing stale content in the destination folder
     const dir = join(root, 'workflows', 'w1');
     mkdirSync(join(dir, 'nodes', 'old'), { recursive: true });
+    writeFileSync(join(dir, 'metadata.json'), '{"name":"flow"}\n');
+    writeFileSync(join(dir, 'nodes', 'old', 'metadata.json'), '{"name":"Old","type":"x","typeVersion":1,"position":[0,0]}\n');
     writeFileSync(join(dir, 'nodes', 'old', 'apply.ts'), 'export default {};\n');
     writeFileSync(join(dir, 'stale.txt'), 'leftover');
 

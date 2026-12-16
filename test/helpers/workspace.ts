@@ -59,6 +59,8 @@ export async function workspace(t: TestContext, config: Record<string, unknown> 
     if (!fake) throw new Error(`no fake n8n answers ${url}`);
     return fake.fetch(url, init);
   });
+  // What each environment's file holds, so adding a variable never reads a file back.
+  const settings: Record<EnvName, string> = { default: '', prod: '' };
   const lines: string[] = [];
   t.mock.method(console, 'log', (...a: unknown[]) => { lines.push(a.join(' ')); });
   t.mock.method(console, 'error', (...a: unknown[]) => { lines.push(a.join(' ')); });
@@ -109,13 +111,15 @@ export async function workspace(t: TestContext, config: Record<string, unknown> 
       const s = await createStore('sqlite', { SQLITE_PATH: join(dir, SQLITE[env]) } as any, {});
       try { return await use(s); } finally { await s.close(); }
     },
-    variable(env, name, value) { w.write(envFileName(env), `${w.read(envFileName(env))}${name}=${value}\n`); },
+    variable(env, name, value) { settings[env] += `${name}=${value}\n`; w.write(envFileName(env), settings[env]); },
   };
 
   w.write('n8c.config.json', JSON.stringify({ database: 'sqlite', ...config }, null, 2) + '\n');
   for (const env of ['default', 'prod'] as const) {
-    w.write(envFileName(env),
-      `N8N_BASE=${n8n[env].base}\nN8N_API_KEY=test-key\nSQLITE_PATH=${SQLITE[env]}\nN8C_CREDENTIAL_ENCRYPTION_KEY=${'k'.repeat(32)}\n`);
+    w.variable(env, 'N8N_BASE', n8n[env].base);
+    w.variable(env, 'N8N_API_KEY', 'test-key');
+    w.variable(env, 'SQLITE_PATH', SQLITE[env]);
+    w.variable(env, 'N8C_CREDENTIAL_ENCRYPTION_KEY', 'k'.repeat(32));
     await w.cli(...(env === 'default' ? [] : ['-e', env]), 'init', '--db-only');
   }
   return w;
