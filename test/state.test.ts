@@ -809,12 +809,14 @@ test('applyFromState: creating a workflow pushes it as new and records the id n8
     writeWorkflow(nroot, 'w1', 'W', [{ id: 'n1', name: 'A', parameters: {} }]);
     const store = new MemoryStore();
     const created: any[] = [];
-    const n8n = { listWorkflows: async () => [], createWorkflow: async (b: any) => { created.push(b); return { id: 'NEW1' }; } };
+    const updated: any[] = [];
+    const n8n = { listWorkflows: async () => [], createWorkflow: async (b: any) => { created.push(b); return { id: 'NEW1' }; }, updateWorkflow: async (id: string, b: any) => { updated.push([id, b.nodes.length]); } };
     const state: State = { env: 'default', n8cVersion: '0', createdAt: '', desiredChecksum: '', summary: { create: 1, update: 0, noop: 0, delete: 0 },
       resources: [{ kind: 'workflows', localId: 'w1', name: 'W', action: 'create', fromChecksum: null, toChecksum: 'x' }], applied: null };
     const done = await applyFromState(store, nroot, ctxOf(store, n8n), state);
     assert.deepEqual(done.applied!.ok, ['w1']);
-    assert.equal(created.length, 1, 'created on n8n');
+    assert.deepEqual(created, [{ name: 'W', nodes: [], connections: {}, settings: {} }], 'created on n8n, without its content');
+    assert.deepEqual(updated, [['NEW1', 1]], 'which follows');
     assert.deepEqual(await store.getDefinitions('default', 'workflows'), { w1: 'NEW1' });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

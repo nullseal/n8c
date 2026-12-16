@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { removedFromFiles, prepareWorkflow } from '../src/entities/workflow.ts';
-import { computePlan, desiredBundleChecksum, desiredByKind, type State } from '../src/engine/state.ts';
+import { computePlan, desiredBundleChecksum, type State } from '../src/engine/state.ts';
 import { applyFromState } from '../src/engine/apply-state.ts';
 import { readTree } from '../src/engine/apply.ts';
 import { checksum } from '../src/checksum.ts';
@@ -61,15 +61,10 @@ async function plan(root: string, e: Env, opts: { destroy?: boolean } = {}): Pro
   const state = await computePlan(e.store, root, e.ctx, { destroy: !!opts.destroy, version: '0', onWarning: (m) => warnings.push(m) });
   return { state, warnings };
 }
-// Plan and apply until nothing is left: a workflow that calls one this plan creates
-// is pushed once that one has an ID (the order of a single apply is not this piece's).
+// Plan and apply once; everything must go through.
 async function deploy(root: string, e: Env): Promise<void> {
-  for (let round = 0; round < 3; round++) {
-    const { state } = await plan(root, e);
-    if (!state.resources.some((r) => r.action !== 'noop')) return;
-    await applyFromState(e.store, root, e.ctx, state);
-  }
-  assert.fail('the tree did not deploy in three rounds');
+  const { state } = await plan(root, e);
+  assert.deepEqual((await applyFromState(e.store, root, e.ctx, state)).applied!.failed, []);
 }
 const row = (state: State, kind: string, localId: string) => state.resources.find((r) => r.kind === kind && r.localId === localId)!;
 const onServer = (e: Env, name: string) => [...e.fake.workflows.values()].find((w) => w.name === name);
@@ -242,7 +237,9 @@ test('forbidden text in a credential fails the plan and the push, naming the fie
     p.overlay('staging', "export default { forbid: ['prod.example.com'] };\n");
     const lines = ['data.host', 'data.password'].map((at) => `  • credential "db": ${at}: holds "prod.example.com", which n8c.overlay.staging.ts forbids — give this environment's value in the overlay`).join('\n');
     await assert.rejects(plan(p.root, stg), { message: `validation failed (2):\n${lines}` });
-    await assert.rejects(desiredByKind(p.root, stg.ctx, 'credentials', {}), { message: `credentials cannot be written (2):\n${lines}` });
+    const saved: any = { env: 'staging', resources: [{ kind: 'credentials', localId: 'db', name: 'DB', action: 'create' }], applied: null };
+    await assert.rejects(applyFromState(stg.store, p.root, stg.ctx, saved), { message: `this plan cannot be applied (2), and nothing was changed — correct it and run \`n8c plan\` again:\n${lines}` });
+    assert.equal(stg.fake.credentials.size, 0);
     p.overlay('staging', "export default { forbid: ['prod.example.com'], credentials: { db: { data: { host: 'db.stg.example.com', password: 'other-pass' } } } };\n");
     assert.equal(row((await plan(p.root, stg)).state, 'credentials', 'db').action, 'create');
   } finally { p.done(); }

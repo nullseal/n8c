@@ -233,7 +233,7 @@ test('a workflow created but not activated keeps its id: the row fails, the mapp
   assert.deepEqual(retry.applied!.ok, ['w1']);
   assert.deepEqual(retry.applied!.failed, []);
   assert.equal(fake.count('POST', '/api/v1/workflows'), 1, 'no second workflow is created');
-  assert.equal(fake.count('PUT', '/api/v1/workflows/W1'), 1, 'the retry updates the created one');
+  assert.equal(fake.count('PUT', '/api/v1/workflows/W1'), 2, 'each attempt sends the content to the created one');
   assert.equal(fake.workflows.length, 1);
   assert.equal(fake.workflows[0].active, true);
 });

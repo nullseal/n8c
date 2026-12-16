@@ -80,6 +80,16 @@ export interface Prepared {
   notices: string[];  // worth telling; never block
 }
 
+// n8n before 2.16 stores no workflow description, and nothing in its answers tells that
+// from a description someone removed. So a push that had to leave one out records which
+// one, per environment under this kind, and the plan does not list that same
+// description as a change again.
+export const REFUSED_DESCRIPTIONS = 'refusedDescriptions';
+// Never the same for two workflows: a store keeps each recorded value once.
+export function descriptionMark(localId: string, description: unknown): string {
+  return checksum([localId, stripManagedMarker(description)]);
+}
+
 // What a push sends for one workflow, and whether it may be sent: credential
 // bindings mapped to this environment's credentials, only the writable keys,
 // workflow references replaced with this environment's IDs, then forbidden text
@@ -111,6 +121,9 @@ export async function prepareWorkflow(ctx: EntityContext, localId: string, body:
     if (ids === null || (typeof ids === 'string' && ids.trim() === '')) out.settings.callerIds = '';
   }
   if (isRecord(out.settings)) for (const k of removedFromFiles(opts.previous, out, opts.server).unset) out.settings[k] = UNSET_SETTINGS[k];
+  if (opts.plan && opts.server !== undefined && hasDescription(out) && !hasDescription(opts.server)) {
+    if ((await ctx.getDefinitions(REFUSED_DESCRIPTIONS))[localId] === descriptionMark(localId, out.description)) delete out.description;
+  }
   const label = `workflow "${localId}"`;
   const lines = refLines(label, ctx.env, r, lookups);
   return {
@@ -120,12 +133,12 @@ export async function prepareWorkflow(ctx: EntityContext, localId: string, body:
   };
 }
 
-// The body a push sends, or an error listing every reason it may not be sent.
-async function pushBody(ctx: EntityContext, localId: string, body: unknown, defs: Record<string, unknown>): Promise<unknown> {
-  const p = await prepareWorkflow(ctx, localId, body, defs);
+// What a push sends, or an error listing every reason it may not be sent.
+export async function preparePush(ctx: EntityContext, localId: string, body: unknown, defs: Record<string, unknown>, opts: { previous?: unknown; server?: unknown } = {}): Promise<Prepared> {
+  const p = await prepareWorkflow(ctx, localId, body, defs, opts);
   if (p.problems.length) throw new Error(`workflow "${localId}" cannot be sent (${p.problems.length}):\n` + p.problems.map((x) => `  • ${x}`).join('\n'));
   if (p.pending.length) throw new Error(`workflow "${localId}" calls ${p.pending.join(', ')}, which has no n8n ID in this environment yet — push ${p.pending.length > 1 ? 'them' : 'it'} first`);
-  return p.body;
+  return p;
 }
 
 export const workflow: EntityDescriptor = {
@@ -146,7 +159,7 @@ export const workflow: EntityDescriptor = {
     return docs.length ? [{ kind: 'prompts', docs }] : [];
   },
   async beforePush(ctx: EntityContext, body: unknown, defs: Record<string, unknown>): Promise<unknown> {
-    return pushBody(ctx, String((body as any)?.name ?? 'workflow'), body, defs);
+    return (await preparePush(ctx, String((body as any)?.name ?? 'workflow'), body, defs)).body;
   },
   async pushToServer(ctx, docs, status): Promise<Record<string, unknown>> {
     const defs = await ctx.getDefinitions('credentials');
@@ -156,7 +169,7 @@ export const workflow: EntityDescriptor = {
       const existingId = wfDefs[d.localId] as string | undefined;
       // unchanged & already deployed → keep the id, skip the re-PUT (which republishes).
       if (existingId && status?.[d.localId] === 'identical') { mapping[d.localId] = existingId; continue; }
-      const remapped = await pushBody(ctx, d.localId, d.body, defs) as any;
+      const remapped = (await preparePush(ctx, d.localId, d.body, defs)).body;
       // staticData is n8n's live runtime state (polling cursors, dedupe keys). n8n's
       // update persists it when sent (WorkflowService.update lists 'staticData' in
       // fieldsToUpdate), so re-sending the last-pulled copy would rewind it. Send it on

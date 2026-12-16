@@ -441,20 +441,6 @@ export async function resolvePromptDocs(ctx: EntityContext, kind: string, docs: 
 
 // Forbidden text in what n8n gets for each credential: looked for in the files'
 // bodies, as a Doc's data may be encrypted.
-function forbiddenInCredentials(ctx: EntityContext, tree: Tree, forbid: readonly string[]): string[] {
+export function forbiddenInCredentials(ctx: EntityContext, tree: Tree, forbid: readonly string[]): string[] {
   return tree.entries.credentials.flatMap((e) => forbiddenLines(`credential "${e.localId}"`, ctx.env, e.body, forbid));
-}
-
-// The desired doc bodies for a kind, indexed by localId (rebuilt from files).
-// Prompts and prompt contents carry their resolved body for the live doc, and
-// none is written while a reference or forbidden text is wrong. Nor is a credential
-// holding forbidden text; a workflow is checked when it is pushed.
-export async function desiredByKind(root: string, ctx: EntityContext, kind: string, codeByNode: Record<string, string>): Promise<Map<string, Doc>> {
-  const tree = await readTree(root, ctx, kind === 'workflows' ? codeByNode : {}, [kind]);
-  let docs = await buildDocs(entityByKind[kind], root, ctx, {}, tree);
-  let problems: string[] = [];
-  if (kind === 'prompts' || kind === 'promptContents') ({ docs, problems } = await resolvePromptDocs(ctx, kind, docs));
-  if (kind === 'credentials') problems = forbiddenInCredentials(ctx, tree, (await refOptionsFor(ctx)).forbid);
-  if (problems.length) throw new Error(`${kind} cannot be written (${problems.length}):\n` + problems.map((p) => `  • ${p}`).join('\n'));
-  return new Map(docs.map((d) => [d.localId, d]));
 }

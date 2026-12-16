@@ -32,7 +32,7 @@ function flatWorkflow(root: string, id: string, body: any): void {
 const exec = (name: string, workflowId: unknown) => ({ id: `id-${name}`, name, type: EXEC, typeVersion: 1, position: [0, 0], parameters: { workflowId } });
 
 // A project with three workflow folders and the default environment's ID list.
-async function setup(env: string, ids: Record<string, string>, overlay?: string): Promise<{ p: ReturnType<typeof project>; ctx: any }> {
+async function setup(env: string, ids: Record<string, string>, overlay?: string): Promise<{ p: ReturnType<typeof project>; ctx: any; store: MemoryStore }> {
   const p = project();
   for (const id of ['orders', 'billing', 'reports']) flatWorkflow(p.root, id, { name: id, nodes: [], connections: {} });
   write(join(p.root, 'workflow-ids.json'), JSON.stringify(LISTED));
@@ -45,7 +45,7 @@ async function setup(env: string, ids: Record<string, string>, overlay?: string)
     getDefinitions: (k: string) => store.getDefinitions(env, k),
   };
   await readTree(p.root, ctx, {}, ['workflows']); // as every plan and apply does first
-  return { p, ctx };
+  return { p, ctx, store };
 }
 
 test('prepareWorkflow: the default environment sends its listed raw IDs as written and records the use', async () => {
@@ -240,16 +240,20 @@ test('prompts: source.workflow becomes this environment\'s ID where the workflow
   } finally { def.p.done(); }
 });
 
-test('desiredByKind gives prompt contents their resolved body, and refuses one with a problem', async () => {
-  const { desiredByKind } = await import('../src/engine/state.ts');
-  const { p, ctx } = await setup('staging', STAGING_IDS);
+test('apply gives prompt contents their resolved body, and writes none of them when one has a problem', async () => {
+  const { applyFromState } = await import('../src/engine/apply-state.ts');
+  const { p, ctx, store } = await setup('staging', STAGING_IDS);
+  const row = (localId: string): any => ({ kind: 'promptContents', localId, name: localId, action: 'create', fromChecksum: null, toChecksum: 'x' });
+  const state = (...ids: string[]): any => ({ env: 'staging', n8cVersion: '0', createdAt: '', desiredChecksum: '', summary: {}, resources: ids.map(row), applied: null });
   try {
     write(join(p.root, 'prompt-contents', 'faq', 'metadata.json'), JSON.stringify({ name: 'faq' }));
     write(join(p.root, 'prompt-contents', 'faq', 'apply.ts'), 'export default { key: "faq", content: "Call {{n8c:workflow:orders}}" };\n');
-    const docs = await desiredByKind(p.root, ctx, 'promptContents', {});
-    assert.deepEqual(docs.get('faq')!.resolved, { key: 'faq', content: 'Call StgOrders0000001' });
-    write(join(p.root, 'prompt-contents', 'faq', 'apply.ts'), 'export default { key: "faq", content: "Call {{n8c:workflow:gone}}" };\n');
-    await assert.rejects(desiredByKind(p.root, ctx, 'promptContents', {}), /^Error: promptContents cannot be written \(1\):\n  • prompt content "faq": content: \{\{n8c:workflow:gone\}\} names workflow "gone"/);
+    write(join(p.root, 'prompt-contents', 'other', 'metadata.json'), JSON.stringify({ name: 'other' }));
+    write(join(p.root, 'prompt-contents', 'other', 'apply.ts'), 'export default { key: "other", content: "Call {{n8c:workflow:gone}}" };\n');
+    await assert.rejects(applyFromState(store, p.root, ctx, state('faq', 'other')), /^Error: this plan cannot be applied \(1\), and nothing was changed[^\n]*\n  • prompt content "other": content: \{\{n8c:workflow:gone\}\} names workflow "gone"/);
+    assert.deepEqual(await store.getLive('promptContents'), []);
+    await applyFromState(store, p.root, ctx, state('faq'));
+    assert.deepEqual((await store.getLive('promptContents'))[0].resolved, { key: 'faq', content: 'Call StgOrders0000001' });
   } finally { p.done(); }
 });
 
