@@ -3,13 +3,21 @@
 // by that environment's raw n8n ID). Each environment has its own n8n IDs, so a
 // reference is rewritten to this environment's ID right before comparing or
 // pushing. The failure this module exists to prevent is one environment's
-// workflow ID reaching another: whatever it cannot map is reported, never
-// guessed.
+// workflow ID reaching another: whatever it cannot map, or leaves behind, is
+// reported, never guessed.
 //
 // Pure: no files, no network, no store. The caller supplies the lookups.
 
-export interface RefProblem { path: string; node?: string; kind: 'malformed-token' | 'unknown-workflow' | 'unlisted-id'; ref: string; }
+export interface RefProblem {
+  path: string; node?: string; ref: string;
+  kind: 'malformed-token' | 'unknown-workflow' | 'unlisted-id' | 'leftover-id' | 'duplicate-name';
+}
+// blocksPublish: n8n checks this reference when publishing. A workflow calling
+// itself counts too (blocksPublish: true); n8n accepts that call, and
+// publishOrder leaves self-calls out.
 export interface RefUse { localId: string; path: string; node?: string; blocksPublish: boolean; }
+// Worth telling, but never blocks a plan.
+export interface RefNotice { path: string; node?: string; ref: string; kind: 'n8n-api-node' | 'caller-dropped'; }
 export interface RefOptions {
   isDefaultEnv: boolean;
   idOf(localId: string): string | undefined;   // this environment's n8n ID, if the workflow exists there
@@ -20,10 +28,9 @@ export interface RefOptions {
 const EXECUTE_WORKFLOW = 'n8n-nodes-base.executeWorkflow';
 // Nodes whose parameters.workflowId names a workflow of the same n8n.
 const WORKFLOW_ID_NODES = new Set([EXECUTE_WORKFLOW, '@n8n/n8n-nodes-langchain.toolWorkflow', '@n8n/n8n-nodes-langchain.retrieverWorkflow']);
-// The n8n API node (and its AI tool form) talks to whichever n8n its credential
-// points to, so an ID in it may belong to another instance entirely: never
-// rewrite it.
-const N8N_API_NODES = new Set(['n8n-nodes-base.n8n', 'n8n-nodes-base.n8nTool']);
+// The n8n API node talks to whichever n8n its credential points to, so an ID in
+// it may belong to another instance entirely: never rewrite it.
+const N8N_API_NODE = 'n8n-nodes-base.n8n';
 // Node keys that are identities, not references: n8n's own node id and webhook
 // path, and credential bindings (another piece maps those).
 const FIXED_NODE_KEYS = new Set(['id', 'webhookId', 'credentials']);
@@ -51,16 +58,20 @@ interface Site { path: string; node?: string; blocks: boolean; }
 
 // What to do with the two kinds of string in a body.
 interface Visitor {
-  // An ID field's value (not an expression, not empty). dropCache: a locator
-  // holding the value loses cachedResultName and cachedResultUrl.
-  id(value: string, at: Site): { value: string; dropCache: boolean };
+  // An ID field's value (a string that is not an expression, or a number).
+  // dropCache: a locator holding the value loses cachedResultName and
+  // cachedResultUrl.
+  id(value: string | number, at: Site): { value: string; dropCache: boolean };
   text(value: string, at: Site): string;
 }
 
-export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefUse[]; pending: string[]; problems: RefProblem[] } {
+export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefUse[]; pending: string[]; problems: RefProblem[]; notices: RefNotice[] } {
   const uses: RefUse[] = [];
   const pending = new Set<string>();
   const problems: RefProblem[] = [];
+  const notices: RefNotice[] = [];
+  // This environment's IDs the walk wrote: never leftovers.
+  const own = new Set<string>();
   const isDefault = opts.isDefaultEnv;
 
   const use = (localId: string, at: Site): void => {
@@ -68,15 +79,18 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
       ? { localId, path: at.path, blocksPublish: at.blocks }
       : { localId, path: at.path, node: at.node, blocksPublish: at.blocks });
   };
-  const problem = (kind: RefProblem['kind'], ref: string, at: Site): void => {
+  const problem = (kind: RefProblem['kind'], ref: string, at: Spot): void => {
     problems.push(at.node === undefined ? { path: at.path, kind, ref } : { path: at.path, node: at.node, kind, ref });
+  };
+  const notice = (kind: RefNotice['kind'], ref: string, at: Spot): void => {
+    notices.push(at.node === undefined ? { path: at.path, kind, ref } : { path: at.path, node: at.node, kind, ref });
   };
   // A reference to a known localId, in any environment. What cannot be mapped
   // to this environment's ID is written as a token, so no foreign ID survives.
   const resolve = (localId: string, written: string, at: Site): string => {
     use(localId, at);
     const id = opts.idOf(localId);
-    if (typeof id === 'string') return id;
+    if (typeof id === 'string') { own.add(id); return id; }
     if (opts.willExist(localId)) pending.add(localId);
     else problem('unknown-workflow', written, at);
     return tokenOf(localId);
@@ -86,8 +100,9 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
   const textIds = Object.keys(opts.listedIds).filter((id) => id.length >= MIN_TEXT_ID).sort((a, b) => b.length - a.length);
   const textRe = textPattern(textIds.length ? `${WORD_EDGE_BEFORE}(?:${textIds.map(escapeRegExp).join('|')})${WORD_EDGE_AFTER}` : undefined);
 
-  const visitor: Visitor = {
-    id(value, at) {
+  const w = newWalk({
+    id(raw, at) {
+      const value = String(raw);
       const dropCache = !isDefault;
       if (TOKEN_START.test(value)) {
         const m = EXACT_TOKEN.exec(value);
@@ -115,10 +130,35 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
         },
       });
     },
-  };
+  });
+  const out = walkBody(body, w);
 
-  const out = walkBody(body, visitor);
-  return { body: out, uses, pending: [...pending].sort(), problems };
+  // Replacing goes by whole words, so a listed ID can stay behind: inside a
+  // longer word, straight after an escape such as \n, URL-encoded, or in a key.
+  // Outside the default environment every key and string the walk wrote is
+  // searched for listed IDs as plain text, except this environment's own IDs.
+  if (!isDefault) {
+    for (const localId of new Set(Object.values(opts.listedIds))) {
+      const id = opts.idOf(localId);
+      if (typeof id === 'string') own.add(id);
+    }
+    const left = Object.keys(opts.listedIds).filter((id) => id.length >= MIN_TEXT_ID && !own.has(id));
+    if (left.length) {
+      const any = new RegExp(left.map(escapeRegExp).join('|'));
+      const seen = new Set<string>(); // one report per ID and path
+      eachString(out, '', undefined, false, w, (s, at, other) => {
+        if (!any.test(s)) return;
+        for (const id of left) {
+          const key = `${at.path}\n${id}`;
+          if (!s.includes(id) || seen.has(key)) continue;
+          seen.add(key);
+          if (other) notice('n8n-api-node', id, at);
+          else problem('leftover-id', id, at);
+        }
+      });
+    }
+  }
+  return { body: out, uses, pending: [...pending].sort(), problems, notices };
 }
 
 // The opposite direction, for a body pulled from n8n: every raw ID that
@@ -132,8 +172,9 @@ export function toTokens<T>(body: T, localIdOf: (n8nId: string) => string | unde
     return typeof localId === 'string' && TOKENABLE.test(localId) ? tokenOf(localId) : undefined;
   };
   const textRe = textPattern(ANY_TEXT_ID);
-  return walkBody(body, {
-    id(value) {
+  return walkBody(body, newWalk({
+    id(raw) {
+      const value = String(raw);
       const token = TOKEN_START.test(value) ? undefined : tokenFor(value);
       return token === undefined ? { value, dropCache: false } : { value: token, dropCache: true };
     },
@@ -142,7 +183,7 @@ export function toTokens<T>(body: T, localIdOf: (n8nId: string) => string | unde
       malformed: () => {},
       word: (raw) => tokenFor(raw) ?? raw,
     }),
-  });
+  }));
 }
 
 const TOKENABLE = /^[^\s{}]+$/;
@@ -204,68 +245,104 @@ const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const IDENT = /^[A-Za-z_$][\w$]*$/;
-// Never called for a top-level key: walkBody names those itself.
 const childPath = (path: string, key: string): string =>
-  IDENT.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`;
+  (IDENT.test(key) ? (path === '' ? key : `${path}.${key}`) : `${path}[${JSON.stringify(key)}]`);
 
 // A string that may hold an ID: an expression (=…) is ordinary text, and an
 // empty field references nothing. Old exports can hold numeric IDs.
 const isIdValue = (v: unknown): v is string | number =>
   (typeof v === 'string' && v !== '' && !v.startsWith('=')) || (typeof v === 'number' && Number.isFinite(v));
 
-function walkBody<T>(body: T, v: Visitor): T {
-  if (!isRecord(body)) return walk(body, '', undefined, v) as T;
+// A place in the body, for problems and notices.
+interface Spot { path: string; node?: string; }
+
+// Parts the walk copies as they are. The search for leftover IDs skips "kept"
+// parts (identities, credentials, meta) and reads "other-n8n" parts (the n8n
+// API node, whose IDs may belong to another n8n) for notices only.
+type Region = 'kept' | 'other-n8n';
+
+// One walk over one body.
+interface Walk {
+  v: Visitor;
+  regions: Map<string, Region>; // by path
+  names: Map<string, string>;   // path of a node -> its name in the files
+  renamed: Map<string, string>; // node names the walk changed: as written -> as sent
+}
+const newWalk = (v: Visitor): Walk => ({ v, regions: new Map(), names: new Map(), renamed: new Map() });
+
+function walkBody<T>(body: T, w: Walk): T {
+  if (!isRecord(body)) return walk(body, '', undefined, w) as T;
   // Nodes first: a node name is ordinary text, and where it changes, the
-  // connections and pin data that name the node change with it (expressions
-  // naming it are ordinary text, so they change the same way).
-  const renamed = new Map<string, string>();
-  const nodes = Array.isArray(body.nodes) ? body.nodes.map((n, i) => walkNode(n, `nodes[${i}]`, v, renamed)) : undefined;
+  // connections, pin data and static data that name the node change with it
+  // (expressions naming it are ordinary text, so they change the same way).
+  const nodes = Array.isArray(body.nodes) ? body.nodes.map((n, i) => walkNode(n, `nodes[${i}]`, w)) : undefined;
   // fromEntries, here and below, defines own keys: a "__proto__" key stays a key
   // (assigning out[k] would set the prototype instead).
   return Object.fromEntries(Object.entries(body).map(([k, x]) => {
-    if (k === 'meta') return [k, structuredClone(x)];
+    const p = childPath('', k);
+    if (k === 'meta') return [k, kept(x, p, w)];
     if (k === 'nodes' && nodes) return [k, nodes];
-    if (k === 'connections') return [k, renameConnections(x, renamed)];
-    if (k === 'settings' && isRecord(x)) return [k, walkSettings(x, v)];
-    if (k === 'pinData' && isRecord(x)) return [k, renameKeys(walk(x, k, undefined, v) as Record<string, unknown>, renamed)];
-    return [k, walk(x, k, undefined, v)];
+    if (k === 'connections') return [k, renameConnections(x, w.renamed)];
+    if (k === 'settings' && isRecord(x)) return [k, walkSettings(x, p, w)];
+    if (k === 'pinData' && isRecord(x)) return [k, renameKeys(walk(x, p, undefined, w) as Record<string, unknown>, w.renamed, '')];
+    // n8n keeps a node's static data under "node:<its name>".
+    if (k === 'staticData' && isRecord(x)) return [k, renameKeys(walk(x, p, undefined, w) as Record<string, unknown>, w.renamed, 'node:')];
+    return [k, walk(x, p, undefined, w)];
   })) as T;
 }
 
 // Ordinary values: every string is text.
-function walk(value: unknown, path: string, node: string | undefined, v: Visitor): unknown {
-  if (typeof value === 'string') return v.text(value, { path, node, blocks: false });
-  if (Array.isArray(value)) return value.map((x, i) => walk(x, `${path}[${i}]`, node, v));
-  if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([k, x]) => [k, walk(x, childPath(path, k), node, v)]));
+function walk(value: unknown, path: string, node: string | undefined, w: Walk): unknown {
+  if (typeof value === 'string') return w.v.text(value, { path, node, blocks: false });
+  if (Array.isArray(value)) return value.map((x, i) => walk(x, `${path}[${i}]`, node, w));
+  if (isRecord(value)) return walkRecord(value, { path, node, blocks: false }, w, {});
   return value;
 }
 
+// A record's values, as ordinary values except the keys `special` handles.
+type Handler = (x: unknown, at: Site) => unknown;
+function walkRecord(r: Record<string, unknown>, at: Site, w: Walk, special: Record<string, Handler>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(r).map(([k, x]) => {
+    const p: Site = { ...at, path: childPath(at.path, k) };
+    return [k, Object.hasOwn(special, k) ? special[k](x, p) : walk(x, p.path, at.node, w)];
+  }));
+}
+
+const kept = (x: unknown, path: string, w: Walk): unknown => {
+  w.regions.set(path, 'kept');
+  return structuredClone(x);
+};
+
 // Uses and problems name the node as the files do, even when its name changes.
-function walkNode(n: unknown, path: string, v: Visitor, renamed: Map<string, string>): unknown {
-  if (!isRecord(n) || N8N_API_NODES.has(n.type as string)) return structuredClone(n);
+function walkNode(n: unknown, path: string, w: Walk): unknown {
+  if (!isRecord(n)) return structuredClone(n);
   const name = typeof n.name === 'string' ? n.name : undefined;
-  const type = n.type as string;
-  const params = isRecord(n.parameters) ? n.parameters : undefined;
-  // Execute Workflow can also run a workflow given as JSON, a file or a URL;
-  // only "database" (the default) names a workflow by ID.
-  const hasIdField = params !== undefined && WORKFLOW_ID_NODES.has(type)
-    && (type !== EXECUTE_WORKFLOW || params.source === undefined || params.source === 'database');
+  if (name !== undefined) w.names.set(path, name);
   // n8n checks, when publishing, that a sub-workflow an enabled Execute Workflow
   // node calls by fixed ID is published.
-  const blocks = type === EXECUTE_WORKFLOW && n.disabled !== true;
+  const blocks = n.type === EXECUTE_WORKFLOW && n.disabled !== true;
   const out = Object.fromEntries(Object.entries(n).map(([k, x]) => {
     const p = childPath(path, k);
-    if (FIXED_NODE_KEYS.has(k)) return [k, structuredClone(x)];
-    if (k === 'parameters' && hasIdField) {
-      return [k, Object.fromEntries(Object.entries(params!).map(([pk, px]) => {
-        const pp = childPath(p, pk);
-        return [pk, pk === 'workflowId' ? idField(px, { path: pp, node: name, blocks }, v) : walk(px, pp, name, v)];
-      }))];
+    if (FIXED_NODE_KEYS.has(k)) return [k, kept(x, p, w)];
+    // The n8n API node keeps its IDs; its name is ordinary text like any other
+    // node's, because what names the node elsewhere is.
+    if (n.type === N8N_API_NODE && k !== 'name') {
+      w.regions.set(p, 'other-n8n');
+      return [k, structuredClone(x)];
     }
-    return [k, walk(x, p, name, v)];
+    if (k === 'parameters' && isRecord(x)) return [k, walkParams(n.type, x, { path: p, node: name, blocks }, w)];
+    return [k, walk(x, p, name, w)];
   }));
-  if (name !== undefined && out.name !== name) renamed.set(name, out.name as string);
+  if (name !== undefined && out.name !== name) w.renamed.set(name, out.name as string);
   return out;
+}
+
+function walkParams(type: unknown, params: Record<string, unknown>, at: Site, w: Walk): Record<string, unknown> {
+  // Execute Workflow can also run a workflow given as JSON, a file or a URL;
+  // only "database" (the default) names a workflow by ID.
+  const hasIdField = WORKFLOW_ID_NODES.has(type as string)
+    && (type !== EXECUTE_WORKFLOW || params.source === undefined || params.source === 'database');
+  return walkRecord(params, at, w, hasIdField ? { workflowId: (x, p) => idField(x, p, w) } : {});
 }
 
 // connections: { [source node name]: { [type]: [[{ node: target name, type, index }]] } }
@@ -276,44 +353,65 @@ function renameConnections(c: unknown, renamed: Map<string, string>): unknown {
     if (!isRecord(x)) return x;
     return Object.fromEntries(Object.entries(x).map(([k, y]) => [k, k === 'node' && typeof y === 'string' ? renamed.get(y) ?? y : targets(y)]));
   };
-  return renameKeys(Object.fromEntries(Object.entries(c).map(([k, x]) => [k, targets(x)])), renamed);
+  return renameKeys(Object.fromEntries(Object.entries(c).map(([k, x]) => [k, targets(x)])), renamed, '');
 }
 
-const renameKeys = (o: Record<string, unknown>, renamed: Map<string, string>): Record<string, unknown> =>
-  Object.fromEntries(Object.entries(o).map(([k, x]) => [renamed.get(k) ?? k, x]));
-
-function walkSettings(s: Record<string, unknown>, v: Visitor): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(s).map(([k, x]) => {
-    const at: Site = { path: childPath('settings', k), blocks: false };
-    if (k === 'errorWorkflow' && x !== NO_ERROR_WORKFLOW) return [k, idField(x, at, v)];
-    if (k === 'callerIds' && isIdValue(x)) return [k, keep(x, idList(String(x), at, v))];
-    return [k, walk(x, at.path, undefined, v)];
+// Keys that are a node's name after `prefix` follow the node.
+const renameKeys = (o: Record<string, unknown>, renamed: Map<string, string>, prefix: string): Record<string, unknown> =>
+  Object.fromEntries(Object.entries(o).map(([k, x]) => {
+    const to = k.startsWith(prefix) ? renamed.get(k.slice(prefix.length)) : undefined;
+    return [to === undefined ? k : prefix + to, x];
   }));
+
+function walkSettings(s: Record<string, unknown>, path: string, w: Walk): Record<string, unknown> {
+  return walkRecord(s, { path, blocks: false }, w, {
+    errorWorkflow: (x, at) => (x === NO_ERROR_WORKFLOW ? x : idField(x, at, w)),
+    callerIds: (x, at) => (isIdValue(x) ? keep(x, idList(String(x), at, w)) : walk(x, at.path, undefined, w)),
+  });
 }
 
 // A string or a resource locator { __rl, mode, value, cachedResultName, cachedResultUrl }.
-function idField(x: unknown, at: Site, v: Visitor): unknown {
-  if (isIdValue(x)) return keep(x, v.id(String(x), at).value);
+function idField(x: unknown, at: Site, w: Walk): unknown {
+  if (isIdValue(x)) return keep(x, w.v.id(x, at).value);
   if (isRecord(x) && isIdValue(x.value)) {
-    const r = v.id(String(x.value), { ...at, path: childPath(at.path, 'value') });
+    const r = w.v.id(x.value, { ...at, path: childPath(at.path, 'value') });
     return Object.fromEntries(Object.entries(x).flatMap(([k, y]) => {
       if (k === 'value') return [[k, keep(y, r.value)]];
       // The cache only echoes the value, so it is not a reference of its own:
       // kept as written, or dropped where it would show another environment.
       if (k === 'cachedResultName' || k === 'cachedResultUrl') return r.dropCache ? [] : [[k, y]];
-      return [[k, walk(y, childPath(at.path, k), at.node, v)]];
+      return [[k, walk(y, childPath(at.path, k), at.node, w)]];
     }));
   }
-  return walk(x, at.path, at.node, v);
+  return walk(x, at.path, at.node, w);
 }
 
 // callerIds: "id1, id2,id3". Each entry is an ID field; the spacing around it stays.
-function idList(list: string, at: Site, v: Visitor): string {
+function idList(list: string, at: Site, w: Walk): string {
   return list.split(',').map((entry) => {
     const [, lead, core, trail] = /^(\s*)(.*?)(\s*)$/s.exec(entry)!;
-    return core === '' ? entry : lead + v.id(core, at).value + trail;
+    return core === '' ? entry : lead + w.v.id(core, at).value + trail;
   }).join(',');
 }
 
 // An unchanged value keeps its original type (a numeric ID stays a number).
 const keep = (original: unknown, next: string): unknown => (next === String(original) ? original : next);
+
+// After the walk: every key and string of the body as written, with where it
+// sits, skipping "kept" parts. `other`: inside the n8n API node.
+function eachString(x: unknown, path: string, node: string | undefined, other: boolean, w: Walk, f: (s: string, at: Spot, other: boolean) => void): void {
+  const region = w.regions.get(path);
+  if (region === 'kept') return;
+  const inOther = other || region === 'other-n8n';
+  const name = w.names.get(path) ?? node;
+  const at: Spot = name === undefined ? { path } : { path, node: name };
+  if (typeof x === 'string') f(x, at, inOther);
+  else if (Array.isArray(x)) x.forEach((y, i) => eachString(y, `${path}[${i}]`, name, inOther, w, f));
+  else if (isRecord(x)) {
+    for (const [k, y] of Object.entries(x)) {
+      const p = childPath(path, k);
+      f(k, name === undefined ? { path: p } : { path: p, node: name }, inOther);
+      eachString(y, p, name, inOther, w, f);
+    }
+  }
+}

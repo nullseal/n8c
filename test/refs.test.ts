@@ -273,10 +273,12 @@ const ROUTING = [
   '// not references: xDefOrders0000001 DefOrders0000001x DefOrders00000011 DefOrders0000001é éDefOrders0000001',
   'return [{ json: { route: routes[$json.kind] } }];',
 ].join('\n');
+// The same without the line of IDs inside longer words.
+const ROUTING_REFS = ROUTING.split('\n').filter((line) => !line.startsWith('// not references')).join('\n');
 
 test('resolveRefs: a routing table in Code node JavaScript maps every quoted ID and token, and nothing else', () => {
-  const r = resolveRefs(wf([node('Route', CODE, { jsCode: ROUTING })]), STAGING);
-  assert.equal(r.body.nodes[0].parameters.jsCode, ROUTING
+  const r = resolveRefs(wf([node('Route', CODE, { jsCode: ROUTING_REFS })]), STAGING);
+  assert.equal(r.body.nodes[0].parameters.jsCode, ROUTING_REFS
     .replace("'DefOrders0000001'", "'StgOrders0000001'")
     .replace('"DefBilling000002"', '"StgBilling000002"')
     .replace('`DefAlerts0000003`', '`StgAlerts0000003`')
@@ -287,11 +289,38 @@ test('resolveRefs: a routing table in Code node JavaScript maps every quoted ID 
   assert.deepEqual(r.problems, []);
 });
 
-test('resolveRefs: an ID that is part of a longer word is not a reference', () => {
+test('resolveRefs: an ID that is part of a longer word is not replaced, and is reported as left over', () => {
   const text = 'xDefOrders0000001 DefOrders0000001x DefOrders00000011 DefOrders0000001é éDefOrders0000001 1DefOrders0000001';
   const r = resolveRefs(wf([node('Note', CODE, { jsCode: text })]), STAGING);
   assert.equal(r.body.nodes[0].parameters.jsCode, text);
-  assert.deepEqual([r.uses, r.problems], [[], []]);
+  assert.deepEqual(r.uses, []);
+  assert.deepEqual(r.problems, [{ path: 'nodes[0].parameters.jsCode', node: 'Note', kind: 'leftover-id', ref: 'DefOrders0000001' }]);
+  // The default environment sends its own IDs, so nothing there is left over.
+  assert.deepEqual(resolveRefs(wf([node('Note', CODE, { jsCode: text })]), DEFAULT).problems, []);
+});
+
+test('resolveRefs: a listed ID after an escape, URL-encoded or in a key is reported where it is left', () => {
+  const body = {
+    ...wf([
+      node('Code', CODE, { jsCode: 'const s = "line\\nDefBilling000002";' }),
+      node('Fetch', 'n8n-nodes-base.httpRequest', { url: 'https://n8n.example.com/next?to=%2FDefAlerts0000003' }),
+    ]),
+    pinData: { Code: [{ json: { DefOrders0000001: true } }] },
+  };
+  const r = resolveRefs(body, STAGING);
+  assert.deepEqual(r.body, body);
+  assert.deepEqual(r.problems, [
+    { path: 'nodes[0].parameters.jsCode', node: 'Code', kind: 'leftover-id', ref: 'DefBilling000002' },
+    { path: 'nodes[1].parameters.url', node: 'Fetch', kind: 'leftover-id', ref: 'DefAlerts0000003' },
+    { path: 'pinData.Code[0].json.DefOrders0000001', kind: 'leftover-id', ref: 'DefOrders0000001' },
+  ]);
+});
+
+test('resolveRefs: an ID this environment also uses for a workflow is not a leftover', () => {
+  // A copy of the default environment keeps its IDs.
+  const copy = envOpts({ ...STAGING_IDS, orders: 'DefOrders0000001' });
+  const r = resolveRefs(wf([node('Note', CODE, { jsCode: 'xDefOrders0000001 xDefBilling000002' })]), copy);
+  assert.deepEqual(r.problems.map((p) => p.ref), ['DefBilling000002']);
 });
 
 test('resolveRefs: punctuation, not just spaces, bounds an ID in text', () => {
@@ -390,17 +419,32 @@ test('resolveRefs: short legacy IDs are skipped in text but still resolve in ID 
   const r = resolveRefs(wf([node('Code', CODE, { jsCode: code }), exec('Call', '12')]), envOpts(STAGING_IDS, false, listed));
   assert.equal(r.body.nodes[0].parameters.jsCode, code.replace('Eight008', 'StgBilling000002'));
   assert.equal(r.body.nodes[1].parameters.workflowId, 'StgLegacy0000004');
+  assert.deepEqual(r.problems, []);
 });
 
-test('resolveRefs: the n8n API node is never touched', () => {
-  const api = node('Other n8n', 'n8n-nodes-base.n8n', {
+test('resolveRefs: the n8n API node keeps its IDs, with a notice for each listed ID left in it', () => {
+  const api = node('Get DefOrders0000001', 'n8n-nodes-base.n8n', {
     resource: 'workflow', operation: 'get',
-    workflowId: { __rl: true, mode: 'id', value: 'DefOrders0000001', cachedResultName: 'Orders' },
-    filters: { note: '{{n8c:workflow:orders}} {{n8c:broken' },
+    workflowId: { __rl: true, mode: 'id', value: 'DefOrders0000001', cachedResultName: 'Orders', cachedResultUrl: '/workflow/DefOrders0000001' },
+    filters: { note: '{{n8c:workflow:orders}} {{n8c:broken DefBilling000002' },
   });
-  const r = resolveRefs(wf([api]), STAGING);
-  assert.deepEqual(r.body.nodes[0], api);
-  assert.deepEqual([r.uses, r.problems], [[], []]);
+  const body = {
+    ...wf([api, node('Use', 'n8n-nodes-base.set', { value: "={{ $('Get DefOrders0000001').item.json.id }}" })]),
+    connections: { 'Get DefOrders0000001': { main: [[{ node: 'Use', type: 'main', index: 0 }]] } },
+  };
+  const r = resolveRefs(body, STAGING);
+  // Its name is ordinary text, like any node name, so what names it follows.
+  assert.deepEqual(r.body.nodes[0], { ...api, name: 'Get StgOrders0000001' });
+  assert.equal(r.body.nodes[1].parameters.value, "={{ $('Get StgOrders0000001').item.json.id }}");
+  assert.deepEqual(Object.keys(r.body.connections), ['Get StgOrders0000001']);
+  assert.deepEqual(r.problems, []);
+  assert.deepEqual(r.notices, [
+    { path: 'nodes[0].parameters.workflowId.value', node: 'Get DefOrders0000001', kind: 'n8n-api-node', ref: 'DefOrders0000001' },
+    { path: 'nodes[0].parameters.workflowId.cachedResultUrl', node: 'Get DefOrders0000001', kind: 'n8n-api-node', ref: 'DefOrders0000001' },
+    { path: 'nodes[0].parameters.filters.note', node: 'Get DefOrders0000001', kind: 'n8n-api-node', ref: 'DefBilling000002' },
+  ]);
+  const dflt = resolveRefs(body, DEFAULT);
+  assert.deepEqual([dflt.body, dflt.problems, dflt.notices], [body, [], []]);
 });
 
 test('resolveRefs: node ids, webhook ids, credentials and meta are never touched', () => {
@@ -413,13 +457,6 @@ test('resolveRefs: node ids, webhook ids, credentials and meta are never touched
   };
   const r = resolveRefs(body, STAGING);
   assert.deepEqual(r.body, body);
-  assert.deepEqual([r.uses, r.problems], [[], []]);
-});
-
-test('resolveRefs: the n8n API node is never touched in its tool form either', () => {
-  const api = node('Other n8n tool', 'n8n-nodes-base.n8nTool', { workflowId: { __rl: true, mode: 'id', value: 'DefOrders0000001' }, note: '{{n8c:workflow:orders}}' });
-  const r = resolveRefs(wf([api]), STAGING);
-  assert.deepEqual(r.body.nodes[0], api);
   assert.deepEqual([r.uses, r.problems], [[], []]);
 });
 
@@ -452,6 +489,17 @@ test('resolveRefs: a node name is ordinary text, and its connections, pin data a
   assert.deepEqual(resolveRefs(body, DEFAULT).body, body);
 });
 
+test('resolveRefs: static data kept for a node follows the node when its name changes', () => {
+  const body = {
+    ...wf([node('Poll DefOrders0000001', 'n8n-nodes-base.rssFeedReadTrigger', {})]),
+    staticData: { global: { seen: 1 }, 'node:Poll DefOrders0000001': { lastItemDate: '2026-01-01' }, 'node:Old DefBilling000002': {} },
+  };
+  const r = resolveRefs(body, STAGING);
+  assert.deepEqual(r.body.staticData, { global: { seen: 1 }, 'node:Poll StgOrders0000001': { lastItemDate: '2026-01-01' }, 'node:Old DefBilling000002': {} });
+  // A key naming no node of this workflow keeps what it holds, and is reported.
+  assert.deepEqual(r.problems, [{ path: 'staticData["node:Old DefBilling000002"]', kind: 'leftover-id', ref: 'DefBilling000002' }]);
+});
+
 test('resolveRefs: a body that is plain text is ordinary text', () => {
   const r = resolveRefs('Escalate via {{n8c:workflow:alerts}} or DefOrders0000001', STAGING);
   assert.equal(r.body, 'Escalate via StgAlerts0000003 or StgOrders0000001');
@@ -463,7 +511,7 @@ test('resolveRefs: the same body resolved for two environments holds no ID from 
     exec('Call', locator('DefOrders0000001')),
     exec('Call token', '{{n8c:workflow:reports}}'),
     node('Tool', TOOL, { workflowId: 'billing' }),
-    node('Route', CODE, { jsCode: ROUTING.split('\n').filter((line) => !line.startsWith('// not references')).join('\n') }),
+    node('Route', CODE, { jsCode: ROUTING_REFS }),
     node('Pick', 'n8n-nodes-base.set', { value: "={{ $json.a ? 'DefAlerts0000003' : 'x' }}" }),
   ], { errorWorkflow: 'DefAlerts0000003', callerIds: 'DefOrders0000001, legacy' });
   const staging = JSON.stringify(resolveRefs(body, STAGING).body);
@@ -479,7 +527,7 @@ test('resolveRefs: the same body resolved for two environments holds no ID from 
 test('resolveRefs: an existing tree in the default environment comes out exactly as it went in', () => {
   const body = wf([exec('Call', locator('Old0000000000001')), node('Route', CODE, { jsCode: "go('Old0000000000002')" })], { errorWorkflow: 'Old0000000000003' });
   const r = resolveRefs(body, envOpts({}, true, {}));
-  assert.deepEqual(r, { body, uses: [], pending: [], problems: [] });
+  assert.deepEqual(r, { body, uses: [], pending: [], problems: [], notices: [] });
 });
 
 test('resolveRefs: a node without a name gives uses and problems without one', () => {
