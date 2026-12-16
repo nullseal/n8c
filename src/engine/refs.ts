@@ -40,6 +40,14 @@ const EXACT_TOKEN = /^\{\{n8c:workflow:([^\s{}]+)\}\}$/;
 
 const tokenOf = (localId: string): string => `{{n8c:workflow:${localId}}}`;
 
+// In ordinary text a raw ID counts only as a whole word, and only from this
+// length up: old n8n installations used IDs such as 12, which would match any
+// number in code. ID fields have no such limit.
+const MIN_TEXT_ID = 8;
+// No letter or digit on either side.
+const WORD_EDGE_BEFORE = '(?<![\\p{L}\\p{N}])';
+const WORD_EDGE_AFTER = '(?![\\p{L}\\p{N}])';
+
 // Where a value sits: its path, its node's name, and whether n8n checks this
 // reference when publishing.
 interface Site { path: string; node?: string; blocks: boolean; }
@@ -77,6 +85,9 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
     return tokenOf(localId);
   };
   const listed = (raw: string): string | undefined => (Object.hasOwn(opts.listedIds, raw) ? opts.listedIds[raw] : undefined);
+  // Longest first, so an ID that starts another listed ID cannot cut it short.
+  const textIds = Object.keys(opts.listedIds).filter((id) => id.length >= MIN_TEXT_ID).sort((a, b) => b.length - a.length);
+  const words = textIds.length ? `${WORD_EDGE_BEFORE}(?:${textIds.map(escapeRegExp).join('|')})${WORD_EDGE_AFTER}` : undefined;
 
   const visitor: Visitor = {
     id(value, at) {
@@ -96,19 +107,76 @@ export function resolveRefs<T>(body: T, opts: RefOptions): { body: T; uses: RefU
       if (!isDefault) problem('unlisted-id', value, at);
       return { value, dropCache };
     },
-    text: (value) => value,
+    text(value, at) {
+      return scanText(value, words, {
+        token: (localId, written) => resolve(localId, written, at),
+        malformed: (written) => problem('malformed-token', written, at),
+        word(raw) {
+          const localId = opts.listedIds[raw];
+          if (isDefault) { use(localId, at); return raw; }
+          return resolve(localId, raw, at);
+        },
+      });
+    },
   };
 
   const out = walkBody(body, visitor);
   return { body: out, uses, pending: [...pending].sort(), problems };
 }
 
+// ---- text ----
+
+interface TextHooks {
+  token(localId: string, written: string): string; // a valid token: what replaces it
+  malformed(written: string): void;                // text that opens like a token but is not one
+  word(word: string): string;                      // a match of the words pattern: what replaces it
+}
+
+const VALID_TOKEN_AT = /\{\{n8c:workflow:([^\s{}]+)\}\}/y;
+// How much of a broken token to quote and skip: up to the next space or brace,
+// plus a closing brace or two if they follow.
+const MALFORMED_AT = /\{\{\s*n8c:[^\s{}]*(?:\s*\}{1,2})?/y;
+
+// One left-to-right pass, so a replacement is never scanned again and an ID
+// inside a token is never read as a raw ID. Everything not matched is copied
+// character for character.
+function scanText(text: string, words: string | undefined, hooks: TextHooks): string {
+  const re = new RegExp(`(\\{\\{\\s*n8c:)${words ? `|${words}` : ''}`, 'gu');
+  let out = '';
+  let last = 0;
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    let replacement: string;
+    if (m[1] === undefined) {
+      replacement = hooks.word(m[0]);
+      re.lastIndex = m.index + m[0].length;
+    } else {
+      VALID_TOKEN_AT.lastIndex = m.index;
+      const valid = VALID_TOKEN_AT.exec(text);
+      if (valid) {
+        replacement = hooks.token(valid[1], valid[0]);
+        re.lastIndex = m.index + valid[0].length;
+      } else {
+        MALFORMED_AT.lastIndex = m.index;
+        replacement = MALFORMED_AT.exec(text)![0];
+        hooks.malformed(replacement);
+        re.lastIndex = m.index + replacement.length;
+      }
+    }
+    out += text.slice(last, m.index) + replacement;
+    last = re.lastIndex;
+  }
+  return out + text.slice(last);
+}
+
+const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 // ---- the walk shared by both directions ----
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const IDENT = /^[A-Za-z_$][\w$]*$/;
+// Never called for a top-level key: walkBody names those itself.
 const childPath = (path: string, key: string): string =>
-  IDENT.test(key) ? (path ? `${path}.${key}` : key) : `${path}[${JSON.stringify(key)}]`;
+  IDENT.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`;
 
 // A string that may hold an ID: an expression (=…) is ordinary text, and an
 // empty field references nothing. Old exports can hold numeric IDs.
@@ -186,7 +254,9 @@ function idField(x: unknown, at: Site, v: Visitor): unknown {
     const out: Record<string, unknown> = {};
     for (const [k, y] of Object.entries(x)) {
       if (k === 'value') out[k] = keep(y, r.value);
-      else if (r.dropCache && (k === 'cachedResultName' || k === 'cachedResultUrl')) continue;
+      // The cache only echoes the value, so it is not a reference of its own:
+      // kept as written, or dropped where it would show another environment.
+      else if (k === 'cachedResultName' || k === 'cachedResultUrl') { if (!r.dropCache) out[k] = y; }
       else out[k] = walk(y, childPath(at.path, k), at.node, v);
     }
     return out;

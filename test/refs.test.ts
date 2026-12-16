@@ -256,3 +256,208 @@ test('resolveRefs: odd shapes pass through as they are', () => {
     assert.deepEqual([r.body, r.uses, r.problems], [body, [], []], JSON.stringify(body));
   }
 });
+
+// ---- ordinary text ----
+
+const CODE = 'n8n-nodes-base.code';
+const ROUTING = [
+  'const routes = {',
+  "  orders: 'DefOrders0000001',",
+  '  billing: "DefBilling000002",',
+  '  alerts: `DefAlerts0000003`,',
+  "  reports: '{{n8c:workflow:reports}}',",
+  '};',
+  "const link = 'https://n8n.example.com/workflow/DefOrders0000001?tab=executions';",
+  '// not references: xDefOrders0000001 DefOrders0000001x DefOrders00000011 DefOrders0000001é éDefOrders0000001',
+  'return [{ json: { route: routes[$json.kind] } }];',
+].join('\n');
+
+test('resolveRefs: a routing table in Code node JavaScript maps every quoted ID and token, and nothing else', () => {
+  const r = resolveRefs(wf([node('Route', CODE, { jsCode: ROUTING })]), STAGING);
+  assert.equal(r.body.nodes[0].parameters.jsCode, ROUTING
+    .replace("'DefOrders0000001'", "'StgOrders0000001'")
+    .replace('"DefBilling000002"', '"StgBilling000002"')
+    .replace('`DefAlerts0000003`', '`StgAlerts0000003`')
+    .replace("'{{n8c:workflow:reports}}'", "'StgReports000005'")
+    .replace('/workflow/DefOrders0000001?', '/workflow/StgOrders0000001?'));
+  assert.deepEqual(r.uses.map((u) => u.localId), ['orders', 'billing', 'alerts', 'reports', 'orders']);
+  assert.ok(r.uses.every((u) => u.path === 'nodes[0].parameters.jsCode' && u.node === 'Route' && u.blocksPublish === false));
+  assert.deepEqual(r.problems, []);
+});
+
+test('resolveRefs: an ID that is part of a longer word is not a reference', () => {
+  const text = 'xDefOrders0000001 DefOrders0000001x DefOrders00000011 DefOrders0000001é éDefOrders0000001 1DefOrders0000001';
+  const r = resolveRefs(wf([node('Note', CODE, { jsCode: text })]), STAGING);
+  assert.equal(r.body.nodes[0].parameters.jsCode, text);
+  assert.deepEqual([r.uses, r.problems], [[], []]);
+});
+
+test('resolveRefs: punctuation, not just spaces, bounds an ID in text', () => {
+  const r = resolveRefs(wf([node('Note', CODE, { jsCode: 'a(DefOrders0000001)b-DefBilling000002_c DefAlerts0000003.' })]), STAGING);
+  assert.equal(r.body.nodes[0].parameters.jsCode, 'a(StgOrders0000001)b-StgBilling000002_c StgAlerts0000003.');
+});
+
+test('resolveRefs: a listed ID or token inside an expression is mapped', () => {
+  const expr = "={{ $json.target === 'DefBilling000002' ? 'billing' : '{{n8c:workflow:alerts}}' }}";
+  const r = resolveRefs(wf([node('Pick', 'n8n-nodes-base.set', { assignments: { assignments: [{ name: 'target', value: expr }] } })]), STAGING);
+  assert.equal(r.body.nodes[0].parameters.assignments.assignments[0].value, "={{ $json.target === 'StgBilling000002' ? 'billing' : 'StgAlerts0000003' }}");
+  assert.deepEqual(r.uses.map((u) => [u.localId, u.path]), [
+    ['billing', 'nodes[0].parameters.assignments.assignments[0].value'],
+    ['alerts', 'nodes[0].parameters.assignments.assignments[0].value'],
+  ]);
+});
+
+test('resolveRefs: an expression in an ID field is ordinary text, so only listed IDs and tokens change', () => {
+  const expr = "={{ $json.vip ? 'DefBilling000002' : $json.other ? 'Unlisted00000099' : '{{n8c:workflow:orders}}' }}";
+  const r = resolveRefs(wf([exec('Dynamic', expr), exec('Dynamic locator', { __rl: true, mode: 'id', value: expr, cachedResultName: 'DefOrders0000001' })]), STAGING);
+  const mapped = "={{ $json.vip ? 'StgBilling000002' : $json.other ? 'Unlisted00000099' : 'StgOrders0000001' }}";
+  assert.equal(r.body.nodes[0].parameters.workflowId, mapped);
+  assert.deepEqual(r.body.nodes[1].parameters.workflowId, { __rl: true, mode: 'id', value: mapped, cachedResultName: 'StgOrders0000001' });
+  assert.ok(r.uses.every((u) => !u.blocksPublish));
+  assert.deepEqual(r.uses.map((u) => u.path), [
+    'nodes[0].parameters.workflowId', 'nodes[0].parameters.workflowId',
+    'nodes[1].parameters.workflowId.value', 'nodes[1].parameters.workflowId.value',
+    'nodes[1].parameters.workflowId.cachedResultName',
+  ]);
+  assert.deepEqual(r.problems, []);
+});
+
+test('resolveRefs: a prompt, a URL and the workflow description are ordinary text too', () => {
+  const body = {
+    ...wf([node('Agent', '@n8n/n8n-nodes-langchain.agent', { options: { systemMessage: 'Escalate via {{n8c:workflow:alerts}}.' } }),
+      node('Fetch', 'n8n-nodes-base.httpRequest', { url: 'https://n8n.example.com/webhook/DefOrders0000001/run' })]),
+    description: 'Calls DefBilling000002',
+    pinData: { 'My Node': [{ json: { target: 'DefOrders0000001' } }] },
+  };
+  const r = resolveRefs(body, STAGING);
+  assert.equal(r.body.nodes[0].parameters.options.systemMessage, 'Escalate via StgAlerts0000003.');
+  assert.equal(r.body.nodes[1].parameters.url, 'https://n8n.example.com/webhook/StgOrders0000001/run');
+  assert.equal(r.body.description, 'Calls StgBilling000002');
+  assert.equal(r.body.pinData['My Node'][0].json.target, 'StgOrders0000001');
+  assert.deepEqual(r.uses.map((u) => u.path), [
+    'nodes[0].parameters.options.systemMessage', 'nodes[1].parameters.url', 'description', 'pinData["My Node"][0].json.target',
+  ]);
+});
+
+test('resolveRefs: in the default environment raw IDs in text stay, while tokens are resolved', () => {
+  const r = resolveRefs(wf([node('Route', CODE, { jsCode: ROUTING })]), DEFAULT);
+  // reports is in the files but not created in the default environment yet.
+  assert.equal(r.body.nodes[0].parameters.jsCode, ROUTING);
+  assert.deepEqual(r.pending, ['reports']);
+  assert.deepEqual(r.uses.map((u) => u.localId), ['orders', 'billing', 'alerts', 'reports', 'orders']);
+  const created = resolveRefs(wf([node('Route', CODE, { jsCode: ROUTING })]), envOpts({ ...DEFAULT_IDS, reports: 'DefReports000005' }, true));
+  assert.equal(created.body.nodes[0].parameters.jsCode, ROUTING.replace('{{n8c:workflow:reports}}', 'DefReports000005'));
+});
+
+test('resolveRefs: a workflow not created yet keeps its token in text and is pending', () => {
+  const r = resolveRefs(wf([node('Route', CODE, { jsCode: "go('DefOrders0000001', '{{n8c:workflow:newflow}}')" })]), FRESH);
+  assert.equal(r.body.nodes[0].parameters.jsCode, "go('{{n8c:workflow:orders}}', '{{n8c:workflow:newflow}}')");
+  assert.deepEqual(r.pending, ['newflow', 'orders']);
+});
+
+test('resolveRefs: an unknown workflow in text is a problem', () => {
+  const r = resolveRefs(wf([node('Route', CODE, { jsCode: "go('{{n8c:workflow:ghost}}')" })]), STAGING);
+  assert.deepEqual(r.problems, [{ path: 'nodes[0].parameters.jsCode', node: 'Route', kind: 'unknown-workflow', ref: '{{n8c:workflow:ghost}}' }]);
+});
+
+test('resolveRefs: text that starts like a token but is not one is a malformed-token problem and stays as written', () => {
+  const text = [
+    'a {{n8c:workflow:orders',
+    'b {{n8c:wf:orders}}',
+    'c {{ n8c:workflow:orders }}',
+    'd {{n8c:workflow:}}',
+    'e {{n8c:workflow:orders} x',
+    'f {{n8c:workflow:orders {{n8c:workflow:billing}}',
+  ].join('\n');
+  const r = resolveRefs(wf([node('Note', CODE, { jsCode: text })]), STAGING);
+  assert.equal(r.body.nodes[0].parameters.jsCode, text.replace('{{n8c:workflow:billing}}', 'StgBilling000002'));
+  assert.deepEqual(r.problems.map((p) => [p.kind, p.ref]), [
+    ['malformed-token', '{{n8c:workflow:orders'],
+    ['malformed-token', '{{n8c:wf:orders}}'],
+    ['malformed-token', '{{ n8c:workflow:orders }}'],
+    ['malformed-token', '{{n8c:workflow:}}'],
+    ['malformed-token', '{{n8c:workflow:orders}'],
+    ['malformed-token', '{{n8c:workflow:orders'],
+  ]);
+  assert.deepEqual(r.uses.map((u) => u.localId), ['billing']);
+});
+
+test('resolveRefs: short legacy IDs are skipped in text but still resolve in ID fields', () => {
+  const listed = { ...LISTED, Short07: 'alerts', Eight008: 'billing' };
+  const code = "if (id === 12) return '12'; const s = 'Short07'; const e = 'Eight008';";
+  const r = resolveRefs(wf([node('Code', CODE, { jsCode: code }), exec('Call', '12')]), envOpts(STAGING_IDS, false, listed));
+  assert.equal(r.body.nodes[0].parameters.jsCode, code.replace('Eight008', 'StgBilling000002'));
+  assert.equal(r.body.nodes[1].parameters.workflowId, 'StgLegacy0000004');
+});
+
+test('resolveRefs: the n8n API node is never touched', () => {
+  const api = node('Other n8n', 'n8n-nodes-base.n8n', {
+    resource: 'workflow', operation: 'get',
+    workflowId: { __rl: true, mode: 'id', value: 'DefOrders0000001', cachedResultName: 'Orders' },
+    filters: { note: '{{n8c:workflow:orders}} {{n8c:broken' },
+  });
+  const r = resolveRefs(wf([api]), STAGING);
+  assert.deepEqual(r.body.nodes[0], api);
+  assert.deepEqual([r.uses, r.problems], [[], []]);
+});
+
+test('resolveRefs: node ids, webhook ids, credentials, node names, connections and meta are never touched', () => {
+  const body = {
+    ...wf([node('Call DefOrders0000001', CODE, { jsCode: '' }, {
+      id: 'DefOrders0000001', webhookId: 'DefBilling000002',
+      credentials: { httpHeaderAuth: { id: 'DefAlerts0000003', name: '{{n8c:workflow:orders}}' } },
+    })]),
+    connections: { 'Call DefOrders0000001': { main: [[{ node: 'DefBilling000002', type: 'main', index: 0 }]] } },
+    meta: { n8cLocalId: 'DefOrders0000001', templateId: '{{n8c:workflow:orders}}' },
+  };
+  const r = resolveRefs(body, STAGING);
+  assert.deepEqual(r.body, body);
+  assert.deepEqual([r.uses, r.problems], [[], []]);
+});
+
+test('resolveRefs: a body that is plain text is ordinary text', () => {
+  const r = resolveRefs('Escalate via {{n8c:workflow:alerts}} or DefOrders0000001', STAGING);
+  assert.equal(r.body, 'Escalate via StgAlerts0000003 or StgOrders0000001');
+  assert.deepEqual(r.uses, [{ localId: 'alerts', path: '', blocksPublish: false }, { localId: 'orders', path: '', blocksPublish: false }]);
+});
+
+test('resolveRefs: the same body resolved for two environments holds no ID from the other, nor from the default', () => {
+  const body = wf([
+    exec('Call', locator('DefOrders0000001')),
+    exec('Call token', '{{n8c:workflow:reports}}'),
+    node('Tool', TOOL, { workflowId: 'billing' }),
+    node('Route', CODE, { jsCode: ROUTING.split('\n').filter((line) => !line.startsWith('// not references')).join('\n') }),
+    node('Pick', 'n8n-nodes-base.set', { value: "={{ $json.a ? 'DefAlerts0000003' : 'x' }}" }),
+  ], { errorWorkflow: 'DefAlerts0000003', callerIds: 'DefOrders0000001, legacy' });
+  const staging = JSON.stringify(resolveRefs(body, STAGING).body);
+  const prod = JSON.stringify(resolveRefs(body, PROD).body);
+  const long = (ids: Record<string, string>) => Object.values(ids).filter((id) => id.length >= 8);
+  for (const id of [...long(DEFAULT_IDS), ...long(PROD_IDS)]) assert.ok(!staging.includes(id), `staging holds ${id}`);
+  for (const id of [...long(DEFAULT_IDS), ...long(STAGING_IDS)]) assert.ok(!prod.includes(id), `prod holds ${id}`);
+  assert.ok(!staging.includes('{{n8c:') && !prod.includes('{{n8c:'), 'every token resolved');
+  for (const id of long(STAGING_IDS)) assert.ok(staging.includes(id), `staging uses ${id}`);
+  for (const id of long(PROD_IDS)) assert.ok(prod.includes(id), `prod uses ${id}`);
+});
+
+test('resolveRefs: an existing tree in the default environment comes out exactly as it went in', () => {
+  const body = wf([exec('Call', locator('Old0000000000001')), node('Route', CODE, { jsCode: "go('Old0000000000002')" })], { errorWorkflow: 'Old0000000000003' });
+  const r = resolveRefs(body, envOpts({}, true, {}));
+  assert.deepEqual(r, { body, uses: [], pending: [], problems: [] });
+});
+
+test('resolveRefs: a node without a name gives uses and problems without one', () => {
+  const nameless = { type: EXEC, parameters: { workflowId: '{{n8c:workflow:orders}}', note: 'DefBilling000002 {{n8c:workflow:ghost}}' } };
+  const r = resolveRefs(wf([nameless]), STAGING);
+  assert.deepEqual(r.uses, [
+    { localId: 'orders', path: 'nodes[0].parameters.workflowId', blocksPublish: true },
+    { localId: 'billing', path: 'nodes[0].parameters.note', blocksPublish: false },
+    { localId: 'ghost', path: 'nodes[0].parameters.note', blocksPublish: false },
+  ]);
+  assert.deepEqual(r.problems, [{ path: 'nodes[0].parameters.note', kind: 'unknown-workflow', ref: '{{n8c:workflow:ghost}}' }]);
+});
+
+test('resolveRefs: an array body gets indexed paths', () => {
+  const r = resolveRefs([{ text: 'DefOrders0000001' }], STAGING);
+  assert.deepEqual(r.body, [{ text: 'StgOrders0000001' }]);
+  assert.deepEqual(r.uses.map((u) => u.path), ['[0].text']);
+});
