@@ -4,6 +4,21 @@ import { pathToFileURL } from 'node:url';
 import { inlineUnit } from './build/inline.ts';
 import { codeOnly } from './build/code-only.ts';
 
+// The ONLY fields the n8n Public API accepts on workflow create/update. Anything
+// else (id, meta, active, isArchived, tags, versionId, pinData, shared, …) is
+// read-only and makes the request 400 — so we whitelist rather than blacklist.
+// (per the `workflow` schema, additionalProperties:false; `pinData` is intentionally
+// NOT pushed — pins would override production execution.)
+export const WRITABLE = ['name', 'description', 'nodes', 'connections', 'settings', 'staticData', 'nodeGroups'] as const;
+// n8n's GET returns MORE settings keys than its PUT/POST schema accepts (UI/instance
+// extras like binaryMode/timeSavedMode → 400 "settings must NOT have additional
+// properties"). Whitelist exactly the Public-API (1.1.x) workflowSettings keys.
+export const WRITABLE_SETTINGS = ['saveExecutionProgress', 'saveManualExecutions', 'saveDataErrorExecution', 'saveDataSuccessExecution', 'executionTimeout', 'executionOrder', 'errorWorkflow', 'timezone', 'callerPolicy', 'callerIds', 'timeSavedPerExecution', 'redactionPolicy', 'availableInMCP', 'customTelemetryTags'] as const;
+// The node schema is additionalProperties:false too — a node key n8n's GET returns
+// but its PUT rejects (or the readOnly createdAt/updatedAt) would 400. Strip nodes
+// to the API-accepted keys.
+export const WRITABLE_NODE = ['id', 'name', 'webhookId', 'disabled', 'notesInFlow', 'notes', 'type', 'typeVersion', 'executeOnce', 'alwaysOutputData', 'retryOnFail', 'maxTries', 'waitBetweenTries', 'continueOnFail', 'onError', 'position', 'parameters', 'credentials', 'customTelemetryTags'] as const;
+
 // True if the (type-stripped) source has real code beyond comments/whitespace.
 function hasRealCode(src: string): boolean {
   return src.replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '').trim().length > 0;

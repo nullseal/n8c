@@ -2,27 +2,16 @@ import { randomUUID } from 'node:crypto';
 import type { EntityDescriptor, EntityContext } from './types.ts';
 import type { Doc } from '../store/store.ts';
 import { checksum } from '../checksum.ts';
-import { readEntity, listEntityIds } from '../layout.ts';
+import { readEntity, listEntityIds, WRITABLE, WRITABLE_SETTINGS, WRITABLE_NODE } from '../layout.ts';
 
 // The n8c localId is carried inside the n8n workflow's `meta` on PULL so a pull
 // can recover the SAME env-neutral id. It is NOT sent back on push — n8n's
 // Public API marks `meta` (and id/active/tags/…) read-only. localId stability on
 // push comes from the committed folder name + the per-env workflow mapping.
 const META_KEY = 'n8cLocalId';
-// The ONLY fields the n8n Public API accepts on workflow create/update. Anything
-// else (id, meta, active, isArchived, tags, versionId, pinData, shared, …) is
-// read-only and makes the request 400 — so we whitelist rather than blacklist.
-// (per the `workflow` schema, additionalProperties:false; `pinData` is intentionally
-// NOT pushed — pins would override production execution.)
-export const WRITABLE = ['name', 'description', 'nodes', 'connections', 'settings', 'staticData', 'nodeGroups'] as const;
-// n8n's GET returns MORE settings keys than its PUT/POST schema accepts (UI/instance
-// extras like binaryMode/timeSavedMode → 400 "settings must NOT have additional
-// properties"). Whitelist exactly the Public-API (1.1.x) workflowSettings keys.
-export const WRITABLE_SETTINGS = ['saveExecutionProgress', 'saveManualExecutions', 'saveDataErrorExecution', 'saveDataSuccessExecution', 'executionTimeout', 'executionOrder', 'errorWorkflow', 'timezone', 'callerPolicy', 'callerIds', 'timeSavedPerExecution', 'redactionPolicy', 'availableInMCP', 'customTelemetryTags'] as const;
-// The node schema is additionalProperties:false too — a node key n8n's GET returns
-// but its PUT rejects (or the readOnly createdAt/updatedAt) would 400. Strip nodes
-// to the API-accepted keys.
-const WRITABLE_NODE = ['id', 'name', 'webhookId', 'disabled', 'notesInFlow', 'notes', 'type', 'typeVersion', 'executeOnce', 'alwaysOutputData', 'retryOnFail', 'maxTries', 'waitBetweenTries', 'continueOnFail', 'onError', 'position', 'parameters', 'credentials', 'customTelemetryTags'] as const;
+// The fields n8n's public API accepts live in layout.ts, which imports neither this
+// module nor the overlay, so the overlay's shape check can use them without a cycle.
+export { WRITABLE, WRITABLE_SETTINGS } from '../layout.ts';
 
 export const workflow: EntityDescriptor = {
   kind: 'workflows',
