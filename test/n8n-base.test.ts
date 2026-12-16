@@ -345,3 +345,14 @@ test('a cause that throws when read is dropped, not passed on', async () => {
   assert.equal(e.message, 'fetch failed');
   assert.equal(e.cause, undefined);
 });
+
+test('a cause that is a plain object or number is passed on without anything but its code', async () => {
+  for (const [cause, check] of [
+    [{ code: 'EPLAIN', input: 'base-plain-6' }, (c: any) => { assert.equal(c.code, 'EPLAIN'); assert.equal(c.name, 'Error'); assert.equal(c.input, undefined); }],
+    [42, (c: any) => assert.equal(c, 42)],
+  ] as const) {
+    const fetchImpl = async () => { throw new Error('fetch failed', { cause }); };
+    const e = await new TestClient('https://n8n.example.com', 'KEY', fetchImpl as any).createWorkflow({}).catch((err) => err);
+    check(e.cause);
+  }
+});

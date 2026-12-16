@@ -243,6 +243,16 @@ test('the message names where the environment came from: -e, or defaultEnv in n8
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('with two files differing from the name only in case, the message names both', (t) => {
+  const dir = project({ '.env.Prod': 'A=1\n' });
+  try {
+    if (existsSync(join(dir, '.env.PROD'))) { t.skip('this file system ignores case'); return; }
+    writeFileSync(join(dir, '.env.PROD'), 'A=2\n');
+    assert.throws(() => readEnv(dir, strict('prod'), {}),
+      /has \.env\.P(rod|ROD) and \.env\.P(rod|ROD): environment names are case-sensitive\. Rename the one meant for it to \.env\.prod\./);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 // --- names in another Unicode form ---------------------------------------------------
 // "café" can be written as one code point (NFC) or as "e" plus an accent (NFD); macOS
 // has stored file names in NFD, while a typed name or a JSON config is usually NFC.
