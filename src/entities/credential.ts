@@ -2,6 +2,7 @@ import type { EntityDescriptor, EntityContext } from './types.ts';
 import { encryptSecret, decryptSecret, isEncrypted } from '../crypto.ts';
 import { credIndex, resolveCredLocalId } from '../engine/cred-map.ts';
 import { dim } from '../style.ts';
+import { rawMessage } from '../n8n/base.ts';
 
 // The credential `apply.ts` references its secret as `process.env.<VAR>`, which
 // resolves to the real value when the module is read (buildDocs). So by the time
@@ -90,7 +91,7 @@ export async function sendWithSchemaDefaults<T>(
   for (let i = 0; i < maxTries; i++) {
     try { return { ok: true, result: await send(current), filled, missing: [] }; }
     catch (e: any) {
-      missing = missingFieldsFromError(String(e?.message ?? e));
+      missing = missingFieldsFromError(rawMessage(e));
       if (!missing.length) throw e;          // not a schema problem — a real error
       const next = await fillMissingFields(ctx, type, current, missing);
       if (!next) return { ok: false, filled, missing }; // cannot complete honestly

@@ -1,4 +1,4 @@
-import { N8nClientBase } from './base.ts';
+import { N8nClientBase, rawMessage } from './base.ts';
 import { stripManagedMarker } from '../layout.ts';
 
 // For n8n 2.x. Its workflow calls use only endpoints every 2.x release serves:
@@ -29,7 +29,7 @@ export class N8nClientV2 extends N8nClientBase {
       try {
         return await send(body);
       } catch (e: any) {
-        if (e?.status !== 400 || !/request\/body must NOT have additional properties/.test(e.message)) throw e;
+        if (e?.status !== 400 || !/request\/body must NOT have additional properties/.test(rawMessage(e))) throw e;
       }
     }
     const result = await send(rest);
@@ -64,7 +64,7 @@ export class N8nClientV2 extends N8nClientBase {
     try {
       await move(id, project);
     } catch (moveError: any) {
-      if (moveError?.status === 400 && /already owning it|same destination it already belongs to/.test(moveError.message)) return created;
+      if (moveError?.status === 400 && /already owning it|same destination it already belongs to/.test(rawMessage(moveError))) return created;
       // 403 is a missing scope; anything else (e.g. 400 for a project that does not exist) is not.
       const hint = moveError?.status === 403
         ? `The API key most likely lacks the ${scope} scope.`
@@ -95,7 +95,7 @@ export class N8nClientV2 extends N8nClientBase {
       // so say so, but only when its 403 body names the permission. Any other 403
       // (e.g. no workflow:update: nothing was saved) and every other error pass
       // through as the same object.
-      if (e?.status === 403 && /workflow:(activate|publish)/.test(e.message)) {
+      if (e?.status === 403 && /workflow:(activate|publish)/.test(rawMessage(e))) {
         const err: any = new Error(`n8n saved the new version of workflow ${id} as a DRAFT and refused to publish it because the API key lacks the workflow:activate / workflow:publish permission. Grant it and re-run \`n8c apply\` on the SAME saved plan — a fresh \`n8c plan\` compares against n8n's saved draft and will show no change — or, to deploy without publishing, unpublish the workflow in n8n first AND set \`active: false\` in its file, then run \`n8c pull\` to record the version n8n already saved. (${e.message})`, { cause: e });
         err.status = e.status;
         throw err;

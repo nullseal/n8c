@@ -10,11 +10,6 @@ import { registerSecret } from '../src/mask.ts';
 // success or an explanation in a few places; a credential value that happens to be
 // one of the words they look for used to blank that word out of the text they read.
 // This file has a process of its own: it registers ordinary words as secrets.
-//
-// The four behaviour tests are `todo` until the places that match on n8n's text
-// (src/n8n/v2.ts and src/entities/credential.ts) read rawMessage(e): they show the
-// bug, and stop being todo in the commit that fixes it.
-const PENDING = { todo: 'fails until v2.ts and credential.ts match on rawMessage(e), not on the masked message' };
 
 type Call = { method: string; path: string; body?: any };
 function fake(answer: (c: Call) => { status: number; body?: unknown; text?: string }) {
@@ -29,7 +24,7 @@ function fake(answer: (c: Call) => { status: number; body?: unknown; text?: stri
   return { calls, fetchImpl: fetchImpl as any };
 }
 
-test('a workflow create that n8n refuses for its description is retried without it, even when "body" is a secret', PENDING, async () => {
+test('a workflow create that n8n refuses for its description is retried without it, even when "body" is a secret', async () => {
   registerSecret('body');
   const { calls, fetchImpl } = fake((c) => ('description' in c.body
     ? { status: 400, text: '{"message":"request/body must NOT have additional properties"}' }
@@ -39,7 +34,7 @@ test('a workflow create that n8n refuses for its description is retried without 
   assert.equal(calls.length, 2, 'refused once, then sent without the description');
 });
 
-test('a new credential that n8n says its project already owns is kept, even when "owning" is a credential value', PENDING, async () => {
+test('a new credential that n8n says its project already owns is kept, even when "owning" is a credential value', async () => {
   const { calls, fetchImpl } = fake((c) => (c.path.endsWith('/transfer')
     ? { status: 400, text: '{"message":"You can\'t transfer a credential into the project that\'s already owning it."}' }
     : { status: 200, body: { id: 'C9' } }));
@@ -48,7 +43,7 @@ test('a new credential that n8n says its project already owns is kept, even when
   assert.ok(!calls.some((c) => c.method === 'DELETE'), 'not deleted again');
 });
 
-test('a credential update completes a field n8n asks for, even when the field\'s name is also a credential value', PENDING, async () => {
+test('a credential update completes a field n8n asks for, even when the field\'s name is also a credential value', async () => {
   // n8n names the missing field in its 400. The value "allowedDomains" is registered
   // the moment the PATCH is sent, and used to blank the field name out of that 400.
   const { calls, fetchImpl } = fake((c) => {
@@ -67,7 +62,7 @@ test('a credential update completes a field n8n asks for, even when the field\'s
   assert.deepEqual(patches.at(-1)!.body.data, { name: 'X-Field', value: 'allowedDomains', allowedDomains: '*' }, 'the data was completed, not dropped');
 });
 
-test('a publish refused for a missing permission still explains the draft, even when "publish" is a secret', PENDING, async () => {
+test('a publish refused for a missing permission still explains the draft, even when "publish" is a secret', async () => {
   registerSecret('publish');
   const { fetchImpl } = fake(() => ({ status: 403, text: '{"message":"missing scope workflow:publish"}' }));
   const client = new N8nClientV3('https://n8n.example.com', 'KEY', fetchImpl);
