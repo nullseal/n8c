@@ -247,6 +247,21 @@ test('forbidden text in a credential fails the plan and the push, naming the fie
   } finally { p.done(); }
 });
 
+test('a credential mapping of the old form, the bare n8n ID, still binds a node and is no change', async () => {
+  const p = project();
+  try {
+    const def = environment('default', 'Def');
+    p.credential('api', { name: 'Api', type: 'httpHeaderAuth', data: { name: 'X-Api-Key', value: 'api-token' } });
+    p.workflow('main', { name: 'Main', connections: {}, nodes: [node('Call', {}, { credentials: { httpHeaderAuth: { id: 'api', name: 'Api' } } })] });
+    await deploy(p.root, def);
+    const id = ((await def.store.getDefinitions('default', 'credentials')).api as any).id;
+    await def.store.withTransaction((s) => def.store.putDefinitions('default', 'credentials', { api: id }, s));
+    assert.equal(row((await plan(p.root, def)).state, 'workflows', 'main').action, 'noop');
+    const sent = await prepareWorkflow(def.ctx, 'main', { name: 'Main', nodes: [node('Call', {}, { credentials: { httpHeaderAuth: { id: 'api' } } })], connections: {} }, { api: id });
+    assert.equal(sent.body.nodes[0].credentials.httpHeaderAuth.id, id);
+  } finally { p.done(); }
+});
+
 test('the plan fails on every problem at once: excluded and unlisted references, forbidden text in a Code node, the overlay', async () => {
   const p = project();
   try {

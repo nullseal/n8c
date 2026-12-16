@@ -94,8 +94,9 @@ export async function prepareWorkflow(ctx: EntityContext, localId: string, body:
     if (!node.credentials) continue;
     for (const type of Object.keys(node.credentials)) {
       const ref = node.credentials[type]?.id;
-      const mapped = (Object.hasOwn(credDefs, ref) ? credDefs[ref] : undefined) as { id: string; name: string } | undefined;
-      if (mapped) node.credentials[type] = { id: mapped.id, name: mapped.name };
+      const mapped = (Object.hasOwn(credDefs, ref) ? credDefs[ref] : undefined) as any;
+      // Older databases map a credential to its bare n8n ID (see credIdMap).
+      if (mapped) node.credentials[type] = { id: mapped.id ?? mapped, name: mapped.name };
       else if (!opts.plan) throw new Error(`missing credential mapping for ${ref}`);
     }
   }
