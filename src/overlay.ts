@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 // The per-environment overlay: n8c.overlay.<env>.ts next to n8c.config.json holds
 // everything that differs in one environment, so the shared files stay the same
@@ -62,6 +63,8 @@ export async function loadOverlay(cwd: string, ctx: FileContext): Promise<EnvOve
 // ---- shape -------------------------------------------------------------------
 
 type Seg = string | number;
+
+const UNDEFINED = 'is undefined — usually a variable that is not set; give it a value, or null to remove a key';
 
 function isPlainObject(v: unknown): v is Record<string, any> {
   if (v === null || typeof v !== 'object') return false;
@@ -137,7 +140,7 @@ function checkShape(value: unknown, file: string): EnvOverlay {
   // Before the shape: `settings: vars.optional('X')` should read as the missing
   // variable it is, not as "settings must be an object".
   const hole = findUndefined(o, []);
-  if (hole) fail(`${at(hole)} is undefined — usually a variable that is not set; give it a value, or null to remove a key`);
+  if (hole) fail(`${at(hole)} ${UNDEFINED}`);
   known(o, [], KEYS);
 
   if ('exclude' in o) strings(o.exclude, ['exclude'], 'an array of localIds', null);
@@ -177,4 +180,135 @@ function checkShape(value: unknown, file: string): EnvOverlay {
     }
   }
   return o as EnvOverlay;
+}
+
+// ---- apply ---------------------------------------------------------------------
+
+export function isExcluded(overlay: EnvOverlay | undefined, localId: string): boolean {
+  return overlay?.exclude?.includes(localId) ?? false;
+}
+
+// An own property only: a localId such as "constructor" must not find Object's.
+function own(o: unknown, key: string): any {
+  return isPlainObject(o) && Object.hasOwn(o, key) ? o[key] : undefined;
+}
+
+// Set as data: plain assignment to "__proto__" (a key JSON.parse can make) would
+// change the object's prototype instead.
+function put(o: Record<string, any>, key: string, v: unknown): void {
+  Object.defineProperty(o, key, { value: v, writable: true, enumerable: true, configurable: true });
+}
+
+function clone<T>(v: T): T {
+  if (Array.isArray(v)) return v.map((x) => clone(x)) as T;
+  if (!isPlainObject(v)) return v;
+  const out = Object.create(Object.getPrototypeOf(v));
+  for (const [k, x] of Object.entries(v)) put(out, k, clone(x));
+  return out;
+}
+
+// JSON Merge Patch (RFC 7396): objects merge deeply, anything else replaces, null
+// removes. `target` is already a copy, so it is changed in place.
+function mergePatch(target: unknown, patch: Record<string, unknown>, path: Seg[]): Record<string, any> {
+  const out = isPlainObject(target) ? target : {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) throw new Error(`overlay: ${at([...path, k])} ${UNDEFINED}`);
+    if (v === null) delete out[k];
+    else put(out, k, isPlainObject(v) ? mergePatch(own(out, k), v, [...path, k]) : clone(v));
+  }
+  return out;
+}
+
+type NodePatch = { parameters?: Record<string, unknown>; credentials?: Record<string, string> };
+
+function patchNodes(wf: Record<string, any>, patches: Record<string, NodePatch> | undefined, path: Seg[]): void {
+  if (!patches) return;
+  const nodes: unknown[] = Array.isArray(wf.nodes) ? wf.nodes : [];
+  for (const [name, patch] of Object.entries(patches)) {
+    const hits = nodes.filter((n) => isPlainObject(n) && n.name === name) as Record<string, any>[];
+    // A name that is missing or not unique patches nothing: checkOverlay reports
+    // it, and a guessed node would get this environment's values in the wrong place.
+    if (hits.length !== 1) continue;
+    const [node] = hits;
+    if (patch.parameters) put(node, 'parameters', mergePatch(node.parameters, patch.parameters, [...path, name, 'parameters']));
+    if (patch.credentials) {
+      const creds = isPlainObject(node.credentials) ? node.credentials : {};
+      for (const [type, id] of Object.entries(patch.credentials)) put(creds, type, { id });
+      put(node, 'credentials', creds);
+    }
+  }
+}
+
+// Where replace walks. It changes text, never what n8c and n8n link things by: a
+// node's id, a credential binding's localId, meta. Nor a node's name: it is also a
+// key in connections, which replace leaves alone like every key, so changing one
+// without the other would cut the workflow's wires.
+type Role = 'root' | 'workflow' | 'nodes' | 'node' | 'bindings' | 'binding' | 'value';
+
+function child(role: Role, key: string): Role | null {
+  switch (role) {
+    case 'root': return key === 'meta' ? null : 'value';
+    case 'workflow': return key === 'meta' || key === 'connections' ? null : key === 'nodes' ? 'nodes' : 'value';
+    case 'node': return key === 'id' || key === 'name' ? null : key === 'credentials' ? 'bindings' : 'value';
+    case 'bindings': return 'binding';
+    case 'binding': return key === 'id' ? null : 'value';
+    default: return 'value';
+  }
+}
+
+// Longer keys first, and text one key put in is never searched by another: the
+// string is kept as pieces, and only the pieces no key has replaced are searched.
+function replaceText(s: string, keys: string[], replace: Record<string, string>, matched: Set<string>): string {
+  let parts = [{ text: s, done: false }];
+  for (const key of keys) {
+    parts = parts.flatMap((p) => {
+      if (p.done || !p.text.includes(key)) return [p];
+      matched.add(key);
+      return p.text.split(key).flatMap((t, i) => [
+        ...(i ? [{ text: replace[key], done: true }] : []),
+        ...(t ? [{ text: t, done: false }] : []),
+      ]);
+    });
+  }
+  return parts.map((p) => p.text).join('');
+}
+
+function replaceAll(body: unknown, kind: string, replace: Record<string, string>, matched: Set<string>): unknown {
+  const keys = Object.keys(replace).filter((k) => k !== '').sort((a, b) => b.length - a.length);
+  const walk = (v: unknown, role: Role): unknown => {
+    if (typeof v === 'string') return replaceText(v, keys, replace, matched);
+    if (Array.isArray(v)) return v.map((x) => walk(x, role === 'nodes' ? 'node' : 'value'));
+    if (!isPlainObject(v)) return v;
+    for (const [k, x] of Object.entries(v)) {
+      const next = child(role, k);
+      if (next) put(v, k, walk(x, next));
+    }
+    return v;
+  };
+  return walk(body, kind === 'workflows' ? 'workflow' : 'root');
+}
+
+// The body this environment gets: node patches, then settings, then active, then
+// credentials, then replace, so replace also reaches what the others put in. The
+// input is never changed. `touched` says the body that comes back differs.
+// A node patch whose name is missing or not unique is skipped here: run
+// checkOverlay over the whole tree and stop on its problems.
+export function applyOverlay(kind: string, localId: string, body: unknown, overlay: EnvOverlay | undefined): { body: unknown; replaced: string[]; touched: boolean } {
+  if (!overlay) return { body, replaced: [], touched: false };
+  let out: any = clone(body);
+  if (kind === 'workflows' && isPlainObject(out)) {
+    patchNodes(out, own(overlay.nodes, localId), ['nodes', localId]);
+    if (overlay.settings) put(out, 'settings', mergePatch(own(out, 'settings'), overlay.settings, ['settings']));
+    const active = own(overlay.active, localId);
+    if (active !== undefined) put(out, 'active', active);
+  }
+  if (kind === 'credentials' && isPlainObject(out)) {
+    const c = own(overlay.credentials, localId);
+    if (c?.name !== undefined) put(out, 'name', c.name);
+    if (c?.data !== undefined) put(out, 'data', clone(c.data));
+  }
+  const matched = new Set<string>();
+  if (overlay.replace) out = replaceAll(out, kind, overlay.replace, matched);
+  const replaced = Object.keys(overlay.replace ?? {}).filter((k) => matched.has(k));
+  return { body: out, replaced, touched: !isDeepStrictEqual(body, out) };
 }

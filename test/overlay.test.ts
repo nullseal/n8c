@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { overlayPath, loadOverlay, importUrl } from '../src/overlay.ts';
+import { overlayPath, loadOverlay, importUrl, isExcluded, applyOverlay } from '../src/overlay.ts';
 
 // A stand-in for src/vars.ts: require() throws without the value, like the real one.
 function ctx(env = 'prod', values: Record<string, string> = {}) {
@@ -229,4 +229,309 @@ test('loadOverlay: an error thrown while evaluating the file names the file', as
   await withOverlay('export default () => { throw 42; };\n', async (cwd) => {
     await assert.rejects(loadOverlay(cwd, ctx()), /^Error: n8c\.overlay\.prod\.ts: 42$/);
   });
+});
+
+// ---- isExcluded ------------------------------------------------------------------
+
+test('isExcluded: only a listed localId, and nothing without an overlay', () => {
+  assert.equal(isExcluded(undefined, 'w1'), false);
+  assert.equal(isExcluded({}, 'w1'), false);
+  assert.equal(isExcluded({ exclude: ['w1', 'cred-dev'] }, 'w1'), true);
+  assert.equal(isExcluded({ exclude: ['w1', 'cred-dev'] }, 'cred-dev'), true);
+  assert.equal(isExcluded({ exclude: ['w1'] }, 'w2'), false);
+});
+
+// ---- applyOverlay ----------------------------------------------------------------
+
+function workflow(): any {
+  return {
+    name: 'Orders',
+    active: true,
+    nodes: [
+      {
+        id: 'n1', name: 'Call API', type: 'n8n-nodes-base.httpRequest', typeVersion: 4, position: [0, 0],
+        parameters: { url: 'http://old.example.com:6333/v1', method: 'GET', options: { timeout: 1000, headers: ['a', 'b'] } },
+        credentials: { httpHeaderAuth: { id: 'api-dev', name: 'API dev' }, oAuth2Api: { id: 'oauth' } },
+        notes: 'n8c@n1',
+      },
+      {
+        id: 'n2', name: 'Shape', type: 'n8n-nodes-base.code', typeVersion: 2, position: [200, 0],
+        parameters: { jsCode: "const base = 'http://old.example.com:6333';\nreturn [];" },
+      },
+    ],
+    connections: { 'Call API': { main: [[{ node: 'Shape', type: 'main', index: 0 }]] } },
+    settings: { executionOrder: 'v1', callerPolicy: 'workflowsFromSameOwner' },
+    meta: { n8cLocalId: 'wf-1' },
+    description: 'Calls http://old.example.com:6333\n[n8c-managed]',
+  };
+}
+
+function credential(): any {
+  return { name: 'MongoDB dev', type: 'mongoDb', data: { connectionString: 'mongodb://dev.example.com/app', tls: true } };
+}
+
+function prompt(): any {
+  return { key: 'support', content: 'Search http://old.example.com:6333 first.', blocks: [{ text: 'old.example.com' }] };
+}
+
+function node(body: any, name: string): any {
+  return body.nodes.find((n: any) => n.name === name);
+}
+
+// Freeze every level, so any write to the input throws (ES modules are strict).
+function deepFreeze<T>(v: T): T {
+  if (v && typeof v === 'object') { for (const x of Object.values(v)) deepFreeze(x); Object.freeze(v); }
+  return v;
+}
+
+test('applyOverlay: no overlay gives the body back equal, untouched', () => {
+  for (const [kind, body] of [['workflows', workflow()], ['credentials', credential()], ['prompts', prompt()]]) {
+    const r = applyOverlay(kind, 'x', body, undefined);
+    assert.deepEqual(r, { body, replaced: [], touched: false });
+  }
+});
+
+test('applyOverlay: the empty overlay gives the body back equal, untouched', () => {
+  for (const [kind, body] of [['workflows', workflow()], ['credentials', credential()], ['prompts', prompt()], ['promptContents', prompt()]]) {
+    const r = applyOverlay(kind, 'wf-1', deepFreeze(body), {});
+    assert.deepEqual(r.body, body);
+    assert.equal(r.touched, false);
+    assert.deepEqual(r.replaced, []);
+  }
+});
+
+test('applyOverlay: a node patch merges objects deeply and keeps what it does not name', () => {
+  const r = applyOverlay('workflows', 'wf-1', workflow(), {
+    nodes: { 'wf-1': { 'Call API': { parameters: { url: 'https://api.example.com/v1', options: { timeout: 5000 } } } } },
+  });
+  assert.deepEqual(node(r.body, 'Call API').parameters,
+    { url: 'https://api.example.com/v1', method: 'GET', options: { timeout: 5000, headers: ['a', 'b'] } });
+  assert.deepEqual(node(r.body, 'Shape'), workflow().nodes[1], 'other nodes are left alone');
+  assert.equal(r.touched, true);
+});
+
+test('applyOverlay: arrays and plain values replace, they do not merge', () => {
+  const r = applyOverlay('workflows', 'wf-1', workflow(), {
+    nodes: { 'wf-1': { 'Call API': { parameters: { options: { headers: ['z'] }, method: { verb: 'POST' } } } } },
+  });
+  const p = node(r.body, 'Call API').parameters;
+  assert.deepEqual(p.options.headers, ['z']);
+  assert.deepEqual(p.method, { verb: 'POST' });
+  const back = applyOverlay('workflows', 'wf-1', workflow(), { nodes: { 'wf-1': { 'Call API': { parameters: { options: 'none' } } } } });
+  assert.equal(node(back.body, 'Call API').parameters.options, 'none');
+});
+
+test('applyOverlay: null removes a key', () => {
+  const r = applyOverlay('workflows', 'wf-1', workflow(), {
+    nodes: { 'wf-1': { 'Call API': { parameters: { method: null, options: { timeout: null }, absent: null } } } },
+  });
+  assert.deepEqual(node(r.body, 'Call API').parameters, { url: 'http://old.example.com:6333/v1', options: { headers: ['a', 'b'] } });
+});
+
+test('applyOverlay: a patch on a node with no parameters starts from none', () => {
+  const body = workflow();
+  delete body.nodes[1].parameters;
+  const r = applyOverlay('workflows', 'wf-1', body, { nodes: { 'wf-1': { Shape: { parameters: { mode: 'runOnceForEachItem' } } } } });
+  assert.deepEqual(node(r.body, 'Shape').parameters, { mode: 'runOnceForEachItem' });
+});
+
+test('applyOverlay: an undefined value in a patch is an error naming its path', () => {
+  assert.throws(() => applyOverlay('workflows', 'wf-1', workflow(), {
+    nodes: { 'wf-1': { 'Call API': { parameters: { options: { proxy: undefined } } } } },
+  }), /nodes\["wf-1"\]\["Call API"\]\.parameters\.options\.proxy is undefined — usually a variable that is not set/);
+  assert.throws(() => applyOverlay('workflows', 'wf-1', workflow(), { settings: { callerPolicy: undefined } }),
+    /^Error: overlay: settings\.callerPolicy is undefined/);
+});
+
+test('applyOverlay: node credentials replace the binding for that type and leave other types alone', () => {
+  const r = applyOverlay('workflows', 'wf-1', workflow(), {
+    nodes: { 'wf-1': { 'Call API': { credentials: { httpHeaderAuth: 'api-prod' } }, Shape: { credentials: { openAiApi: 'openai-prod' } } } },
+  });
+  assert.deepEqual(node(r.body, 'Call API').credentials, { httpHeaderAuth: { id: 'api-prod' }, oAuth2Api: { id: 'oauth' } });
+  assert.deepEqual(node(r.body, 'Shape').credentials, { openAiApi: { id: 'openai-prod' } });
+});
+
+test('applyOverlay: a node name that is missing or not unique patches nothing (checkOverlay reports it)', () => {
+  const twice = workflow();
+  twice.nodes[1].name = 'Call API';
+  const patch = { nodes: { 'wf-1': { 'Call API': { parameters: { url: 'https://api.example.com' } }, Nope: { parameters: { x: 1 } } } } };
+  const r = applyOverlay('workflows', 'wf-1', twice, patch);
+  assert.deepEqual(r.body, twice);
+  assert.equal(r.touched, false);
+  const noNodes = { name: 'Empty', connections: {} };
+  assert.deepEqual(applyOverlay('workflows', 'wf-1', noNodes, patch).body, noNodes);
+});
+
+test('applyOverlay: settings merge into every workflow, and only workflows', () => {
+  const overlay = { settings: { availableInMCP: false, callerPolicy: null, errorWorkflow: { id: 'w-err' } } };
+  for (const id of ['wf-1', 'wf-2']) {
+    const r = applyOverlay('workflows', id, workflow(), overlay);
+    assert.deepEqual(r.body.settings, { executionOrder: 'v1', availableInMCP: false, errorWorkflow: { id: 'w-err' } });
+  }
+  const bare = workflow();
+  delete bare.settings;
+  assert.deepEqual(applyOverlay('workflows', 'wf-3', bare, overlay).body.settings, { availableInMCP: false, errorWorkflow: { id: 'w-err' } });
+  assert.deepEqual(applyOverlay('credentials', 'wf-1', credential(), overlay).body, credential());
+  assert.deepEqual(applyOverlay('prompts', 'wf-1', prompt(), overlay).body, prompt());
+});
+
+test('applyOverlay: settings that already hold the values leave the body untouched', () => {
+  const r = applyOverlay('workflows', 'wf-1', workflow(), { settings: { executionOrder: 'v1' } });
+  assert.deepEqual(r.body, workflow());
+  assert.equal(r.touched, false);
+});
+
+test('applyOverlay: active sets the flag of the named workflow only', () => {
+  const overlay = { active: { 'wf-1': false, 'wf-2': true } };
+  assert.equal(applyOverlay('workflows', 'wf-1', workflow(), overlay).body.active, false);
+  const off = { ...workflow(), active: false };
+  assert.equal(applyOverlay('workflows', 'wf-2', off, overlay).body.active, true);
+  const r = applyOverlay('workflows', 'wf-3', workflow(), overlay);
+  assert.equal(r.body.active, true);
+  assert.equal(r.touched, false);
+  assert.deepEqual(applyOverlay('credentials', 'wf-1', credential(), overlay).body, credential());
+});
+
+test('applyOverlay: a localId that is also an Object.prototype member reads as absent', () => {
+  for (const id of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+    const overlay = { active: { 'wf-1': false }, nodes: {}, credentials: {} };
+    assert.deepEqual(applyOverlay('workflows', id, workflow(), overlay).body, workflow());
+    assert.deepEqual(applyOverlay('credentials', id, credential(), overlay).body, credential());
+  }
+});
+
+test('applyOverlay: credentials change the name and replace data as a whole', () => {
+  const overlay = { credentials: { mongo: { name: 'MongoDB prod', data: { connectionString: 'mongodb://db.example.com/app' } } } };
+  const r = applyOverlay('credentials', 'mongo', credential(), overlay);
+  assert.deepEqual(r.body, { name: 'MongoDB prod', type: 'mongoDb', data: { connectionString: 'mongodb://db.example.com/app' } });
+  assert.equal('tls' in r.body.data, false, 'nothing from the shared file is left in data');
+  assert.equal(r.touched, true);
+  const nameOnly = applyOverlay('credentials', 'mongo', credential(), { credentials: { mongo: { name: 'MongoDB prod' } } });
+  assert.deepEqual(nameOnly.body, { ...credential(), name: 'MongoDB prod' });
+  const dataOnly = applyOverlay('credentials', 'mongo', credential(), { credentials: { mongo: { data: {} } } });
+  assert.deepEqual(dataOnly.body, { ...credential(), data: {} });
+  assert.deepEqual(applyOverlay('credentials', 'other', credential(), overlay).body, credential());
+  assert.deepEqual(applyOverlay('workflows', 'mongo', workflow(), overlay).body, workflow());
+});
+
+test('applyOverlay: the result shares no object with the overlay', () => {
+  const overlay = { credentials: { mongo: { data: { hosts: ['a.example.com'] } } }, settings: { errorWorkflow: { id: 'w-err' } } };
+  const cred = applyOverlay('credentials', 'mongo', credential(), overlay).body;
+  cred.data.hosts.push('b.example.com');
+  const wf = applyOverlay('workflows', 'wf-1', workflow(), overlay).body;
+  wf.settings.errorWorkflow.id = 'changed';
+  assert.deepEqual(overlay, { credentials: { mongo: { data: { hosts: ['a.example.com'] } } }, settings: { errorWorkflow: { id: 'w-err' } } });
+});
+
+test('applyOverlay: does not change the input body', () => {
+  const overlay = {
+    nodes: { 'wf-1': { 'Call API': { parameters: { url: 'https://api.example.com', options: { timeout: null } }, credentials: { httpHeaderAuth: 'api-prod' } } } },
+    settings: { availableInMCP: false, executionOrder: null },
+    active: { 'wf-1': false, mongo: false },
+    credentials: { mongo: { name: 'MongoDB prod', data: { connectionString: 'mongodb://db.example.com/app' } } },
+    replace: { 'old.example.com': 'new.example.com' },
+  };
+  for (const [kind, id, make] of [['workflows', 'wf-1', workflow], ['credentials', 'mongo', credential], ['prompts', 'support', prompt]] as const) {
+    const input = deepFreeze(make());
+    const r = applyOverlay(kind, id, input, overlay);
+    assert.deepEqual(input, make());
+    assert.equal(r.touched, true);
+  }
+});
+
+test('applyOverlay: an own "__proto__" key is data, in the body and in a patch', () => {
+  const body = JSON.parse('{"name":"w","settings":{"__proto__":{"keep":1}},"nodes":[]}');
+  const patch = JSON.parse('{"__proto__":{"polluted":true}}');
+  const r = applyOverlay('workflows', 'wf-1', body, { settings: patch });
+  assert.equal(Object.getPrototypeOf(r.body.settings), Object.prototype);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(r.body.settings, '__proto__')?.value, { keep: 1, polluted: true });
+  assert.equal(({} as any).polluted, undefined);
+});
+
+test('applyOverlay: replace changes text in every string value of every kind', () => {
+  const overlay = { replace: { 'http://old.example.com:6333': 'https://vectors.example.com' } };
+  const wf = applyOverlay('workflows', 'wf-1', workflow(), overlay);
+  assert.equal(node(wf.body, 'Call API').parameters.url, 'https://vectors.example.com/v1');
+  assert.equal(node(wf.body, 'Shape').parameters.jsCode, "const base = 'https://vectors.example.com';\nreturn [];", 'Code node JavaScript');
+  assert.equal(wf.body.description, 'Calls https://vectors.example.com\n[n8c-managed]');
+  assert.deepEqual(wf.replaced, ['http://old.example.com:6333']);
+  const pr = applyOverlay('prompts', 'support', prompt(), overlay);
+  assert.equal(pr.body.content, 'Search https://vectors.example.com first.', 'prompt contents');
+  const pc = applyOverlay('promptContents', 'support', prompt(), { replace: { 'old.example.com': 'new.example.com' } });
+  assert.deepEqual(pc.body.blocks, [{ text: 'new.example.com' }], 'strings inside arrays');
+  const cred = applyOverlay('credentials', 'mongo', credential(), { replace: { 'dev.example.com': 'db.example.com' } });
+  assert.equal(cred.body.data.connectionString, 'mongodb://db.example.com/app');
+  assert.equal(cred.body.data.tls, true, 'other values are left alone');
+});
+
+test('applyOverlay: replace leaves keys, node ids, credential localIds, meta, node names and connections alone', () => {
+  const body = workflow();
+  body.nodes[0].id = 'old-id';
+  body.nodes[0].credentials.httpHeaderAuth.id = 'old-cred';
+  body.nodes[0].parameters.options['old-key'] = 'old value';
+  body.meta.n8cLocalId = 'old-wf';
+  body.nodes[1].name = 'old Shape';
+  body.connections['Call API'].main[0][0].node = 'old Shape';
+  const r = applyOverlay('workflows', 'wf-1', body, { replace: { old: 'new' } });
+  const call = r.body.nodes[0];
+  assert.equal(call.id, 'old-id');
+  assert.equal(call.credentials.httpHeaderAuth.id, 'old-cred');
+  assert.equal(call.credentials.httpHeaderAuth.name, 'API dev');
+  assert.deepEqual(Object.keys(call.parameters.options), ['timeout', 'headers', 'old-key']);
+  assert.equal(call.parameters.options['old-key'], 'new value');
+  assert.deepEqual(r.body.meta, { n8cLocalId: 'old-wf' });
+  assert.equal(r.body.nodes[1].name, 'old Shape', 'a node name is also a key in connections');
+  assert.equal(r.body.connections['Call API'].main[0][0].node, 'old Shape');
+  assert.equal(call.parameters.url, 'http://new.example.com:6333/v1');
+  const pr = applyOverlay('prompts', 'p', { key: 'p', content: 'old', meta: { note: 'old' } }, { replace: { old: 'new' } });
+  assert.deepEqual(pr.body, { key: 'p', content: 'new', meta: { note: 'old' } }, 'meta in every kind');
+});
+
+test('applyOverlay: a longer key wins over a shorter one, and replaced text is not searched again', () => {
+  const overlay = { replace: { 'old.example.com': 'new.example.com', 'http://old.example.com:6333': 'https://vectors.example.com' } };
+  const r = applyOverlay('prompts', 'p', { content: 'http://old.example.com:6333/x and old.example.com' }, overlay);
+  assert.equal(r.body.content, 'https://vectors.example.com/x and new.example.com');
+  assert.deepEqual(r.replaced, ['old.example.com', 'http://old.example.com:6333'], 'in the overlay\'s order');
+  // The longer key is applied first even where a shorter one starts earlier.
+  const overlap = applyOverlay('prompts', 'p', { content: 'http://old.example.com:6333' }, { replace: { 'old.example.com': 'A', 'example.com:6333': 'B' } });
+  assert.equal(overlap.body.content, 'http://old.B');
+  assert.deepEqual(overlap.replaced, ['example.com:6333']);
+  const chain = applyOverlay('prompts', 'p', { content: 'ab' }, { replace: { a: 'b', b: 'c' } });
+  assert.equal(chain.body.content, 'bc');
+  const grow = applyOverlay('prompts', 'p', { content: 'x.example.com' }, { replace: { 'example.com': 'example.com.example.com' } });
+  assert.equal(grow.body.content, 'x.example.com.example.com');
+});
+
+test('applyOverlay: a replacement is inserted as written, $ patterns included', () => {
+  const r = applyOverlay('prompts', 'p', { content: 'pw=old;' }, { replace: { old: "$& $1 $$ $' $`" } });
+  assert.equal(r.body.content, "pw=$& $1 $$ $' $`;");
+});
+
+test('applyOverlay: replaced lists only the keys that matched this body', () => {
+  const overlay = { replace: { 'old.example.com': 'new.example.com', 'never.example.com': 'x', '': 'ignored' } };
+  const r = applyOverlay('workflows', 'wf-1', workflow(), overlay);
+  assert.deepEqual(r.replaced, ['old.example.com']);
+  const meta = applyOverlay('prompts', 'p', { content: 'none', meta: { url: 'old.example.com' } }, overlay);
+  assert.deepEqual(meta.replaced, []);
+  assert.equal(meta.touched, false);
+});
+
+test('applyOverlay: replace runs last, over what the other rules put in', () => {
+  const overlay = {
+    nodes: { 'wf-1': { Shape: { parameters: { url: 'http://old.example.com/a' } } } },
+    settings: { errorWorkflowUrl: 'http://old.example.com/err' },
+    credentials: { mongo: { name: 'old.example.com', data: { uri: 'mongodb://old.example.com' } } },
+    replace: { 'old.example.com': 'new.example.com' },
+  };
+  const wf = applyOverlay('workflows', 'wf-1', workflow(), overlay).body;
+  assert.equal(node(wf, 'Shape').parameters.url, 'http://new.example.com/a');
+  assert.equal(wf.settings.errorWorkflowUrl, 'http://new.example.com/err');
+  const cred = applyOverlay('credentials', 'mongo', credential(), overlay).body;
+  assert.deepEqual(cred, { name: 'new.example.com', type: 'mongoDb', data: { uri: 'mongodb://new.example.com' } });
+});
+
+test('applyOverlay: a body that is not an object only gets replace', () => {
+  assert.deepEqual(applyOverlay('prompts', 'p', 'old text', { replace: { old: 'new' }, settings: { a: 1 } }), { body: 'new text', replaced: ['old'], touched: true });
+  assert.deepEqual(applyOverlay('workflows', 'wf-1', ['old'], { replace: { old: 'new' }, active: { 'wf-1': false } }).body, ['new']);
+  assert.deepEqual(applyOverlay('credentials', 'mongo', null, { credentials: { mongo: { name: 'x' } } }).body, null);
 });
