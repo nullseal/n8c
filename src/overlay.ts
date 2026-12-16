@@ -1,0 +1,180 @@
+import { existsSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+// The per-environment overlay: n8c.overlay.<env>.ts next to n8c.config.json holds
+// everything that differs in one environment, so the shared files stay the same
+// for every environment. Its default export is evaluated with { env, vars } like
+// any other file, then applied to each body after its src/<unit> code is put in.
+
+// The same shapes as src/vars.ts, which owns them; declared here so this module
+// stands alone until the two are joined.
+export interface Vars { require(name: string): string; optional(name: string): string | undefined; }
+export interface FileContext { env: string; vars: Vars; }
+
+export interface EnvOverlay {
+  exclude?: string[];
+  active?: Record<string, boolean>;
+  settings?: Record<string, unknown>;
+  replace?: Record<string, string>;
+  forbid?: string[];
+  credentials?: Record<string, { name?: string; data?: Record<string, unknown> }>;
+  nodes?: Record<string, Record<string, { parameters?: Record<string, unknown>; credentials?: Record<string, string> }>>;
+}
+
+const KEYS = ['exclude', 'active', 'settings', 'replace', 'forbid', 'credentials', 'nodes'];
+const CREDENTIAL_KEYS = ['name', 'data'];
+const NODE_KEYS = ['parameters', 'credentials'];
+
+function fileName(env: string): string {
+  return `n8c.overlay.${env}.ts`;
+}
+
+export function overlayPath(cwd: string, env: string): string {
+  return join(cwd, fileName(env));
+}
+
+let importSeq = 0;
+// A file URL, not a path: import() rejects a bare Windows path ("C:\…"), and a
+// query on one would not parse. The query busts the module cache, so a long-lived
+// n8c (the MCP server) sees an edited overlay; the counter keeps two reads in the
+// same millisecond apart. `windows` exists for the test; callers leave it out.
+export function importUrl(file: string, opts?: { windows?: boolean }): string {
+  return `${pathToFileURL(file, opts).href}?t=${Date.now()}-${++importSeq}`;
+}
+
+// The overlay for ctx.env, or undefined when that environment has no overlay file.
+// Like apply.ts, the default export may be a value, a function or an async function.
+export async function loadOverlay(cwd: string, ctx: FileContext): Promise<EnvOverlay | undefined> {
+  const file = overlayPath(cwd, ctx.env);
+  if (!existsSync(file)) return undefined;
+  const name = basename(file);
+  let value: unknown;
+  try {
+    const def = (await import(importUrl(file))).default;
+    value = await (typeof def === 'function' ? def({ env: ctx.env, vars: ctx.vars }) : def);
+  } catch (e) {
+    throw new Error(`${name}: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+  }
+  return checkShape(value, name);
+}
+
+// ---- shape -------------------------------------------------------------------
+
+type Seg = string | number;
+
+function isPlainObject(v: unknown): v is Record<string, any> {
+  if (v === null || typeof v !== 'object') return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+// What a value is, for an error message. Never the value itself: it may come
+// from a variable, and variables hold secrets.
+function typeOf(v: unknown): string {
+  return v === null ? 'null' : Array.isArray(v) ? 'an array' : typeof v;
+}
+
+// A readable path: settings.callerPolicy, nodes["wf-1"]["Call API"].parameters.url, exclude[1].
+function at(path: Seg[]): string {
+  return path.map((s, i) => typeof s === 'number' ? `[${s}]`
+    : /^[A-Za-z_$][\w$]*$/.test(s) ? (i ? '.' : '') + s
+    : `[${JSON.stringify(s)}]`).join('');
+}
+
+function distance(a: string, b: string): number {
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+function nearest(name: string, candidates: readonly string[]): string {
+  let best = candidates[0];
+  for (const c of candidates) if (distance(name, c) < distance(name, best)) best = c;
+  return best;
+}
+
+// The first undefined value, by path. A sparse array's hole counts too.
+function findUndefined(v: unknown, path: Seg[]): Seg[] | undefined {
+  if (v === undefined) return path;
+  const entries: [Seg, unknown][] = Array.isArray(v) ? Array.from(v, (x, i) => [i, x])
+    : isPlainObject(v) ? Object.entries(v) : [];
+  for (const [k, x] of entries) {
+    const hole = findUndefined(x, [...path, k]);
+    if (hole) return hole;
+  }
+  return undefined;
+}
+
+// Check the default export against EnvOverlay. A typo here would otherwise do
+// nothing, and the shared files' value — another environment's — would be sent.
+function checkShape(value: unknown, file: string): EnvOverlay {
+  const fail = (msg: string): never => { throw new Error(`${file}: ${msg}`); };
+  const object = (v: unknown, path: Seg[]): Record<string, any> =>
+    isPlainObject(v) ? v : fail(`${at(path)} must be an object, got ${typeOf(v)}`);
+  const string = (v: unknown, path: Seg[], what = 'a string'): void => {
+    if (typeof v !== 'string') fail(`${at(path)} must be ${what}, got ${typeOf(v)}`);
+  };
+  const known = (o: Record<string, any>, path: Seg[], keys: string[]): void => {
+    for (const k of Object.keys(o)) {
+      if (!keys.includes(k)) fail(`${path.length ? at(path) + ': ' : ''}unknown key "${k}" — did you mean "${nearest(k, keys)}"?`);
+    }
+  };
+  const strings = (v: unknown, path: Seg[], what: string, empty: string | null): void => {
+    if (!Array.isArray(v)) fail(`${at(path)} must be ${what}, got ${typeOf(v)}`);
+    (v as unknown[]).forEach((s, i) => {
+      string(s, [...path, i]);
+      if (empty && s === '') fail(`${at([...path, i])} is empty — ${empty}`);
+    });
+  };
+
+  if (!isPlainObject(value)) fail(`the default export must be an object (or a function returning one), got ${typeOf(value)}`);
+  const o = value as Record<string, any>;
+  // Before the shape: `settings: vars.optional('X')` should read as the missing
+  // variable it is, not as "settings must be an object".
+  const hole = findUndefined(o, []);
+  if (hole) fail(`${at(hole)} is undefined — usually a variable that is not set; give it a value, or null to remove a key`);
+  known(o, [], KEYS);
+
+  if ('exclude' in o) strings(o.exclude, ['exclude'], 'an array of localIds', null);
+  if ('forbid' in o) strings(o.forbid, ['forbid'], 'an array of strings', 'it would match everything');
+  if ('active' in o) {
+    for (const [id, v] of Object.entries(object(o.active, ['active']))) {
+      if (typeof v !== 'boolean') fail(`${at(['active', id])} must be true or false, got ${typeOf(v)}`);
+    }
+  }
+  if ('settings' in o) object(o.settings, ['settings']);
+  if ('replace' in o) {
+    for (const [from, to] of Object.entries(object(o.replace, ['replace']))) {
+      if (from === '') fail('replace has an empty key — it would match between every two characters');
+      string(to, ['replace', from]);
+    }
+  }
+  if ('credentials' in o) {
+    for (const [id, c] of Object.entries(object(o.credentials, ['credentials']))) {
+      const path = ['credentials', id];
+      known(object(c, path), path, CREDENTIAL_KEYS);
+      if ('name' in c) string(c.name, [...path, 'name']);
+      if ('data' in c) object(c.data, [...path, 'data']);
+    }
+  }
+  if ('nodes' in o) {
+    for (const [wf, byName] of Object.entries(object(o.nodes, ['nodes']))) {
+      for (const [node, patch] of Object.entries(object(byName, ['nodes', wf]))) {
+        const path = ['nodes', wf, node];
+        known(object(patch, path), path, NODE_KEYS);
+        if ('parameters' in patch) object(patch.parameters, [...path, 'parameters']);
+        if ('credentials' in patch) {
+          for (const [type, id] of Object.entries(object(patch.credentials, [...path, 'credentials']))) {
+            string(id, [...path, 'credentials', type], 'a credential localId (a string)');
+          }
+        }
+      }
+    }
+  }
+  return o as EnvOverlay;
+}
