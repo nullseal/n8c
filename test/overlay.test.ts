@@ -183,6 +183,11 @@ test('loadOverlay: a file with code but no export default is an error', async ()
     'const o = { export: 1 };\n',
     'const o = {\n  export: { default: { exclude: [] } },\n};\n',
     'export const exclude = [];\n',
+    // TypeScript erases these, and Node loads what is left as CommonJS: a look for
+    // "export default" in the text would let each through as an empty overlay.
+    "const overlay = { exclude: ['dev-tools'] };\nexport default interface Overlay { exclude: string[] }\n",
+    "type O = { exclude: string[] };\nconst overlay: O = { exclude: ['dev-tools'] };\nexport type { O as default };\n",
+    "declare module 'n8c' {\n  export default function overlay(): void;\n}\nconst o = { exclude: ['x'] };\n",
   ]) {
     await withOverlay(src, async (cwd) => {
       await assert.rejects(loadOverlay(cwd, ctx()),
