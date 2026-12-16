@@ -224,3 +224,11 @@ test('the real CLI refuses a conflicting -e before doing anything, and prints no
   assert.match(output, /SQLITE_PATH is set in the shell and in \.env\.production/);
   assert.ok(!output.includes('prod-db-file') && !output.includes('staging-db-file'), output);
 });
+
+test('init -e checks the shell-only variables of the configured database', async (t) => {
+  quiet(t);
+  write('n8c.config.json', JSON.stringify({ database: 'mongodb' }));
+  write('.env.prod', 'MONGO_URI=mongodb://prod.example.com\n');
+  process.env.MONGO_DB = 'staging_db';
+  await assert.rejects(runCli(['init', '-e', 'prod']), /MONGO_DB is set in the shell but not in \.env\.prod/);
+});

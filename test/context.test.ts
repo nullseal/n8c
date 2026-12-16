@@ -329,3 +329,17 @@ test('an address whose password holds an unencoded /, # or ? is registered whole
   assert.equal(maskSecrets('connecting to mongodb://n8c:ctx/pa#ss?wd failed'), 'connecting to *** failed');
   assert.equal(maskSecrets('password ctx/pa#ss?wd'), 'password ***');
 });
+
+test('-e checks the shell-only variables of the configured database', async (t) => {
+  stubMongo(t);
+  emptyShell();
+  envFile('.env.prod', 'MONGO_URI=mongodb://prod.example.com\n');
+  process.env.MONGO_DB = 'staging_db';
+  config({ database: 'mongodb' });
+  await assert.rejects(buildContext(cwd, 'workflow', 'prod'), /MONGO_DB is set in the shell but not in \.env\.prod/);
+  delete process.env.MONGO_DB;
+  process.env.MONGO_URI = 'mongodb://staging.example.com';
+  envFile('.env.prod', `SQLITE_PATH=${join(cwd, 'p.sqlite')}\n`);
+  config({});
+  await ctxOf('prod'); // sqlite: MONGO_URI is not read
+});

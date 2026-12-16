@@ -306,7 +306,7 @@ export function buildProgram(): Command {
         const database = config.database ?? 'sqlite';
         const env = envOf() ?? config.defaultEnv ?? 'default';
         // The same rule as every other command: an explicit -e is strict (see readEnv).
-        const vars = readEnv(cwd, { name: env, explicit: envOf() !== undefined, ...envOpts() }).values;
+        const vars = readEnv(cwd, { name: env, explicit: envOf() !== undefined, ...envOpts(), database }).values;
         registerConnectionSecrets(vars);
         if (database === 'mongodb' && !vars.MONGO_URI) { console.log('DB setup skipped (no MONGO_URI configured yet)'); return; }
         const { createStore } = await import('./store/factory.ts');

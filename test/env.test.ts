@@ -193,3 +193,85 @@ test('-e: a shell variable named like an Object.prototype key is still shell-onl
     assert.deepEqual([...env.shellOnly].sort(), ['constructor', 'toString']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// --- the env file's name must match exactly ------------------------------------------
+// On macOS and Windows `.env.PROD` opens `.env.prod`, yet PROD is another environment
+// to n8c, with its own n8n IDs: an apply would create everything a second time.
+
+test('an env file whose name differs only in case is an error naming the file that exists, in every mode', () => {
+  const dir = project({ '.env.prod': 'A=1\n' });
+  try {
+    for (const choice of [strict('PROD'), loose('PROD'), allowed('PROD')]) {
+      assert.throws(() => readEnv(dir, choice, {}), (e: any) => {
+        assert.match(e.message, /\.env\.PROD not found, but \.env\.prod is/);
+        assert.match(e.message, /case/);
+        return true;
+      });
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the exact name is read even when a name differing in case also exists', () => {
+  const dir = project({ '.env.prod': 'A=lower\n', '.env.PROD': 'A=upper\n' });
+  try { assert.deepEqual(readEnv(dir, strict('prod'), {}).values, { A: 'lower' }); }
+  finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the default env file must be named .env exactly', () => {
+  const dir = project({ '.ENV': 'A=1\n' });
+  try { assert.throws(() => readEnv(dir, strict('default'), {}), /\.env not found, but \.ENV is/); }
+  finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a project folder that cannot be listed is an error', { skip: process.getuid?.() === 0 ? 'root can list any folder' : false }, () => {
+  const dir = project({ '.env': 'A=1\n' });
+  chmodSync(dir, 0o300); // enter and write, but not list
+  try { assert.throws(() => readEnv(dir, loose('default'), {}), /cannot list the project folder \(EACCES\)/); }
+  finally { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- shell-only connection variables: only the database in use, never empty ones ---
+
+test('-e on mongodb: MONGO_URI and MONGO_DB set only in the shell are errors, SQLITE_PATH is not', () => {
+  const dir = project({ '.env.prod': 'N8N_BASE=https://prod.example.com\n' });
+  try {
+    assert.throws(() => readEnv(dir, { ...strict('prod'), database: 'mongodb' }, { MONGO_URI: 'mongodb://staging.example.com', MONGO_DB: 'staging_db', SQLITE_PATH: 'x.sqlite' }), (e: any) => {
+      assert.match(e.message, /MONGO_URI is set in the shell but not in \.env\.prod/);
+      assert.match(e.message, /MONGO_DB is set in the shell but not in \.env\.prod/);
+      assert.doesNotMatch(e.message, /SQLITE_PATH/);
+      return true;
+    });
+    readEnv(dir, { ...strict('prod'), database: 'mongodb' }, { SQLITE_PATH: 'x.sqlite' });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('-e on sqlite: MONGO_URI set only in the shell is not an error', () => {
+  const dir = project({ '.env.prod': 'N8N_BASE=https://prod.example.com\n' });
+  try {
+    readEnv(dir, { ...strict('prod'), database: 'sqlite' }, { MONGO_URI: 'mongodb://staging.example.com', MONGO_DB: 'staging_db' });
+    readEnv(dir, strict('prod'), { MONGO_URI: 'mongodb://staging.example.com' }); // sqlite is the default
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('-e: the encryption key set only in the shell is an error', () => {
+  const dir = project({ '.env.prod': 'N8N_BASE=https://prod.example.com\n' });
+  try {
+    assert.throws(() => readEnv(dir, strict('prod'), { N8C_CREDENTIAL_ENCRYPTION_KEY: 'staging-key-123' }),
+      /N8C_CREDENTIAL_ENCRYPTION_KEY is set in the shell but not in \.env\.prod/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('-e: an empty connection variable in the shell is ignored, and is not shell-only', () => {
+  const dir = project({ '.env.prod': 'N8N_BASE=https://prod.example.com\n' });
+  try {
+    const env = readEnv(dir, strict('prod'), { N8N_API_KEY: '', SQLITE_PATH: '', OTHER_EMPTY: '' });
+    assert.equal(env.shellOnly.size, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('-e with a database n8c does not know checks only n8n\'s variables, whatever its name', () => {
+  const dir = project({ '.env.prod': 'N8N_BASE=https://prod.example.com\n' });
+  try {
+    for (const database of ['postgres', 'toString']) readEnv(dir, { ...strict('prod'), database }, { SQLITE_PATH: 'x.sqlite', MONGO_URI: 'mongodb://x' });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

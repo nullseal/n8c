@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 export function parseDotenv(text: string): Record<string, string> {
@@ -41,25 +41,39 @@ export function envFileName(name: string): string {
 // failure is an error: an unreadable file is not an empty one, and reading it as
 // empty would quietly drop this environment's settings. Only the file's name and
 // the error code are printed: the full path would show the user's folders.
+//
+// The name must match the folder listing exactly. On macOS and Windows `.env.PROD`
+// opens `.env.prod`, yet PROD is another environment to n8c, with its own n8n IDs
+// and state: an apply would create everything a second time.
 function readEnvFile(dir: string, file: string): Record<string, string> | undefined {
-  try { return parseDotenv(readFileSync(join(dir, file), 'utf8')); }
-  catch (e: any) {
-    if (e.code === 'ENOENT') return undefined;
-    throw new Error(`cannot read ${file} (${e.code}): check that it is a readable file in the project folder`);
+  let names: string[];
+  try { names = readdirSync(dir); }
+  catch (e: any) { throw new Error(`cannot list the project folder (${e.code}) to find ${file}`); }
+  if (!names.includes(file)) {
+    const near = names.filter((n) => n.toLowerCase() === file.toLowerCase());
+    if (near.length) {
+      throw new Error(`${file} not found, but ${near.join(' and ')} is: environment names are case-sensitive, and n8c would count this as another environment, with its own n8n IDs. Use the name that matches the file exactly.`);
+    }
+    return undefined;
   }
+  try { return parseDotenv(readFileSync(join(dir, file), 'utf8')); }
+  catch (e: any) { throw new Error(`cannot read ${file} (${e.code}): check that it is a readable file in the project folder`); }
 }
 
 export function loadEnv(dir: string, name: string): Record<string, string> {
   return readEnvFile(dir, envFileName(name)) ?? {};
 }
 
-// The variables that decide which n8n and which database a command touches.
-const CONNECTION_VARIABLES = ['N8N_BASE', 'N8N_API_KEY', 'N8C_CREDENTIAL_ENCRYPTION_KEY', 'MONGO_URI', 'MONGO_DB', 'SQLITE_PATH'];
+// The variables that decide which n8n and which database a command touches: n8n's,
+// and those of the database in use (another backend's are not read at all).
+const N8N_VARIABLES = ['N8N_BASE', 'N8N_API_KEY', 'N8C_CREDENTIAL_ENCRYPTION_KEY'];
+const DATABASE_VARIABLES: Record<string, string[]> = { mongodb: ['MONGO_URI', 'MONGO_DB'], sqlite: ['SQLITE_PATH'] };
 
 export interface EnvChoice {
   name: string;
   explicit: boolean;      // chosen with -e
   allowShellEnv: boolean; // --allow-shell-env
+  database?: string;      // config `database`; sqlite when absent
 }
 export interface LoadedEnv {
   file: string;                               // the env file's name, e.g. .env.staging
@@ -88,14 +102,16 @@ export function readEnv(dir: string, choice: EnvChoice, shell: Record<string, st
   for (const [k, v] of Object.entries(found)) {
     if (shell[k] !== undefined && shell[k] !== v) problems.push(`${k} is set in the shell and in ${file}, with different values`);
   }
-  for (const k of CONNECTION_VARIABLES) {
-    if (shell[k] !== undefined && !Object.hasOwn(found, k)) problems.push(`${k} is set in the shell but not in ${file}`);
+  // An empty shell variable sets nothing: n8c reads an empty value as unset.
+  const database = choice.database ?? 'sqlite';
+  for (const k of [...N8N_VARIABLES, ...(Object.hasOwn(DATABASE_VARIABLES, database) ? DATABASE_VARIABLES[database] : [])]) {
+    if (shell[k] && !Object.hasOwn(found, k)) problems.push(`${k} is set in the shell but not in ${file}`);
   }
   if (problems.length) {
     throw new Error(`-e ${choice.name}: n8c will not choose between the shell and ${file}:\n`
       + problems.map((p) => `  ${p}\n`).join('')
       + `Unset ${problems.length === 1 ? 'it' : 'them'} in the shell or set the same ${problems.length === 1 ? 'value' : 'values'} in ${file}, or pass --allow-shell-env to let the shell win (meant for CI).`);
   }
-  const shellOnly = new Set(Object.keys(shell).filter((k) => shell[k] !== undefined && !Object.hasOwn(found, k)));
+  const shellOnly = new Set(Object.keys(shell).filter((k) => shell[k] && !Object.hasOwn(found, k)));
   return { file, fileValues: found, values: { ...found }, shellOnly };
 }

@@ -93,7 +93,8 @@ export async function buildContext(cwd: string, kind: string, envFlag?: string, 
   const defaultEnv = config.defaultEnv ?? 'default';
   const env = envFlag ?? defaultEnv;
   const settings = envSettings(config, env);
-  const loaded = readEnv(cwd, { name: env, explicit: envFlag !== undefined, allowShellEnv: !!opts.allowShellEnv });
+  const database = config.database ?? 'sqlite';
+  const loaded = readEnv(cwd, { name: env, explicit: envFlag !== undefined, allowShellEnv: !!opts.allowShellEnv, database });
   // Publish .env values into process.env BEFORE any entity file is read. A
   // credential's apply.ts references its secret as `process.env.MY_TOKEN`, which is
   // evaluated when that module is imported — without this the value is `undefined`
@@ -105,7 +106,6 @@ export async function buildContext(cwd: string, kind: string, envFlag?: string, 
   registerConnectionSecrets(vars);
   const root = join(cwd, config.root ?? 'n8c');
   const desc = entityByKind[kind];
-  const database = config.database ?? 'sqlite';
   const store = await createStore(database, vars, { collectionPrefix: config.collectionPrefix, collections: config.collections, sqlite: config.sqlite });
   const n8n = vars.N8N_BASE ? createN8nClient(settings.n8nVersion, vars.N8N_BASE, vars.N8N_API_KEY ?? '', undefined, settings.n8nProjectId) : undefined;
   const ctx: EntityContext = {
