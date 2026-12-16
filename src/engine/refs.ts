@@ -232,11 +232,9 @@ function walkBody<T>(body: T, v: Visitor): T {
 function walk(value: unknown, path: string, node: string | undefined, v: Visitor): unknown {
   if (typeof value === 'string') return v.text(value, { path, node, blocks: false });
   if (Array.isArray(value)) return value.map((x, i) => walk(x, `${path}[${i}]`, node, v));
-  if (isRecord(value)) {
-    const out: Record<string, unknown> = {};
-    for (const [k, x] of Object.entries(value)) out[k] = walk(x, childPath(path, k), node, v);
-    return out;
-  }
+  // fromEntries defines own keys, so user data holding a "__proto__" key keeps it
+  // (assigning out[k] would set the prototype instead).
+  if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([k, x]) => [k, walk(x, childPath(path, k), node, v)]));
   return value;
 }
 

@@ -579,3 +579,10 @@ test('resolveRefs: a listed ID with regular-expression characters matches only i
   const r = resolveRefs(wf([node('Note', CODE, { jsCode: text })]), envOpts(STAGING_IDS, false, listed));
   assert.equal(r.body.nodes[0].parameters.jsCode, 'a StgOrders0000001 b DefXOrders+0001 c Def.Orders0001 d DefOrders+0001');
 });
+
+test('resolveRefs: a "__proto__" key in user data stays an ordinary key', () => {
+  const body = JSON.parse('{"name":"x","nodes":[],"pinData":{"__proto__":{"target":"DefOrders0000001"}}}');
+  const r = resolveRefs(body, STAGING);
+  assert.ok(Object.hasOwn(r.body.pinData, '__proto__'));
+  assert.equal(JSON.stringify(r.body), '{"name":"x","nodes":[],"pinData":{"__proto__":{"target":"StgOrders0000001"}}}');
+});
