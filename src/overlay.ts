@@ -3,6 +3,7 @@ import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { codeOnly } from './build/code-only.ts';
+import { WRITABLE_SETTINGS } from './entities/workflow.ts';
 
 // The per-environment overlay: n8c.overlay.<env>.ts next to n8c.config.json holds
 // everything that differs in one environment, so the shared files stay the same
@@ -46,9 +47,14 @@ export function importUrl(file: string, opts?: { windows?: boolean }): string {
   return `${pathToFileURL(file, opts).href}?t=${Date.now()}-${++importSeq}`;
 }
 
-// The values each loaded overlay's variables gave. A key or a localId can be made
-// from one (`replace: { [vars.require('OLD_KEY')]: … }`), and no message may print it.
-const variableValues = new WeakMap<object, string[]>();
+// Each loaded overlay's file name, for messages, and the values its variables
+// gave: a key or a localId can be made from one (`replace: { [vars.require('OLD_KEY')]: … }`),
+// and no message may print it.
+interface Origin { file: string; values: string[]; }
+const origins = new WeakMap<object, Origin>();
+function origin(overlay: object): Origin {
+  return origins.get(overlay) ?? { file: 'overlay', values: [] };
+}
 // Overlays whose shape has been checked, so applyOverlay and checkOverlay check each once.
 const checked = new WeakSet<object>();
 
@@ -83,7 +89,7 @@ export async function loadOverlay(cwd: string, ctx: FileContext): Promise<EnvOve
     throw evaluationError(name, e, e === varsError ? [] : seen);
   }
   const overlay = checkShape(value, name, hider(seen));
-  variableValues.set(overlay, seen);
+  origins.set(overlay, { file: name, values: seen });
   checked.add(overlay);
   return overlay;
 }
@@ -184,7 +190,7 @@ function checkShape(value: unknown, file: string, hide: (key: string) => boolean
   const string = (v: unknown, path: Seg[], what = 'a string'): void => {
     if (typeof v !== 'string') fail(`${where(path)} must be ${what}, got ${typeOf(v)}`);
   };
-  const known = (o: Record<string, any>, path: Seg[], keys: string[]): void => {
+  const known = (o: Record<string, any>, path: Seg[], keys: readonly string[]): void => {
     for (const k of Object.keys(o)) {
       if (!keys.includes(k)) fail(`${path.length ? where(path) + ': ' : ''}unknown key ${q(k)} — did you mean "${nearest(k, keys)}"?`);
     }
@@ -213,7 +219,8 @@ function checkShape(value: unknown, file: string, hide: (key: string) => boolean
       if (typeof v !== 'boolean') fail(`${where(['active', id])} must be true or false, got ${typeOf(v)}`);
     }
   }
-  if ('settings' in o) object(o.settings, ['settings']);
+  // n8c sends only the settings n8n accepts, so any other name would be dropped.
+  if ('settings' in o) known(object(o.settings, ['settings']), ['settings'], WRITABLE_SETTINGS);
   if ('replace' in o) {
     for (const [from, to] of Object.entries(object(o.replace, ['replace']))) {
       if (from === '') fail('replace has an empty key — it would match between every two characters');
@@ -250,7 +257,7 @@ function checkShape(value: unknown, file: string, hide: (key: string) => boolean
 // An overlay that did not come from loadOverlay gets the same check, once.
 function valid(overlay: EnvOverlay): EnvOverlay {
   if (!checked.has(overlay)) {
-    checkShape(overlay, 'overlay', hider(variableValues.get(overlay) ?? []));
+    checkShape(overlay, 'overlay', hider([]));
     checked.add(overlay);
   }
   return overlay;
@@ -279,21 +286,37 @@ function clone<T>(v: T): T {
   return out;
 }
 
+// What a merge reports to: where a patch cannot go, and the keys it adds (null
+// where added keys are not listed, or the key above them is already listed).
+interface Merge { fail(path: Seg[], msg: string): never; added: Seg[][] | null; }
+
+function a(v: unknown): string {
+  const t = Array.isArray(v) ? 'array' : typeof v;
+  return /^[aeiou]/.test(t) ? `an ${t}` : `a ${t}`;
+}
+
 // JSON Merge Patch (RFC 7396): objects merge deeply, anything else replaces, null
 // removes. `target` is already a copy, so it is changed in place. No value is
-// undefined: the overlay's shape has been checked.
-function mergePatch(target: unknown, patch: Record<string, unknown>): Record<string, any> {
+// undefined: the overlay's shape has been checked. An object over anything but an
+// object (or nothing) would drop what the shared file holds there, so it is an
+// error: { value } over a workflow reference given as a string loses the string.
+function mergePatch(target: unknown, patch: Record<string, unknown>, path: Seg[], m: Merge): Record<string, any> {
+  if (target !== undefined && target !== null && !isPlainObject(target)) {
+    m.fail(path, `an object would replace ${a(target)} here and lose it — give ${a(target)}, or change the shared file`);
+  }
   const out = isPlainObject(target) ? target : {};
   for (const [k, v] of Object.entries(patch)) {
-    if (v === null) delete out[k];
-    else put(out, k, isPlainObject(v) ? mergePatch(own(out, k), v) : clone(v));
+    if (v === null) { delete out[k]; continue; }
+    const had = Object.hasOwn(out, k);
+    if (!had) m.added?.push([...path, k]);
+    put(out, k, isPlainObject(v) ? mergePatch(own(out, k), v, [...path, k], had ? m : { ...m, added: null }) : clone(v));
   }
   return out;
 }
 
 type NodePatch = { parameters?: Record<string, unknown>; credentials?: Record<string, string | null> };
 
-function patchNodes(wf: Record<string, any>, patches: Record<string, NodePatch> | undefined): void {
+function patchNodes(wf: Record<string, any>, localId: string, patches: Record<string, NodePatch> | undefined, m: Merge): void {
   if (!patches) return;
   const nodes: unknown[] = Array.isArray(wf.nodes) ? wf.nodes : [];
   for (const [name, patch] of Object.entries(patches)) {
@@ -302,7 +325,12 @@ function patchNodes(wf: Record<string, any>, patches: Record<string, NodePatch> 
     // it, and a guessed node would get this environment's values in the wrong place.
     if (hits.length !== 1) continue;
     const [node] = hits;
-    if (patch.parameters) put(node, 'parameters', mergePatch(node.parameters, patch.parameters));
+    if (patch.parameters) {
+      const path = ['nodes', localId, name, 'parameters'];
+      const had = Object.hasOwn(node, 'parameters');
+      if (!had) m.added?.push(path);
+      put(node, 'parameters', mergePatch(node.parameters, patch.parameters, path, had ? m : { ...m, added: null }));
+    }
     if (patch.credentials) {
       // null removes a binding: a node switched to another sign-in must not keep the
       // old one, which may point at another environment's credential.
@@ -367,18 +395,30 @@ function replaceAll(body: unknown, kind: string, replace: Record<string, string>
   return walk(body, kind === 'workflows' ? 'workflow' : 'root');
 }
 
+export interface Applied {
+  body: unknown;
+  replaced: string[]; // replace keys that matched in this body, in the overlay's order
+  touched: boolean;   // the body that comes back differs from the one given
+  added: string[];    // overlay paths of node parameters the shared file did not have
+}
+
 // The body this environment gets: node patches, then settings, then active, then
 // credentials, then replace, so replace also reaches what the others put in. The
-// input is never changed. `touched` says the body that comes back differs.
+// input is never changed. A parameter the shared file lacks may be a typo or a
+// default n8n leaves out, so it is listed in `added` for the plan, not refused.
 // A node patch whose name is missing or not unique is skipped here: run
 // checkOverlay over the whole tree and stop on its problems.
-export function applyOverlay(kind: string, localId: string, body: unknown, overlay: EnvOverlay | undefined): { body: unknown; replaced: string[]; touched: boolean } {
-  if (!overlay) return { body, replaced: [], touched: false };
+export function applyOverlay(kind: string, localId: string, body: unknown, overlay: EnvOverlay | undefined): Applied {
+  if (!overlay) return { body, replaced: [], touched: false, added: [] };
   valid(overlay);
+  const { file, values } = origin(overlay);
+  const hide = hider(values);
+  const added: Seg[][] = [];
+  const fail = (path: Seg[], msg: string): never => { throw new Error(`${file}: ${at(path, hide)}: ${msg}`); };
   let out: any = clone(body);
   if (kind === 'workflows' && isPlainObject(out)) {
-    patchNodes(out, own(overlay.nodes, localId));
-    if (overlay.settings) put(out, 'settings', mergePatch(own(out, 'settings'), overlay.settings));
+    patchNodes(out, localId, own(overlay.nodes, localId), { fail, added });
+    if (overlay.settings) put(out, 'settings', mergePatch(own(out, 'settings'), overlay.settings, ['settings'], { fail, added: null }));
     const active = own(overlay.active, localId);
     if (active !== undefined) put(out, 'active', active);
   }
@@ -390,7 +430,7 @@ export function applyOverlay(kind: string, localId: string, body: unknown, overl
   const matched = new Set<string>();
   if (overlay.replace) out = replaceAll(out, kind, overlay.replace, matched);
   const replaced = Object.keys(overlay.replace ?? {}).filter((k) => matched.has(k));
-  return { body: out, replaced, touched: !isDeepStrictEqual(body, out) };
+  return { body: out, replaced, touched: !isDeepStrictEqual(body, out), added: added.map((p) => at(p, hide)) };
 }
 
 // ---- check ---------------------------------------------------------------------
@@ -426,7 +466,7 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
   valid(overlay);
   const file = fileName(tree.env);
   const problems: string[] = [];
-  const hide = hider(variableValues.get(overlay) ?? []);
+  const hide = hider(origin(overlay).values);
   const say = (path: Seg[], msg: string): void => { problems.push(`${file}: ${at(path, hide)}: ${msg}`); };
   const q = (s: string): string => hide(s) ? '<hidden>' : `"${s}"`;
   const bare = (s: string): string => hide(s) ? '<hidden>' : s;
