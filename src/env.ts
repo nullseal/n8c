@@ -89,13 +89,13 @@ export function readEnv(dir: string, choice: EnvChoice, shell: Record<string, st
     if (shell[k] !== undefined && shell[k] !== v) problems.push(`${k} is set in the shell and in ${file}, with different values`);
   }
   for (const k of CONNECTION_VARIABLES) {
-    if (shell[k] !== undefined && !(k in found)) problems.push(`${k} is set in the shell but not in ${file}`);
+    if (shell[k] !== undefined && !Object.hasOwn(found, k)) problems.push(`${k} is set in the shell but not in ${file}`);
   }
   if (problems.length) {
     throw new Error(`-e ${choice.name}: n8c will not choose between the shell and ${file}:\n`
       + problems.map((p) => `  ${p}\n`).join('')
       + `Unset ${problems.length === 1 ? 'it' : 'them'} in the shell or set the same ${problems.length === 1 ? 'value' : 'values'} in ${file}, or pass --allow-shell-env to let the shell win (meant for CI).`);
   }
-  const shellOnly = new Set(Object.keys(shell).filter((k) => shell[k] !== undefined && !(k in found)));
+  const shellOnly = new Set(Object.keys(shell).filter((k) => shell[k] !== undefined && !Object.hasOwn(found, k)));
   return { file, fileValues: found, values: { ...found }, shellOnly };
 }

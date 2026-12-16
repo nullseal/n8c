@@ -185,3 +185,11 @@ test('loadEnv still returns {} for a missing file, but throws for an unreadable 
     assert.throws(() => loadEnv(dir, 'default'), /cannot read \.env \(EISDIR\)/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('-e: a shell variable named like an Object.prototype key is still shell-only', () => {
+  const dir = project({ '.env.staging': 'A=1\n' });
+  try {
+    const env = readEnv(dir, strict('staging'), { toString: 'shell-value', constructor: 'shell-value' });
+    assert.deepEqual([...env.shellOnly].sort(), ['constructor', 'toString']);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
