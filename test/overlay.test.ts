@@ -746,6 +746,29 @@ test('applyOverlay: replace leaves keys, node ids, credential localIds, meta, no
   assert.deepEqual(pr.body, { key: 'p', content: 'new', meta: { note: 'old' } }, 'meta in every kind');
 });
 
+// What n8n reads as names rather than text, and pinData, which is never sent.
+test('applyOverlay: replace leaves node and credential types, group node ids, a prompt\'s key and source, and pinData alone', () => {
+  const body = workflow();
+  body.nodes[0].type = 'n8n-nodes-old.httpRequest';
+  body.nodeGroups = [{ name: 'old group', nodeIds: ['old-1'] }];
+  body.pinData = { 'Call API': [{ json: { url: 'old' } }] };
+  const r = applyOverlay('workflows', 'wf-1', body, { replace: { old: 'new' } });
+  assert.equal(r.body.nodes[0].type, 'n8n-nodes-old.httpRequest');
+  assert.deepEqual(r.body.nodeGroups, [{ name: 'new group', nodeIds: ['old-1'] }]);
+  assert.deepEqual(r.body.pinData, { 'Call API': [{ json: { url: 'old' } }] });
+  const cred = applyOverlay('credentials', 'c', { name: 'x', type: 'oldApi', data: { u: 'old' } }, { replace: { old: 'new' } });
+  assert.deepEqual(cred.body, { name: 'x', type: 'oldApi', data: { u: 'new' } });
+  for (const kind of ['prompts', 'promptContents']) {
+    const pr = applyOverlay(kind, 'p', { key: 'old_key', source: 'old.md', content: 'old' }, { replace: { old: 'new' } });
+    assert.deepEqual(pr.body, { key: 'old_key', source: 'old.md', content: 'new' });
+  }
+  const only = applyOverlay('workflows', 'wf-1', body, { replace: { 'n8n-nodes-old': 'x', 'old-1': 'y' } });
+  assert.deepEqual(only.replaced, [], 'a key that matches only there matched nothing');
+  assert.equal(only.touched, false);
+  const other = applyOverlay('dataTables', 't', { name: 'old', type: 'old', key: 'old', meta: { k: 'old' } }, { replace: { old: 'new' } });
+  assert.deepEqual(other.body, { name: 'new', type: 'new', key: 'new', meta: { k: 'old' } }, 'any other kind: only meta');
+});
+
 test('applyOverlay: a longer key wins over a shorter one, and replaced text is not searched again', () => {
   const overlay = { replace: { 'old.example.com': 'new.example.com', 'http://old.example.com:6333': 'https://vectors.example.com' } };
   const r = applyOverlay('prompts', 'p', { content: 'http://old.example.com:6333/x and old.example.com' }, overlay);
@@ -831,9 +854,9 @@ function tree(over: Record<string, unknown> = {}): any {
       promptContents: ['faq'],
     },
     nodes: {
-      'wf-1': [{ name: 'Call API', credentialTypes: ['httpHeaderAuth', 'oAuth2Api'] }, { name: 'Shape', credentialTypes: [] }],
-      'wf-2': [{ name: 'Start', credentialTypes: [] }, { name: 'Twin', credentialTypes: [] }, { name: 'Twin', credentialTypes: [] }],
-      'dev-tools': [{ name: 'Debug', credentialTypes: [] }],
+      'wf-1': [{ name: 'Call API', credentialTypes: ['httpHeaderAuth', 'oAuth2Api'], referenced: false }, { name: 'Shape', credentialTypes: [], referenced: false }],
+      'wf-2': [{ name: 'Start', credentialTypes: [], referenced: false }, { name: 'Twin', credentialTypes: [], referenced: false }, { name: 'Twin', credentialTypes: [], referenced: false }],
+      'dev-tools': [{ name: 'Debug', credentialTypes: [], referenced: false }],
     },
     credentialType: { mongo: 'mongoDb', 'api-dev': 'httpHeaderAuth', 'api-prod': 'httpHeaderAuth', 'cred-dev': 'oAuth2Api', 'openai-prod': 'openAiApi' },
     replaced: ['http://old.example.com:6333'],
@@ -841,14 +864,17 @@ function tree(over: Record<string, unknown> = {}): any {
   };
 }
 
-test('nodesOf: each node\'s name and credential types, as the tree needs them', () => {
+test('nodesOf: each node\'s name, credential types, and whether text in the workflow names it', () => {
   assert.deepEqual(nodesOf(workflow()), [
-    { name: 'Call API', credentialTypes: ['httpHeaderAuth', 'oAuth2Api'] },
-    { name: 'Shape', credentialTypes: [] },
+    { name: 'Call API', credentialTypes: ['httpHeaderAuth', 'oAuth2Api'], referenced: false },
+    { name: 'Shape', credentialTypes: [], referenced: false },
   ]);
+  const used = workflow();
+  used.nodes[1].parameters.jsCode = "return $('Call API').all();";
+  assert.deepEqual(nodesOf(deepFreeze(used)).map((n) => n.referenced), [true, false], 'node names and connections do not count; the body is only read');
   assert.deepEqual(nodesOf({ name: 'no nodes' }), []);
   assert.deepEqual(nodesOf(null), []);
-  assert.deepEqual(nodesOf({ nodes: [null, { id: 'x' }, { name: 'N', credentials: 'odd' }] }), [{ name: 'N', credentialTypes: [] }]);
+  assert.deepEqual(nodesOf({ nodes: [null, { id: 'x' }, { name: 'N', credentials: 'odd' }] }), [{ name: 'N', credentialTypes: [], referenced: false }]);
 });
 
 test('checkOverlay: a sound overlay and the empty overlay have no problems', () => {
@@ -1180,16 +1206,26 @@ test('applyOverlay: checks an overlay that did not come from loadOverlay', () =>
   for (const [overlay, re] of cases) assert.throws(() => applyOverlay('workflows', 'wf-1', workflow(), overlay), re);
 });
 
-test('checkOverlay: a replace key inside a node name is a problem', () => {
+// replace changes an expression that names the node ($('Fetch old.example.com'))
+// but not the name, so the two would part; with nothing naming it, nothing breaks.
+test('checkOverlay: a replace key inside a node name is a problem only where text in the workflow names the node', () => {
   const t = tree({
     nodes: {
-      'wf-1': [{ name: 'Fetch old.example.com', credentialTypes: [] }],
-      'dev-tools': [{ name: 'Debug old.example.com', credentialTypes: [] }],
+      'wf-1': [{ name: 'Fetch old.example.com', credentialTypes: [], referenced: true }, { name: 'Note old.example.com', credentialTypes: [], referenced: false }],
+      'dev-tools': [{ name: 'Debug old.example.com', credentialTypes: [], referenced: true }],
     },
     replaced: ['old.example.com'],
   });
   assert.deepEqual(checkOverlay({ exclude: ['dev-tools'], replace: { 'old.example.com': 'new.example.com' } }, t), [
-    'n8c.overlay.prod.ts: replace["old.example.com"]: node "Fetch old.example.com" in workflow "wf-1" holds this text; replace leaves node names alone, but not the expressions that name the node — rename the node',
+    'n8c.overlay.prod.ts: replace["old.example.com"]: node "Fetch old.example.com" in workflow "wf-1" holds this text, and an expression or code there names the node; replace would change that text but not the name — rename the node',
+  ]);
+});
+
+test('checkOverlay: a localId in two kinds is a problem for exclude, which removes it from each', () => {
+  const t = tree({ ids: { workflows: ['wf-1', 'shared'], credentials: ['shared', 'mongo'], prompts: ['support'], promptContents: ['support'] } });
+  assert.deepEqual(checkOverlay({ exclude: ['shared', 'support', 'wf-1'] }, t), [
+    'n8c.overlay.prod.ts: exclude: the localId "shared" is in workflows and credentials, and exclude removes it from each — rename one of the folders',
+    'n8c.overlay.prod.ts: exclude: the localId "support" is in prompts and promptContents, and exclude removes it from each — rename one of the folders',
   ]);
 });
 

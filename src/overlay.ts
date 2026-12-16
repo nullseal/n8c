@@ -465,22 +465,53 @@ function patchNodes(wf: Record<string, any>, localId: string, patches: Record<st
   }
 }
 
-// Where replace walks. It leaves keys, a node's id, a credential binding's localId
-// and meta alone, and a node's name too: the name is also a key in connections,
-// so changing one without the other would cut the workflow's wires. Expressions
-// that name a node ($('…')) are text and do change, so checkOverlay reports a
-// replace key found in a node name.
-type Role = 'root' | 'workflow' | 'nodes' | 'node' | 'bindings' | 'binding' | 'value';
+// Where replace walks: each role says what its keys hold, null for what replace
+// leaves alone, '*' for any other key and for array items. Keys are never
+// changed. Left alone: meta; ids and types, which n8n reads as names; a prompt's
+// key and source; pinData, which is never sent; and a node's name, which is also
+// a key in connections, so changing one without the other would cut the
+// workflow's wires. Expressions that name a node ($('…')) are text and do change,
+// so checkOverlay reports a replace key found in a node that text names.
+const ROLES: Record<string, Record<string, string | null>> = {
+  root: { meta: null, '*': 'value' },
+  credential: { meta: null, type: null, '*': 'value' },
+  prompt: { meta: null, key: null, source: null, '*': 'value' },
+  workflow: { meta: null, connections: null, pinData: null, nodes: 'nodes', nodeGroups: 'groups', '*': 'value' },
+  nodes: { '*': 'node' },
+  node: { id: null, name: null, type: null, credentials: 'bindings', '*': 'value' },
+  bindings: { '*': 'binding' },
+  binding: { id: null, '*': 'value' },
+  groups: { '*': 'group' },
+  group: { nodeIds: null, '*': 'value' },
+  value: { '*': 'value' },
+};
+const ROOT_ROLES: Record<string, string> = { workflows: 'workflow', credentials: 'credential', prompts: 'prompt', promptContents: 'prompt' };
 
-function child(role: Role, key: string): Role | null {
-  switch (role) {
-    case 'root': return key === 'meta' ? null : 'value';
-    case 'workflow': return key === 'meta' || key === 'connections' ? null : key === 'nodes' ? 'nodes' : 'value';
-    case 'node': return key === 'id' || key === 'name' ? null : key === 'credentials' ? 'bindings' : 'value';
-    case 'bindings': return 'binding';
-    case 'binding': return key === 'id' ? null : 'value';
-    default: return 'value';
-  }
+function child(role: string, key: string): string | null {
+  const keys = ROLES[role];
+  return Object.hasOwn(keys, key) ? keys[key] : keys['*'];
+}
+
+// Calls fn on each string replace reaches in a body of this kind, and puts back
+// what it returns where that differs, so a body that is only read is never written.
+function eachText(body: unknown, kind: string, fn: (s: string) => string): unknown {
+  const walk = (v: unknown, role: string): unknown => {
+    if (typeof v === 'string') return fn(v);
+    if (Array.isArray(v)) {
+      v.forEach((x, i) => {
+        const y = walk(x, ROLES[role]['*']!);
+        if (y !== x) v[i] = y;
+      });
+    } else if (isPlainObject(v)) {
+      for (const [k, x] of Object.entries(v)) {
+        const next = child(role, k);
+        const y = next === null ? x : walk(x, next);
+        if (y !== x) put(v, k, y);
+      }
+    }
+    return v;
+  };
+  return walk(body, own(ROOT_ROLES, kind) ?? 'root');
 }
 
 // Longer keys first, and text one key put in is never searched by another: the
@@ -502,17 +533,7 @@ function replaceText(s: string, keys: string[], replace: Record<string, string>,
 
 function replaceAll(body: unknown, kind: string, replace: Record<string, string>, matched: Set<string>): unknown {
   const keys = Object.keys(replace).sort((a, b) => b.length - a.length);
-  const walk = (v: unknown, role: Role): unknown => {
-    if (typeof v === 'string') return replaceText(v, keys, replace, matched);
-    if (Array.isArray(v)) return v.map((x) => walk(x, role === 'nodes' ? 'node' : 'value'));
-    if (!isPlainObject(v)) return v;
-    for (const [k, x] of Object.entries(v)) {
-      const next = child(role, k);
-      if (next) put(v, k, walk(x, next));
-    }
-    return v;
-  };
-  return walk(body, kind === 'workflows' ? 'workflow' : 'root');
+  return eachText(body, kind, (s) => replaceText(s, keys, replace, matched));
 }
 
 export interface Applied {
@@ -558,7 +579,8 @@ export function applyOverlay(kind: string, localId: string, body: unknown, overl
 
 // ---- check ---------------------------------------------------------------------
 
-export interface OverlayNode { name: string; credentialTypes: string[]; }
+// referenced: some text replace reaches in the workflow (an expression, code) holds the name.
+export interface OverlayNode { name: string; credentialTypes: string[]; referenced: boolean; }
 // What checkOverlay compares the overlay with. Build it from the shared files
 // before the overlay is applied, excluded entities included.
 export interface OverlayTree {
@@ -571,8 +593,14 @@ export interface OverlayTree {
 
 export function nodesOf(body: unknown): OverlayNode[] {
   const nodes: unknown[] = isPlainObject(body) && Array.isArray(body.nodes) ? body.nodes : [];
+  const texts: string[] = [];
+  eachText(body, 'workflows', (s) => { texts.push(s); return s; });
   return nodes.filter((n): n is Record<string, any> => isPlainObject(n) && typeof n.name === 'string')
-    .map((n) => ({ name: n.name, credentialTypes: isPlainObject(n.credentials) ? Object.keys(n.credentials) : [] }));
+    .map((n) => ({
+      name: n.name,
+      credentialTypes: isPlainObject(n.credentials) ? Object.keys(n.credentials) : [],
+      referenced: texts.some((t) => t.includes(n.name)),
+    }));
 }
 
 // " — did you mean …?" when a candidate is close, else the next step.
@@ -615,7 +643,10 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
   };
 
   for (const id of overlay.exclude ?? []) {
-    if (!all.includes(id)) say(['exclude'], `no workflow, credential or prompt has the localId ${q(id)}${hint(id, all, 'check the folder name')}`);
+    const kinds = Object.keys(tree.ids).filter((kind) => tree.ids[kind].includes(id));
+    if (!kinds.length) say(['exclude'], `no workflow, credential or prompt has the localId ${q(id)}${hint(id, all, 'check the folder name')}`);
+    // exclude goes by localId alone, so it would take both out.
+    if (kinds.length > 1) say(['exclude'], `the localId ${q(id)} is in ${list(kinds)}, and exclude removes it from each — rename one of the folders`);
   }
   for (const id of Object.keys(overlay.active ?? {})) workflow(['active', id], id);
   for (const key of Object.keys(overlay.replace ?? {})) {
@@ -623,7 +654,9 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
     for (const [wf, nodes] of Object.entries(tree.nodes)) {
       if (excluded.has(wf)) continue;
       for (const n of nodes) {
-        if (n.name.includes(key)) say(['replace', key], `node ${q(n.name)} in workflow ${q(wf)} holds this text; replace leaves node names alone, but not the expressions that name the node — rename the node`);
+        if (n.referenced && n.name.includes(key)) {
+          say(['replace', key], `node ${q(n.name)} in workflow ${q(wf)} holds this text, and an expression or code there names the node; replace would change that text but not the name — rename the node`);
+        }
       }
     }
   }
