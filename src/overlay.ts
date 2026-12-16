@@ -23,7 +23,8 @@ export interface EnvOverlay {
   replace?: Record<string, string>;
   forbid?: string[];
   credentials?: Record<string, { name?: string; data?: Record<string, unknown> }>;
-  // credentials: type → credential localId, or null to remove the node's binding for that type.
+  // workflow localId → node name → patch. A patch's credentials map a credential
+  // type to a credential localId, or to null to remove the node's binding for that type.
   nodes?: Record<string, Record<string, { parameters?: Record<string, unknown>; credentials?: Record<string, string | null> }>>;
 }
 
@@ -723,9 +724,10 @@ function readings(s: string): string[] {
 
 // Where any forbidden text appears in a body, by path and node name, ignoring
 // case and backslash escapes, so old\.example\.com in a regular expression and
-// http:\/\/ in JSON count. Keys are searched too: they are sent like values. A hit gives the text as
-// the overlay wrote it and never the rest of the string, which may hold a secret;
-// for the same reason a key holding the text shows in a path as [<key>].
+// http:\/\/ in JSON count. Keys are searched too: they are sent like values. A
+// hit gives the text as the overlay wrote it and never the rest of the string,
+// which may hold a secret; for the same reason a key holding the text shows in a
+// path as [<key>].
 export function findForbidden(body: unknown, forbid: string[]): ForbiddenHit[] {
   const texts = forbid.filter((t) => t !== '');
   const holds = (s: string): string[] => {
