@@ -12,7 +12,7 @@ import { isDeepStrictEqual } from 'node:util';
 // and transfers (any projectId or shared), folders, the credential schema endpoint,
 // and the keys allowed inside nodes, nodeGroups, pinData and settings.customTelemetryTags.
 
-export type FakeN8nVersion = '2.14' | '2.22' | '3.3';
+export type FakeN8nVersion = '2.14' | '2.22' | '2.49' | '3.3';
 export type FakeFailure = { status: number; body?: unknown } | 'lost-before' | 'lost-after';
 
 export interface FakeN8n {
@@ -26,7 +26,11 @@ export interface FakeN8n {
   fail(match: { method: string; path: RegExp }, how: FakeFailure, times?: number): void;
 }
 
-const VERSIONS: FakeN8nVersion[] = ['2.14', '2.22', '3.3'];
+// 2.49 follows 3.3's rules (checked in n8n's source at tag n8n@2.49.0: the zod
+// schemas, settings, nodeGroups, /publish, the error workflow check on update, the
+// 409 on deleting a published workflow), except that Cron and Interval still start
+// runs. Where a comment below says 3.3, 2.49 does the same unless it says otherwise.
+const VERSIONS: FakeN8nVersion[] = ['2.14', '2.22', '2.49', '3.3'];
 const PAGE = 100; // n8n's default page size for the Public API lists
 const ID_LENGTH = 16; // n8n's IDs are 16-character nanoids
 // The keys n8n's workflow schema takes (2.x: additionalProperties false; 3.3: a
@@ -124,11 +128,11 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
 
   const atLeast = (v: FakeN8nVersion) => VERSIONS.indexOf(opts.version) >= VERSIONS.indexOf(v);
   // 2.14 has no workflow descriptions at all; 2.22 takes one on update only; 3.3 on both.
-  const descriptionAllowed = (creating: boolean) => atLeast(creating ? '3.3' : '2.22');
+  const descriptionAllowed = (creating: boolean) => atLeast(creating ? '2.49' : '2.22');
 
-  const readOnly = atLeast('3.3') ? [...READ_ONLY, 'activeVersionId'] : READ_ONLY;
+  const readOnly = atLeast('2.49') ? [...READ_ONLY, 'activeVersionId'] : READ_ONLY;
   const allowedKey = (k: string, creating: boolean) =>
-    WORKFLOW_KEYS.includes(k) || (k === 'description' && descriptionAllowed(creating)) || (k === 'nodeGroups' && atLeast('3.3'));
+    WORKFLOW_KEYS.includes(k) || (k === 'description' && descriptionAllowed(creating)) || (k === 'nodeGroups' && atLeast('2.49'));
 
   // The same checks n8n's request validator makes, in its order, before any handler runs.
   function checkWorkflowBody(body: unknown, creating: boolean): Reply | undefined {
@@ -136,15 +140,15 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     const where = `${creating ? 'POST' : 'PUT'} /api/v1/workflows`;
     // 3.3 takes projectId on create. 2.22's create schema lists it too; the fake
     // still answers it there, as on 2.14, as an unknown key.
-    if (creating && atLeast('3.3') && 'projectId' in body) return noProjects(where);
+    if (creating && atLeast('2.49') && 'projectId' in body) return noProjects(where);
     // shared names projects: 3.3 drops it, 2.x hands it to the database as it is.
     if ('shared' in body) return noProjects(where);
-    if (atLeast('3.3') && 'parentFolderId' in body) return notModelled('folders', where);
+    if (atLeast('2.49') && 'parentFolderId' in body) return notModelled('folders', where);
     for (const k of readOnly) if (k in body) return badRequest(`request/body/${k} is read-only`);
     const unknown = Object.keys(body).filter((k) => !allowedKey(k, creating));
     if (unknown.length) {
       // 2.x validates with OpenAPI, 3.3 with zod, and they word it differently.
-      return badRequest(atLeast('3.3') ? `request/body ${unrecognized(unknown)}` : 'request/body must NOT have additional properties');
+      return badRequest(atLeast('2.49') ? `request/body ${unrecognized(unknown)}` : 'request/body must NOT have additional properties');
     }
     for (const k of WORKFLOW_REQUIRED) if (!(k in body)) return badRequest(`request/body must have required property '${k}'`);
     if (!Array.isArray(body.nodes) || !body.nodes.every(isObject)) return badRequest('request/body/nodes must be array of objects');
@@ -160,21 +164,21 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     if (Array.isArray(rule)) {
       if (typeof value === 'string' && rule.includes(value)) return undefined;
       const expected = rule.map((r) => `'${r}'`).join(' | ');
-      if (!atLeast('3.3')) return typeof value === 'string' ? `must be equal to one of the allowed values: ${rule.join(', ')}` : 'must be string';
+      if (!atLeast('2.49')) return typeof value === 'string' ? `must be equal to one of the allowed values: ${rule.join(', ')}` : 'must be string';
       return typeof value === 'string' ? `Invalid enum value. Expected ${expected}, received '${value}'` : `Expected ${expected}, received ${zodType(value)}`;
     }
     if (rule === 'string|null' && value === null) return undefined;
     const type = rule === 'string|null' ? 'string' : rule;
     if (zodType(value) === type) return undefined;
-    return atLeast('3.3') ? `Expected ${type}, received ${zodType(value)}` : `must be ${type}`;
+    return atLeast('2.49') ? `Expected ${type}, received ${zodType(value)}` : `must be ${type}`;
   }
   function checkSettings(settings: unknown): Reply | undefined {
     const at = 'request/body/settings';
-    if (!isObject(settings)) return badRequest(atLeast('3.3') ? `${at} Expected object, received ${zodType(settings)}` : `${at} must be object`);
-    const rules = atLeast('3.3') ? SETTINGS_33 : SETTINGS_2X;
+    if (!isObject(settings)) return badRequest(atLeast('2.49') ? `${at} Expected object, received ${zodType(settings)}` : `${at} must be object`);
+    const rules = atLeast('2.49') ? SETTINGS_33 : SETTINGS_2X;
     const unknown = Object.keys(settings).filter((k) => !Object.hasOwn(rules, k));
     // ajv reports an unknown key before a wrong value; zod reports it after.
-    if (unknown.length && !atLeast('3.3')) return badRequest(`${at} must NOT have additional properties`);
+    if (unknown.length && !atLeast('2.49')) return badRequest(`${at} must NOT have additional properties`);
     for (const [k, rule] of Object.entries(rules)) {
       const problem = k in settings ? settingProblem(settings[k], rule) : undefined;
       if (problem) return badRequest(`${at}/${k} ${problem}`);
@@ -182,7 +186,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     return unknown.length ? badRequest(`${at} ${unrecognized(unknown)}`) : undefined;
   }
   const keptSettings = (settings: Record<string, any>) =>
-    (atLeast('3.3') ? Object.fromEntries(Object.entries(settings).filter(([k]) => !SETTINGS_DROPPED.includes(k))) : settings);
+    (atLeast('2.49') ? Object.fromEntries(Object.entries(settings).filter(([k]) => !SETTINGS_DROPPED.includes(k))) : settings);
 
   // n8n's WorkflowHelpers.removeDefaultValues, which an update runs on the merged
   // settings (a create does not): a value at n8n's default is not stored.
@@ -192,7 +196,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     if (out.executionTimeout === -1) delete out.executionTimeout; // n8n's default timeout
     if (!out.credentialResolverId) delete out.credentialResolverId;
     // 3.3 redacts callers' executions unless told not to, so true is the default.
-    if (atLeast('3.3') && out.redactCallerExecutions === true) delete out.redactCallerExecutions;
+    if (atLeast('2.49') && out.redactCallerExecutions === true) delete out.redactCallerExecutions;
     return out;
   }
 
@@ -328,7 +332,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
       id: newId(), name: body.name, active: false, activeVersionId: null, isArchived: false,
       nodes: withServerIds(body.nodes), connections: body.connections, settings: keptSettings(body.settings),
       staticData: body.staticData ?? null, pinData: body.pinData ?? null, description: body.description ?? null,
-      ...(atLeast('3.3') ? { nodeGroups: body.nodeGroups ?? [] } : {}),
+      ...(atLeast('2.49') ? { nodeGroups: body.nodeGroups ?? [] } : {}),
       createdAt: t, updatedAt: t, versionId: randomUUID(),
     };
     workflows.set(row.id, row);
@@ -341,7 +345,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     if (refused) return refused;
     if (!row) return notFound();
     if (row.isArchived) return badRequest('Cannot update an archived workflow.');
-    if (atLeast('3.3')) {
+    if (atLeast('2.49')) {
       const refused = errorWorkflowRefusal(row, body.settings);
       if (refused) return refused;
     }
@@ -362,7 +366,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     // Saving a published workflow publishes the saved version too, and a refusal
     // leaves the new content saved. 2.x marks the new version published before it
     // checks it, so it stays marked; 3.3 checks first and keeps the old one.
-    if (!atLeast('3.3')) Object.assign(row, { activeVersionId: row.versionId, active: true });
+    if (!atLeast('2.49')) Object.assign(row, { activeVersionId: row.versionId, active: true });
     return publish(row);
   }
 
@@ -382,7 +386,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   function deleteWorkflow(id: string, row: any): Reply {
     if (!row) return notFound();
     // 3.3 refuses to delete a published workflow; 2.x deletes it.
-    if (atLeast('3.3') && row.activeVersionId != null) return { status: 409, body: { message: 'Cannot delete a published workflow. Unpublish it before deleting.' } };
+    if (atLeast('2.49') && row.activeVersionId != null) return { status: 409, body: { message: 'Cannot delete a published workflow. Unpublish it before deleting.' } };
     workflows.delete(id);
     return ok(row);
   }
@@ -403,7 +407,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     }
     if (method !== 'POST') return undefined;
     // /activate and /deactivate on every version; /publish and /unpublish from 3.x.
-    if ((action === 'publish' || action === 'unpublish') && !atLeast('3.3')) return postNotAllowed();
+    if ((action === 'publish' || action === 'unpublish') && !atLeast('2.49')) return postNotAllowed();
     if (action === 'activate' || action === 'publish') return row ? publish(row) : notFound();
     if (action === 'deactivate' || action === 'unpublish') return row ? unpublish(row) : notFound();
     if (action === 'archive') return archiveWorkflow(row);

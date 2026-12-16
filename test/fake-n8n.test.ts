@@ -18,8 +18,8 @@ async function call(n8n: FakeN8n, method: string, path: string, body?: unknown):
   return { status: res.status, body: text ? JSON.parse(text) : undefined };
 }
 
-const one = (version: '2.14' | '2.22' | '3.3' = '3.3') => fakeN8n({ base: 'https://one.example.com', version, idPrefix: 'one' });
-const two = (version: '2.14' | '2.22' | '3.3' = '3.3') => fakeN8n({ base: 'https://two.example.com', version, idPrefix: 'two' });
+const one = (version: '2.14' | '2.22' | '2.49' | '3.3' = '3.3') => fakeN8n({ base: 'https://one.example.com', version, idPrefix: 'one' });
+const two = (version: '2.14' | '2.22' | '2.49' | '3.3' = '3.3') => fakeN8n({ base: 'https://two.example.com', version, idPrefix: 'two' });
 
 // The smallest body n8n's workflow schema accepts.
 const wf = (name: string, extra: Record<string, unknown> = {}) => ({ name, nodes: [], connections: {}, settings: {}, ...extra });
@@ -168,7 +168,9 @@ test('two instances share no state', async () => {
 
 // ---- What a workflow body may hold
 
-const VERSIONS = ['2.14', '2.22', '3.3'] as const;
+const VERSIONS = ['2.14', '2.22', '2.49', '3.3'] as const;
+// 2.49 follows 3.3's rules, Cron and Interval aside (see the fake).
+const newer = (v: string): boolean => v === '2.49' || v === '3.3';
 const ADDITIONAL = 'request/body must NOT have additional properties';
 // What n8n's schema marks read-only, on every version; 3.3 adds activeVersionId.
 const READ_ONLY = ['id', 'active', 'createdAt', 'updatedAt', 'isArchived', 'versionId', 'triggerCount', 'meta', 'tags', 'activeVersion'];
@@ -177,7 +179,7 @@ test('a read-only key in the body is 400 naming it, on create and update, on eve
   for (const v of VERSIONS) {
     const n8n = one(v);
     const a = await create(n8n, wf('A'));
-    const keys = v === '3.3' ? [...READ_ONLY, 'activeVersionId'] : READ_ONLY;
+    const keys = newer(v) ? [...READ_ONLY, 'activeVersionId'] : READ_ONLY;
     for (const key of keys) {
       for (const [method, path] of [['POST', W], ['PUT', `${W}/${a.id}`]]) {
         const r = await call(n8n, method, path, wf('A2', { [key]: null }));
@@ -190,16 +192,16 @@ test('a read-only key in the body is 400 naming it, on create and update, on eve
   }
 });
 
-test('an unknown top-level key is 400: "must NOT have additional properties" on 2.x, "Unrecognized key" on 3.3', async () => {
+test('an unknown top-level key is 400: "must NOT have additional properties" on 2.14 and 2.22, "Unrecognized key" on 2.49 and 3.3', async () => {
   for (const v of VERSIONS) {
     const n8n = one(v);
     const a = await create(n8n, wf('A'));
     // activeVersionId is no key at all in 2.x's schema.
-    for (const key of v === '3.3' ? ['color'] : ['color', 'activeVersionId']) {
+    for (const key of newer(v) ? ['color'] : ['color', 'activeVersionId']) {
       for (const [method, path] of [['POST', W], ['PUT', `${W}/${a.id}`]]) {
         const r = await call(n8n, method, path, wf('A', { [key]: {} }));
         assert.equal(r.status, 400, `${v} ${method} ${key}`);
-        assert.equal(r.body.message, v === '3.3' ? `request/body Unrecognized key(s) in object: '${key}'` : ADDITIONAL);
+        assert.equal(r.body.message, newer(v) ? `request/body Unrecognized key(s) in object: '${key}'` : ADDITIONAL);
       }
     }
     assert.equal(n8n.workflows.size, 1);
@@ -316,7 +318,7 @@ test('each settings key must have the type n8n gives it, on create and update, o
       for (const [method, path] of [['POST', W], ['PUT', `${W}/${a.id}`]]) {
         const r = await call(n8n, method, path, wf('A2', { settings: { [key]: value } }));
         assert.equal(r.status, 400, `${v} ${method} ${key}`);
-        assert.equal(r.body.message, `request/body/settings/${key} ${v === '3.3' ? zod : old}`);
+        assert.equal(r.body.message, `request/body/settings/${key} ${newer(v) ? zod : old}`);
       }
     }
     assert.equal(n8n.workflows.size, 1, v);
@@ -333,7 +335,7 @@ test('every settings key takes the values n8n allows, DEFAULT included for error
   const only33 = { timeSavedMode: 'fixed', redactionPolicy: 'non-manual', redactCallerExecutions: false, customTelemetryTags: [] };
   for (const v of VERSIONS) {
     const n8n = one(v);
-    const sent = v === '3.3' ? { ...settings, ...only33 } : settings;
+    const sent = newer(v) ? { ...settings, ...only33 } : settings;
     const a = await create(n8n, wf('A', { settings: sent }));
     assert.deepEqual(a.settings, sent, v);
     const u = await call(n8n, 'PUT', `${W}/${a.id}`, wf('A', { settings: { saveDataErrorExecution: 'none' } }));
@@ -342,22 +344,22 @@ test('every settings key takes the values n8n allows, DEFAULT included for error
   }
 });
 
-test('an unknown settings key is 400: "must NOT have additional properties" on 2.x, "Unrecognized key" on 3.3', async () => {
+test('an unknown settings key is 400: "must NOT have additional properties" on 2.14 and 2.22, "Unrecognized key" on 2.49 and 3.3', async () => {
   for (const v of VERSIONS) {
     const n8n = one(v);
     const a = await create(n8n, wf('A'));
     // 3.3 takes these and 2.x does not.
-    const keys = v === '3.3' ? ['color'] : ['color', 'timeSavedMode', 'redactionPolicy', 'redactCallerExecutions', 'customTelemetryTags', 'binaryMode', 'engineType', 'credentialResolverId'];
+    const keys = newer(v) ? ['color'] : ['color', 'timeSavedMode', 'redactionPolicy', 'redactCallerExecutions', 'customTelemetryTags', 'binaryMode', 'engineType', 'credentialResolverId'];
     for (const key of keys) {
       for (const [method, path] of [['POST', W], ['PUT', `${W}/${a.id}`]]) {
         const r = await call(n8n, method, path, wf('A', { settings: { [key]: 'x' } }));
         assert.equal(r.status, 400, `${v} ${method} ${key}`);
-        assert.equal(r.body.message, v === '3.3' ? `request/body/settings Unrecognized key(s) in object: '${key}'` : 'request/body/settings must NOT have additional properties');
+        assert.equal(r.body.message, newer(v) ? `request/body/settings Unrecognized key(s) in object: '${key}'` : 'request/body/settings must NOT have additional properties');
       }
     }
     // 2.x reports the unknown key first; 3.3 a known key with the wrong type.
     const both = await call(n8n, 'POST', W, wf('A', { settings: { color: 'x', timezone: 5 } }));
-    assert.equal(both.body.message, v === '3.3' ? 'request/body/settings/timezone Expected string, received number' : 'request/body/settings must NOT have additional properties');
+    assert.equal(both.body.message, newer(v) ? 'request/body/settings/timezone Expected string, received number' : 'request/body/settings must NOT have additional properties');
   }
 });
 
@@ -367,7 +369,7 @@ test('settings that are not an object is 400', async () => {
     for (const [value, type] of [['x', 'string'], [null, 'null'], [[], 'array']] as const) {
       const r = await call(n8n, 'POST', W, wf('A', { settings: value }));
       assert.equal(r.status, 400, `${v} ${type}`);
-      assert.equal(r.body.message, v === '3.3' ? `request/body/settings Expected object, received ${type}` : 'request/body/settings must be object');
+      assert.equal(r.body.message, newer(v) ? `request/body/settings Expected object, received ${type}` : 'request/body/settings must be object');
     }
   }
 });
@@ -595,7 +597,7 @@ const NO_TRIGGER = 'Workflow cannot be activated because it has no trigger node.
 const node = (name: string, type: string, extra: Record<string, unknown> = {}) => ({ id: `node-${name}`, name, type, typeVersion: 1, position: [0, 0], parameters: {}, ...extra });
 
 test('/activate publishes the current version on every version, and /deactivate unpublishes it, both keeping updatedAt', async () => {
-  for (const version of ['2.14', '2.22', '3.3'] as const) {
+  for (const version of VERSIONS) {
     const n8n = one(version);
     const a = await create(n8n, pwf('A'));
     const on = await publish(n8n, a.id);
@@ -613,7 +615,7 @@ test('/activate publishes the current version on every version, and /deactivate 
   }
 });
 
-test('/publish and /unpublish are 405 on 2.14 and 2.22, whether or not the workflow exists; 3.3 has them', async () => {
+test('/publish and /unpublish are 405 on 2.14 and 2.22, whether or not the workflow exists; 2.49 and 3.3 have them', async () => {
   for (const version of ['2.14', '2.22'] as const) {
     const n8n = one(version);
     const a = await create(n8n, pwf('A'));
@@ -668,13 +670,13 @@ test('publish needs an enabled node that can start the workflow, on every versio
     '@n8n/n8n-nodes-langchain.chatTrigger', '@n8n/n8n-nodes-langchain.mcpTrigger', 'n8n-nodes-base.githubTrigger',
     'n8n-nodes-base.emailReadImap',
   ];
-  // Cron and Interval start runs on 2.x; 3.3 no longer has them, and skips a type it does not know.
+  // Cron and Interval start runs on 2.x, 2.49 included; 3.3 no longer has them, and skips a type it does not know.
   const only2x = ['n8n-nodes-base.cron', 'n8n-nodes-base.interval'];
   for (const v of VERSIONS) {
     const n8n = one(v);
     for (const nodes of [...refused, ...(v === '3.3' ? only2x.map((type) => [node('Old', type)]) : [])]) {
       const a = await create(n8n, wf('A', { nodes }));
-      for (const verb of v === '3.3' ? ['activate', 'publish'] : ['activate']) {
+      for (const verb of newer(v) ? ['activate', 'publish'] : ['activate']) {
         const r = await publish(n8n, a.id, verb);
         assert.equal(r.status, 400, `${v} ${verb} ${JSON.stringify(nodes)}`);
         assert.equal(r.body.message, NO_TRIGGER);
@@ -700,7 +702,7 @@ test('publishing an archived workflow is 400 on every version, before any other 
     const a = await create(n8n, wf('A'));
     // 2.14 has no archive endpoint; its UI archives, so the row is set here.
     n8n.workflows.get(a.id).isArchived = true;
-    for (const verb of v === '3.3' ? ['activate', 'publish'] : ['activate']) {
+    for (const verb of newer(v) ? ['activate', 'publish'] : ['activate']) {
       const r = await publish(n8n, a.id, verb);
       assert.equal(r.status, 400, `${v} ${verb}`);
       assert.equal(r.body.message, 'Cannot activate an archived workflow.');
@@ -855,7 +857,7 @@ test('update of a published workflow whose check fails is 400, with the new cont
     assert.equal(row.nodes[1].name, 'Call B');
     assert.notEqual(row.versionId, on.versionId, 'saved as a new version');
     // 2.x marks the new version published before it checks it; 3.3 checks first.
-    assert.equal(row.activeVersionId, v === '3.3' ? on.versionId : row.versionId, v);
+    assert.equal(row.activeVersionId, newer(v) ? on.versionId : row.versionId, v);
     assert.equal(row.active, true);
   }
 });
@@ -865,7 +867,7 @@ test('update of a published workflow whose check fails is 400, with the new cont
 const ERROR_TRIGGER = { id: 'error', name: 'Error Trigger', type: 'n8n-nodes-base.errorTrigger', typeVersion: 1, position: [0, 0], parameters: {} };
 
 // A published error workflow and a workflow that may point at it.
-async function errorSetup(version: '2.14' | '2.22' | '3.3' = '3.3', handler: Record<string, any> = {}) {
+async function errorSetup(version: '2.14' | '2.22' | '2.49' | '3.3' = '3.3', handler: Record<string, any> = {}) {
   const n8n = one(version);
   const e = await create(n8n, wf('Handler', { nodes: [ERROR_TRIGGER], ...handler }));
   const a = await create(n8n, wf('A'));
@@ -943,13 +945,13 @@ test('3.3 checks only a changed reference to a fixed workflow: the stored value,
   }
 });
 
-test('the error workflow check is 3.3 only, and on update only', async () => {
+test('the error workflow check is 2.49 and 3.3 only, and on update only', async () => {
   for (const v of VERSIONS) {
     const n8n = one(v);
     const settings = { errorWorkflow: 'one0000000000999' };
     const a = await create(n8n, wf('A', { settings }));
     assert.deepEqual(a.settings, settings, `${v}: create has no check`);
-    if (v !== '3.3') assert.equal((await setErrorWorkflow(n8n, (await create(n8n, wf('B'))).id, 'one0000000000999')).status, 200, v);
+    if (!newer(v)) assert.equal((await setErrorWorkflow(n8n, (await create(n8n, wf('B'))).id, 'one0000000000999')).status, 200, v);
   }
 });
 
@@ -967,7 +969,7 @@ test('archive is 405 on 2.14, whether or not the workflow exists', async () => {
 });
 
 test('archive works from 2.22: the workflow is archived and unpublished', async () => {
-  for (const version of ['2.22', '3.3'] as const) {
+  for (const version of ['2.22', '2.49', '3.3'] as const) {
     const n8n = one(version);
     const a = await create(n8n, pwf('A'));
     const on = (await publish(n8n, a.id)).body;
@@ -1016,13 +1018,13 @@ test('DELETE removes a workflow on every version, and is 404 when it is missing'
   }
 });
 
-test('DELETE of a published workflow is 409 on 3.3; 2.14 and 2.22 delete it', async () => {
+test('DELETE of a published workflow is 409 on 2.49 and 3.3; 2.14 and 2.22 delete it', async () => {
   for (const v of VERSIONS) {
     const n8n = one(v);
     const a = await create(n8n, pwf('A'));
     await publish(n8n, a.id);
     const r = await call(n8n, 'DELETE', `${W}/${a.id}`);
-    if (v === '3.3') {
+    if (newer(v)) {
       assert.equal(r.status, 409);
       assert.equal(r.body.message, 'Cannot delete a published workflow. Unpublish it before deleting.');
       assert.ok(n8n.workflows.has(a.id));
@@ -1308,4 +1310,26 @@ test('calls keep what was sent, even when a test changes the row afterwards', as
   const a = await create(n8n, wf('A', { settings: { timezone: 'UTC' } }));
   n8n.workflows.get(a.id).settings.timezone = 'Europe/Paris';
   assert.deepEqual(n8n.calls[0].body.settings, { timezone: 'UTC' });
+});
+
+test('2.49: like 2.22, except where n8n 2.49.0 has 3.3\'s rules; Cron and Interval still start runs', async () => {
+  const n8n = one('2.49');
+  // create takes a description (2.22 takes one on update only), and nodeGroups
+  const a = await create(n8n, pwf('A', { description: 'Doc', nodeGroups: [{ id: 'g1', name: 'Group', nodeIds: ['trigger'] }] }));
+  assert.equal(a.description, 'Doc');
+  assert.deepEqual((await create(n8n, wf('B'))).nodeGroups, [], 'nodeGroups is [] when none was sent');
+  // /publish and /unpublish, and /activate still
+  assert.equal((await publish(n8n, a.id, 'publish')).body.activeVersionId, a.versionId);
+  assert.equal((await publish(n8n, a.id, 'unpublish')).body.activeVersionId, null);
+  assert.equal((await publish(n8n, a.id, 'activate')).status, 200);
+  // a published workflow is not deleted
+  assert.equal((await call(n8n, 'DELETE', `${W}/${a.id}`)).status, 409);
+  // parentFolderId names a folder, which the fake does not model
+  assert.match((await call(n8n, 'POST', W, wf('C', { parentFolderId: 'folder1' }))).body.message, /fake n8n has no rule for folders/);
+  // the zod wording
+  assert.equal((await call(n8n, 'POST', W, wf('D', { color: 1 }))).body.message, "request/body Unrecognized key(s) in object: 'color'");
+  for (const type of ['n8n-nodes-base.cron', 'n8n-nodes-base.interval']) {
+    const c = await create(n8n, wf('E', { nodes: [node('Old', type)] }));
+    assert.equal((await publish(n8n, c.id, 'publish')).status, 200, type);
+  }
 });
