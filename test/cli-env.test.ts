@@ -239,3 +239,43 @@ test('init stops on a config file that is not valid JSON, instead of setting up 
   await assert.rejects(runCli(['init']), /n8c\.config\.json is not valid JSON/);
   assert.ok(!existsSync(join(cwd, 'n8c.sqlite')), 'no sqlite database made in place of the mongodb one the file names');
 });
+
+// --- every command that opens the database follows the -e rule ----------------------
+
+// Each command, and what it does on an empty, initialised sqlite database with a fake
+// n8n: undefined = succeeds, a pattern = the command's own error, met only after the
+// env check passed and the database was opened.
+const COMMANDS: { args: string[]; outcome?: RegExp }[] = [
+  { args: ['list'] },
+  { args: ['pull', '-y'] },
+  { args: ['types'] },
+  { args: ['db', 'export', '-o', 'backup.json'], outcome: /backup is only supported for the mongodb store/ },
+  { args: ['db', 'import', 'backup.json'], outcome: /backup is only supported for the mongodb store/ },
+  { args: ['restore', 'abc123'], outcome: /no generation matching "abc123"/ },
+  { args: ['drop', 'abc123'], outcome: /no generation matching "abc123"/ },
+];
+
+for (const { args, outcome } of COMMANDS) {
+  const name = args.slice(0, args[0] === 'db' ? 2 : 1).join(' ');
+  test(`-e on ${name}: stops without the env file or on a disagreeing shell value, and opens only the file's database`, async (t) => {
+    quiet(t);
+    const n8n = await echoingN8n();
+    t.after(() => n8n.close());
+    write('n8c.config.json', '{}');
+    write('backup.json', '{}');
+
+    await assert.rejects(runCli(['-e', 'staging', ...args]), /-e staging: env file \.env\.staging not found/);
+
+    write('.env.prod', `SQLITE_PATH=prod.sqlite\nN8N_BASE=http://127.0.0.1:${n8n.port}\nN8N_API_KEY=k\n`);
+    await runCli(['-e', 'prod', 'init']);
+    const run = runCli(['-e', 'prod', ...args]);
+    if (outcome) await assert.rejects(run, outcome); else await run;
+    // The default database (n8c.sqlite) was never opened: a wrong pick would have
+    // created it, and failed on its missing tables.
+    assert.ok(!existsSync(join(cwd, 'n8c.sqlite')), 'the default database was opened');
+
+    process.env.SQLITE_PATH = 'staging.sqlite';
+    await assert.rejects(runCli(['-e', 'prod', ...args]), /SQLITE_PATH is set in the shell and in \.env\.prod, with different values/);
+    assert.ok(!existsSync(join(cwd, 'staging.sqlite')), 'the shell\'s database was opened');
+  });
+}
