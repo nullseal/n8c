@@ -1206,6 +1206,16 @@ test('applyOverlay: checks an overlay that did not come from loadOverlay', () =>
   for (const [overlay, re] of cases) assert.throws(() => applyOverlay('workflows', 'wf-1', workflow(), overlay), re);
 });
 
+test('checkOverlay: checks the shape of an overlay that did not come from loadOverlay', () => {
+  const cases: [any, RegExp][] = [
+    [{ setting: {} }, /^Error: overlay: unknown key "setting" — did you mean "settings"\?$/],
+    [{ exclude: 'wf-1' }, /^Error: overlay: exclude must be an array of localIds, got string$/],
+    [{ nodes: { 'wf-1': { 'Call API': { credentials: { httpHeaderAuth: 1 } } } } }, /^Error: overlay: nodes\["wf-1"\]\["Call API"\]\.credentials\.httpHeaderAuth must be a credential localId/],
+    [{ credentials: { mongo: { data: { since: new Date(0) } } } }, /^Error: overlay: credentials\.mongo\.data\.since is an instance of Date/],
+  ];
+  for (const [overlay, re] of cases) assert.throws(() => checkOverlay(overlay, tree()), re);
+});
+
 // replace changes an expression that names the node ($('Fetch old.example.com'))
 // but not the name, so the two would part; with nothing naming it, nothing breaks.
 test('checkOverlay: a replace key inside a node name is a problem only where text in the workflow names the node', () => {
