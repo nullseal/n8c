@@ -44,20 +44,29 @@ export function importUrl(file: string, opts?: { windows?: boolean }): string {
   return `${pathToFileURL(file, opts).href}?t=${Date.now()}-${++importSeq}`;
 }
 
+// The values each loaded overlay's variables gave. A key can be made from one
+// (`replace: { [vars.require('OLD_KEY')]: … }`), and no message may print it.
+const variableValues = new WeakMap<object, string[]>();
+
 // The overlay for ctx.env, or undefined when that environment has no overlay file.
 // Like apply.ts, the default export may be a value, a function or an async function.
 export async function loadOverlay(cwd: string, ctx: FileContext): Promise<EnvOverlay | undefined> {
   const file = overlayPath(cwd, ctx.env);
   if (!existsSync(file)) return undefined;
   const name = basename(file);
+  const seen: string[] = [];
+  const keep = <T>(v: T): T => { if (typeof v === 'string') seen.push(v); return v; };
+  const vars: Vars = { require: (n) => keep(ctx.vars.require(n)), optional: (n) => keep(ctx.vars.optional(n)) };
   let value: unknown;
   try {
     const def = (await import(importUrl(file))).default;
-    value = await (typeof def === 'function' ? def({ env: ctx.env, vars: ctx.vars }) : def);
+    value = await (typeof def === 'function' ? def({ env: ctx.env, vars }) : def);
   } catch (e) {
     throw new Error(`${name}: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
   }
-  return checkShape(value, name);
+  const overlay = checkShape(value, name, hider(seen));
+  variableValues.set(overlay, seen);
+  return overlay;
 }
 
 // ---- shape -------------------------------------------------------------------
@@ -85,6 +94,14 @@ function at(path: Seg[], hide = (_key: string) => false): string {
     : hide(s) ? '[<key>]'
     : /^[A-Za-z_$][\w$]*$/.test(s) ? (i ? '.' : '') + s
     : `[${JSON.stringify(s)}]`).join('');
+}
+
+// Picks the keys that contain a variable's value. Shorter values are flags and
+// ports, not secrets, and would hide keys a reader needs.
+const MIN_SECRET = 6;
+function hider(values: readonly string[]): (key: string) => boolean {
+  const secrets = values.filter((v) => v.length >= MIN_SECRET);
+  return (key) => secrets.some((v) => key.includes(v));
 }
 
 function distance(a: string, b: string): number {
@@ -117,23 +134,24 @@ function findUndefined(v: unknown, path: Seg[]): Seg[] | undefined {
 
 // Check the default export against EnvOverlay. A typo here would otherwise do
 // nothing, and the shared files' value — another environment's — would be sent.
-function checkShape(value: unknown, file: string): EnvOverlay {
+function checkShape(value: unknown, file: string, hide: (key: string) => boolean): EnvOverlay {
   const fail = (msg: string): never => { throw new Error(`${file}: ${msg}`); };
+  const where = (path: Seg[]): string => at(path, hide);
   const object = (v: unknown, path: Seg[]): Record<string, any> =>
-    isPlainObject(v) ? v : fail(`${at(path)} must be an object, got ${typeOf(v)}`);
+    isPlainObject(v) ? v : fail(`${where(path)} must be an object, got ${typeOf(v)}`);
   const string = (v: unknown, path: Seg[], what = 'a string'): void => {
-    if (typeof v !== 'string') fail(`${at(path)} must be ${what}, got ${typeOf(v)}`);
+    if (typeof v !== 'string') fail(`${where(path)} must be ${what}, got ${typeOf(v)}`);
   };
   const known = (o: Record<string, any>, path: Seg[], keys: string[]): void => {
     for (const k of Object.keys(o)) {
-      if (!keys.includes(k)) fail(`${path.length ? at(path) + ': ' : ''}unknown key "${k}" — did you mean "${nearest(k, keys)}"?`);
+      if (!keys.includes(k)) fail(`${path.length ? where(path) + ': ' : ''}unknown key "${k}" — did you mean "${nearest(k, keys)}"?`);
     }
   };
   const strings = (v: unknown, path: Seg[], what: string, empty: string | null): void => {
-    if (!Array.isArray(v)) fail(`${at(path)} must be ${what}, got ${typeOf(v)}`);
+    if (!Array.isArray(v)) fail(`${where(path)} must be ${what}, got ${typeOf(v)}`);
     (v as unknown[]).forEach((s, i) => {
       string(s, [...path, i]);
-      if (empty && s === '') fail(`${at([...path, i])} is empty — ${empty}`);
+      if (empty && s === '') fail(`${where([...path, i])} is empty — ${empty}`);
     });
   };
 
@@ -142,14 +160,14 @@ function checkShape(value: unknown, file: string): EnvOverlay {
   // Before the shape: `settings: vars.optional('X')` should read as the missing
   // variable it is, not as "settings must be an object".
   const hole = findUndefined(o, []);
-  if (hole) fail(`${at(hole)} ${UNDEFINED}`);
+  if (hole) fail(`${where(hole)} ${UNDEFINED}`);
   known(o, [], KEYS);
 
   if ('exclude' in o) strings(o.exclude, ['exclude'], 'an array of localIds', null);
   if ('forbid' in o) strings(o.forbid, ['forbid'], 'an array of strings', 'it would match everything');
   if ('active' in o) {
     for (const [id, v] of Object.entries(object(o.active, ['active']))) {
-      if (typeof v !== 'boolean') fail(`${at(['active', id])} must be true or false, got ${typeOf(v)}`);
+      if (typeof v !== 'boolean') fail(`${where(['active', id])} must be true or false, got ${typeOf(v)}`);
     }
   }
   if ('settings' in o) object(o.settings, ['settings']);
@@ -346,7 +364,8 @@ function hint(name: string, candidates: readonly string[], otherwise: string): s
 export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
   const file = fileName(tree.env);
   const problems: string[] = [];
-  const say = (path: Seg[], msg: string): void => { problems.push(`${file}: ${at(path)}: ${msg}`); };
+  const hide = hider(variableValues.get(overlay) ?? []);
+  const say = (path: Seg[], msg: string): void => { problems.push(`${file}: ${at(path, hide)}: ${msg}`); };
   const workflows = tree.ids.workflows ?? [];
   const credentials = tree.ids.credentials ?? [];
   const all = Object.values(tree.ids).flat();
@@ -407,15 +426,19 @@ export function findForbidden(body: unknown, forbid: string[]): ForbiddenHit[] {
   const holds = (s: string): string[] => texts.filter((t) => s.toLowerCase().includes(t.toLowerCase()));
   const hits: ForbiddenHit[] = [];
   const report = (s: string, path: Seg[], node: string | undefined): void => {
+    const found = holds(s);
+    if (!found.length) return;
     const where = at(path, (seg) => holds(seg).length > 0) || '(body)';
-    for (const text of holds(s)) hits.push(node === undefined ? { text, path: where } : { text, path: where, node });
+    for (const text of found) hits.push(node === undefined ? { text, path: where } : { text, path: where, node });
   };
   const walk = (v: unknown, path: Seg[], node: string | undefined): void => {
     if (typeof v === 'string') report(v, path, node);
     else if (Array.isArray(v)) {
-      // Only the body's own nodes name a node.
+      // Only the body's own nodes name a node, and only by a name without the text.
       const named = path.length === 1 && path[0] === 'nodes';
-      v.forEach((x, i) => walk(x, [...path, i], named && isPlainObject(x) && typeof x.name === 'string' ? x.name : node));
+      const nameOf = (x: unknown): string | undefined =>
+        named && isPlainObject(x) && typeof x.name === 'string' && holds(x.name).length === 0 ? x.name : node;
+      v.forEach((x, i) => walk(x, [...path, i], nameOf(x)));
     } else if (isPlainObject(v)) {
       for (const [k, x] of Object.entries(v)) {
         report(k, [...path, k], node);

@@ -758,3 +758,48 @@ test('findForbidden: does not change the body', () => {
   findForbidden(body, ['old.example.com']);
   assert.deepEqual(body, workflow());
 });
+
+test('findForbidden: a node name holding the text is not printed as the node', () => {
+  const body = { nodes: [{ name: 'Fetch old.example.com?token=s3cr3t', parameters: { url: 'http://old.example.com' } }] };
+  const hits = findForbidden(body, ['old.example.com']);
+  assert.deepEqual(hits, [
+    { text: 'old.example.com', path: 'nodes[0].name' },
+    { text: 'old.example.com', path: 'nodes[0].parameters.url' },
+  ]);
+  assert.ok(!JSON.stringify(hits).includes('s3cr3t'));
+});
+
+// ---- variables in keys -------------------------------------------------------------
+
+test('loadOverlay: a key made from a variable shows as [<key>] in an error', async () => {
+  const src = "export default ({ vars }) => ({ replace: { [vars.require('OLD_KEY')]: vars.optional('NEW_KEY') } });\n";
+  await withOverlay(src, async (cwd) => {
+    await assert.rejects(loadOverlay(cwd, ctx('prod', { OLD_KEY: 'dev-key-abc123' })), (e: Error) => {
+      assert.ok(!e.message.includes('dev-key-abc123'), e.message);
+      assert.match(e.message, /^n8c\.overlay\.prod\.ts: replace\[<key>\] is undefined/);
+      return true;
+    });
+  });
+  const typo = "export default ({ vars }) => ({ credentials: { ['db-' + vars.require('HOST')]: { nmae: 'x' } } });\n";
+  await withOverlay(typo, async (cwd) => {
+    await assert.rejects(loadOverlay(cwd, ctx('prod', { HOST: 'db.example.com' })), /^Error: n8c\.overlay\.prod\.ts: credentials\[<key>\]: unknown key "nmae"/);
+  });
+});
+
+test('loadOverlay: a short variable value (a flag, a port) hides no key', async () => {
+  const src = "export default ({ vars }) => ({ settings: { env: vars.require('E') }, credentials: { 'mongo-prod': { name: 1 } } });\n";
+  await withOverlay(src, async (cwd) => {
+    await assert.rejects(loadOverlay(cwd, ctx('prod', { E: 'prod' })), /credentials\["mongo-prod"\]\.name must be a string, got number/);
+  });
+});
+
+test('checkOverlay: a replace key made from a variable is not printed', async () => {
+  const src = "export default ({ vars }) => ({ replace: { [vars.require('OLD_KEY')]: vars.require('NEW_KEY'), 'old.example.org': 'x' } });\n";
+  await withOverlay(src, async (cwd) => {
+    const overlay = await loadOverlay(cwd, ctx('prod', { OLD_KEY: 'dev-key-abc123', NEW_KEY: 'prod-key-xyz789' }));
+    assert.deepEqual(checkOverlay(overlay!, tree()), [
+      'n8c.overlay.prod.ts: replace[<key>]: matched nothing in what this environment deploys — fix the text, or remove the key',
+      'n8c.overlay.prod.ts: replace["old.example.org"]: matched nothing in what this environment deploys — fix the text, or remove the key',
+    ]);
+  });
+});
