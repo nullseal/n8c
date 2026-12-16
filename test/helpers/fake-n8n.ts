@@ -258,6 +258,21 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     return reply ?? noRule;
   }
 
+  // Injected failures, used in the order they were given.
+  const failures: { method: string; path: RegExp; how: FakeFailure; left: number }[] = [];
+  const takeFailure = (method: string, path: string): FakeFailure | undefined => {
+    const rule = failures.find((f) => {
+      f.path.lastIndex = 0; // a /g or /y pattern keeps state between test() calls
+      return f.left > 0 && f.method === method && f.path.test(path);
+    });
+    if (!rule) return undefined;
+    rule.left--;
+    return rule.how;
+  };
+  // What fetch throws when the connection drops: a TypeError with the reason as its cause.
+  const lost = (when: string, method: string, path: string) =>
+    new TypeError('fetch failed', { cause: Object.assign(new Error(`fake n8n: connection lost ${when} ${method} ${path}`), { code: 'ECONNRESET' }) });
+
   const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const href = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     if (!href.startsWith(base + '/')) throw new TypeError(`fake n8n at ${base} was sent a request for ${href}: check which fetch the client was given`);
@@ -266,12 +281,23 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     const raw = init?.body;
     const body = typeof raw === 'string' && raw !== '' ? JSON.parse(raw) : undefined;
     calls.push(body === undefined ? { method, path } : { method, path, body });
-    const reply = route(method, path, body);
-    return new Response(JSON.stringify(reply.body), { status: reply.status, headers: { 'Content-Type': 'application/json' } });
+    const how = takeFailure(method, path);
+    if (how === 'lost-before') throw lost('before', method, path);
+    let reply: Reply;
+    if (how && how !== 'lost-after') reply = { status: how.status, body: how.body ?? { message: `fake n8n: injected ${how.status} for ${method} ${path}` } };
+    else reply = route(method, path, body);
+    if (how === 'lost-after') throw lost('after', method, path);
+    // A text body goes as it is, so a test can give n8n's exact words.
+    const text = typeof reply.body === 'string' ? reply.body : JSON.stringify(reply.body);
+    const empty = [204, 205, 304].includes(reply.status); // Response refuses a body for these
+    return new Response(empty ? null : text, { status: reply.status, headers: { 'Content-Type': 'application/json' } });
   };
 
   return {
     base, fetch: fakeFetch as typeof fetch, workflows, credentials, calls,
-    fail() { throw new Error('not yet'); },
+    fail(match, how, times = 1) {
+      if (!Number.isInteger(times) || times < 1) throw new Error(`fake n8n: fail() times must be a positive whole number, not ${times}`);
+      failures.push({ method: match.method.toUpperCase(), path: match.path, how, left: times });
+    },
   };
 }

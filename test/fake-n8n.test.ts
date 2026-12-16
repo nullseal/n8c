@@ -723,3 +723,93 @@ test('projectId on a 3.3 create, on any credential create, or on a list is a mis
   assert.equal((await call(one('2.22'), 'POST', W, wf('A', { projectId: 'p1' }))).body.message, ADDITIONAL);
   await assert.rejects(new N8nClientV3(n8n.base, 'KEY', n8n.fetch, 'p1').createWorkflow(wf('A')), /no rule/);
 });
+
+// ---- Injected failures
+
+test('fail with a status answers it once for the next matching call, changes nothing, then works again', async () => {
+  const n8n = one();
+  n8n.fail({ method: 'POST', path: /^\/api\/v1\/workflows$/ }, { status: 503, body: { message: 'busy' } });
+  const r = await call(n8n, 'POST', W, wf('A'));
+  assert.deepEqual(r, { status: 503, body: { message: 'busy' } });
+  assert.equal(n8n.workflows.size, 0);
+  assert.equal(n8n.calls.length, 1, 'the failed call is recorded');
+  await create(n8n, wf('A'));
+  assert.equal(n8n.workflows.size, 1);
+});
+
+test('fail matches the method and the path with its query, and leaves other calls alone', async () => {
+  const n8n = one();
+  for (let i = 0; i < 101; i++) await create(n8n, wf(`W${i}`));
+  n8n.fail({ method: 'GET', path: /[?&]cursor=/ }, { status: 500 });
+  assert.equal((await call(n8n, 'GET', W)).status, 200, 'the first page has no cursor');
+  assert.equal((await call(n8n, 'POST', W, wf('B'))).status, 200, 'another method');
+  const client = new N8nClientV3(n8n.base, 'KEY', n8n.fetch);
+  await assert.rejects(client.listWorkflows(), (e: any) => e.status === 500);
+  assert.equal((await client.listWorkflows()).length, 102);
+});
+
+test('fail with times fails that many calls; a rule without a body answers a message naming the injection', async () => {
+  const n8n = one();
+  n8n.fail({ method: 'post', path: /workflows/g }, { status: 502 }, 2);
+  for (let i = 0; i < 2; i++) {
+    const r = await call(n8n, 'POST', W, wf('A'));
+    assert.equal(r.status, 502);
+    assert.match(r.body.message, /fake n8n: injected 502 for POST \/api\/v1\/workflows/);
+  }
+  assert.equal((await call(n8n, 'POST', W, wf('A'))).status, 200);
+});
+
+test('rules apply in the order they were given', async () => {
+  const n8n = one();
+  n8n.fail({ method: 'GET', path: /./ }, { status: 500 });
+  n8n.fail({ method: 'GET', path: /./ }, { status: 501 });
+  assert.equal((await call(n8n, 'GET', W)).status, 500);
+  assert.equal((await call(n8n, 'GET', W)).status, 501);
+  assert.equal((await call(n8n, 'GET', W)).status, 200);
+});
+
+test('a text body is sent as it is, and a 204 has no body', async () => {
+  const n8n = one();
+  n8n.fail({ method: 'PUT', path: /./ }, { status: 400, body: 'plain words' });
+  n8n.fail({ method: 'DELETE', path: /./ }, { status: 204 });
+  const client = new N8nClientV3(n8n.base, 'KEY', n8n.fetch);
+  await assert.rejects(client.updateWorkflow('x', wf('A')), /-> 400 plain words$/);
+  assert.equal(await client.deleteWorkflow('x'), undefined);
+});
+
+test("'lost-before' throws like a dropped connection, and nothing happened", async () => {
+  const n8n = one();
+  n8n.fail({ method: 'POST', path: /workflows$/ }, 'lost-before');
+  await assert.rejects(new N8nClientV3(n8n.base, 'KEY', n8n.fetch).createWorkflow(wf('A')), (e: any) => {
+    assert.ok(e instanceof TypeError);
+    assert.equal(e.message, 'fetch failed');
+    assert.match(e.cause.message, /lost before POST \/api\/v1\/workflows/);
+    return true;
+  });
+  assert.equal(n8n.workflows.size, 0);
+});
+
+test("'lost-after' makes the change, then throws: the answer is lost", async () => {
+  const n8n = one();
+  const a = await create(n8n, wf('A'));
+  n8n.fail({ method: 'POST', path: /\/activate$/ }, 'lost-after');
+  await assert.rejects(new N8nClientV2(n8n.base, 'KEY', n8n.fetch).activateWorkflow(a.id), (e: any) => e instanceof TypeError && /lost after POST/.test(e.cause.message));
+  assert.equal(n8n.workflows.get(a.id).activeVersionId, a.versionId);
+  n8n.fail({ method: 'POST', path: /workflows$/ }, 'lost-after');
+  await assert.rejects(call(n8n, 'POST', W, wf('B')), /fetch failed/);
+  assert.deepEqual([...n8n.workflows.values()].map((w) => w.name), ['A', 'B']);
+});
+
+test('times must be a positive whole number', () => {
+  const n8n = one();
+  for (const times of [0, -1, 1.5]) assert.throws(() => n8n.fail({ method: 'GET', path: /./ }, 'lost-before', times), /times/);
+});
+
+test('a failure set on one instance never touches the other', async () => {
+  const a = one();
+  const b = two();
+  a.fail({ method: 'POST', path: /./ }, 'lost-before', 5);
+  await create(b, wf('B'));
+  assert.equal(b.workflows.size, 1);
+  await assert.rejects(call(a, 'POST', W, wf('A')));
+});
