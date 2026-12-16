@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { overlayPath, loadOverlay, importUrl, isExcluded, applyOverlay } from '../src/overlay.ts';
+import { overlayPath, loadOverlay, importUrl, isExcluded, applyOverlay, checkOverlay, nodesOf } from '../src/overlay.ts';
 
 // A stand-in for src/vars.ts: require() throws without the value, like the real one.
 function ctx(env = 'prod', values: Record<string, string> = {}) {
@@ -534,4 +534,147 @@ test('applyOverlay: a body that is not an object only gets replace', () => {
   assert.deepEqual(applyOverlay('prompts', 'p', 'old text', { replace: { old: 'new' }, settings: { a: 1 } }), { body: 'new text', replaced: ['old'], touched: true });
   assert.deepEqual(applyOverlay('workflows', 'wf-1', ['old'], { replace: { old: 'new' }, active: { 'wf-1': false } }).body, ['new']);
   assert.deepEqual(applyOverlay('credentials', 'mongo', null, { credentials: { mongo: { name: 'x' } } }).body, null);
+});
+
+// ---- checkOverlay ----------------------------------------------------------------
+
+function tree(over: Record<string, unknown> = {}): any {
+  return {
+    env: 'prod',
+    ids: {
+      workflows: ['wf-1', 'wf-2', 'dev-tools'],
+      credentials: ['mongo', 'api-dev', 'api-prod', 'cred-dev'],
+      prompts: ['support'],
+      promptContents: ['faq'],
+    },
+    nodes: {
+      'wf-1': [{ name: 'Call API', credentialTypes: ['httpHeaderAuth', 'oAuth2Api'] }, { name: 'Shape', credentialTypes: [] }],
+      'wf-2': [{ name: 'Start', credentialTypes: [] }, { name: 'Twin', credentialTypes: [] }, { name: 'Twin', credentialTypes: [] }],
+      'dev-tools': [{ name: 'Debug', credentialTypes: [] }],
+    },
+    replaced: ['http://old.example.com:6333'],
+    ...over,
+  };
+}
+
+test('nodesOf: each node\'s name and credential types, as the tree needs them', () => {
+  assert.deepEqual(nodesOf(workflow()), [
+    { name: 'Call API', credentialTypes: ['httpHeaderAuth', 'oAuth2Api'] },
+    { name: 'Shape', credentialTypes: [] },
+  ]);
+  assert.deepEqual(nodesOf({ name: 'no nodes' }), []);
+  assert.deepEqual(nodesOf(null), []);
+  assert.deepEqual(nodesOf({ nodes: [null, { id: 'x' }, { name: 'N', credentials: 'odd' }] }), [{ name: 'N', credentialTypes: [] }]);
+});
+
+test('checkOverlay: a sound overlay and the empty overlay have no problems', () => {
+  assert.deepEqual(checkOverlay({}, tree()), []);
+  assert.deepEqual(checkOverlay({
+    exclude: ['dev-tools', 'cred-dev', 'support', 'faq'],
+    active: { 'wf-1': false },
+    settings: { availableInMCP: false },
+    replace: { 'http://old.example.com:6333': 'https://vectors.example.com' },
+    forbid: ['old.example.com'],
+    credentials: { mongo: { name: 'MongoDB prod', data: { connectionString: 'mongodb://db.example.com/app' } } },
+    nodes: { 'wf-1': { 'Call API': { parameters: { url: 'https://api.example.com' }, credentials: { httpHeaderAuth: 'api-prod' } } } },
+  }, tree()), []);
+});
+
+test('checkOverlay: a localId that does not exist', () => {
+  const problems = checkOverlay({
+    exclude: ['wf-9', 'support'],
+    active: { 'wf-9': true, mongo: false },
+    nodes: { 'wf-9': { A: { parameters: {} } } },
+    credentials: { mong: { name: 'x' }, 'wf-1': { name: 'y' } },
+  }, tree());
+  assert.deepEqual(problems, [
+    'n8c.overlay.prod.ts: exclude: no workflow, credential or prompt has the localId "wf-9" — did you mean "wf-1"?',
+    'n8c.overlay.prod.ts: active["wf-9"]: there is no workflow "wf-9" — did you mean "wf-1"?',
+    'n8c.overlay.prod.ts: active.mongo: there is no workflow "mongo" — use a workflow\'s folder name',
+    'n8c.overlay.prod.ts: credentials.mong: there is no credential "mong" — did you mean "mongo"?',
+    'n8c.overlay.prod.ts: credentials["wf-1"]: there is no credential "wf-1" — check the credential\'s folder name',
+    'n8c.overlay.prod.ts: nodes["wf-9"]: there is no workflow "wf-9" — did you mean "wf-1"?',
+  ]);
+});
+
+test('checkOverlay: a node name that does not exist in that workflow', () => {
+  assert.deepEqual(checkOverlay({ nodes: { 'wf-1': { 'Call APi': { parameters: {} }, 'Something else': { parameters: {} } } } }, tree()), [
+    'n8c.overlay.prod.ts: nodes["wf-1"]["Call APi"]: workflow "wf-1" has no node "Call APi" — did you mean "Call API"?',
+    'n8c.overlay.prod.ts: nodes["wf-1"]["Something else"]: workflow "wf-1" has no node "Something else" — use the name n8n shows on the node',
+  ]);
+  const unknownNodes = tree({ nodes: {} });
+  assert.deepEqual(checkOverlay({ nodes: { 'wf-1': { A: { parameters: {} } } } }, unknownNodes), [
+    'n8c.overlay.prod.ts: nodes["wf-1"].A: workflow "wf-1" has no node "A" — use the name n8n shows on the node',
+  ]);
+});
+
+test('checkOverlay: two nodes with the same name', () => {
+  assert.deepEqual(checkOverlay({ nodes: { 'wf-2': { Twin: { parameters: { a: 1 } }, Start: { parameters: {} } } } }, tree()), [
+    'n8c.overlay.prod.ts: nodes["wf-2"].Twin: workflow "wf-2" has 2 nodes named "Twin" — rename one, so the patch has a single target',
+  ]);
+});
+
+test('checkOverlay: a credential localId that does not exist or is excluded', () => {
+  const problems = checkOverlay({
+    exclude: ['cred-dev'],
+    credentials: { 'cred-dev': { name: 'x' } },
+    nodes: { 'wf-1': { 'Call API': { credentials: { httpHeaderAuth: 'api-prd', oAuth2Api: 'cred-dev' } } } },
+  }, tree());
+  assert.deepEqual(problems, [
+    'n8c.overlay.prod.ts: credentials["cred-dev"]: credential "cred-dev" is excluded, so it is not deployed — remove one of the two',
+    'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials.httpHeaderAuth: there is no credential "api-prd" — did you mean "api-prod"?',
+    'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials.oAuth2Api: credential "cred-dev" is excluded, so the node would point at nothing — bind a credential this environment deploys',
+  ]);
+});
+
+test('checkOverlay: a credential type the node does not use', () => {
+  const problems = checkOverlay({
+    nodes: { 'wf-1': { 'Call API': { credentials: { httpHeaderAuht: 'api-prod', openAiApi: 'api-prod' } }, Shape: { credentials: { openAiApi: 'api-prod' } } } },
+  }, tree());
+  assert.deepEqual(problems, [
+    'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials.httpHeaderAuht: node "Call API" has no httpHeaderAuht credential — did you mean "httpHeaderAuth"?',
+    'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials.openAiApi: node "Call API" has no openAiApi credential — it has httpHeaderAuth, oAuth2Api',
+    'n8c.overlay.prod.ts: nodes["wf-1"].Shape.credentials.openAiApi: node "Shape" has no openAiApi credential — it has none; bind the type in the shared files first',
+  ]);
+});
+
+test('checkOverlay: a missing node still has its credential localIds checked', () => {
+  assert.deepEqual(checkOverlay({ nodes: { 'wf-2': { Twin: { credentials: { x: 'nope' } } } } }, tree()), [
+    'n8c.overlay.prod.ts: nodes["wf-2"].Twin: workflow "wf-2" has 2 nodes named "Twin" — rename one, so the patch has a single target',
+    'n8c.overlay.prod.ts: nodes["wf-2"].Twin.credentials.x: there is no credential "nope" — check the credential\'s folder name',
+  ]);
+});
+
+test('checkOverlay: active or nodes for an excluded workflow', () => {
+  assert.deepEqual(checkOverlay({
+    exclude: ['dev-tools'],
+    active: { 'dev-tools': true },
+    nodes: { 'dev-tools': { Debug: { parameters: {} } } },
+  }, tree()), [
+    'n8c.overlay.prod.ts: active["dev-tools"]: workflow "dev-tools" is excluded, so it is not deployed — remove one of the two',
+    'n8c.overlay.prod.ts: nodes["dev-tools"]: workflow "dev-tools" is excluded, so it is not deployed — remove one of the two',
+  ]);
+});
+
+test('checkOverlay: a replace key that matched nothing in the whole tree', () => {
+  assert.deepEqual(checkOverlay({ replace: { 'http://old.example.com:6333': 'a', 'old.example.org': 'b' } }, tree()), [
+    'n8c.overlay.prod.ts: replace["old.example.org"]: matched nothing in what this environment deploys — fix the text, or remove the key',
+  ]);
+  assert.deepEqual(checkOverlay({ replace: { x: 'y' } }, tree({ replaced: [] })).length, 1);
+});
+
+test('checkOverlay: names the overlay file of the tree\'s environment in every message', () => {
+  const problems = checkOverlay({
+    exclude: ['nope'], active: { nope: true }, credentials: { nope: {} }, replace: { nope: 'x' },
+    nodes: { 'wf-1': { nope: {} }, 'wf-2': { Twin: {} }, nope: {} },
+  }, tree({ env: 'staging' }));
+  assert.equal(problems.length, 7);
+  for (const p of problems) assert.match(p, /^n8c\.overlay\.staging\.ts: /);
+});
+
+test('checkOverlay: a tree without some kinds has none of their localIds', () => {
+  assert.deepEqual(checkOverlay({ exclude: ['support'], credentials: { mongo: {} } }, tree({ ids: {} })), [
+    'n8c.overlay.prod.ts: exclude: no workflow, credential or prompt has the localId "support" — check the folder name',
+    'n8c.overlay.prod.ts: credentials.mongo: there is no credential "mongo" — check the credential\'s folder name',
+  ]);
 });

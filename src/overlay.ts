@@ -95,7 +95,7 @@ function distance(a: string, b: string): number {
   return prev[b.length];
 }
 
-function nearest(name: string, candidates: readonly string[]): string {
+function nearest(name: string, candidates: readonly string[]): string | undefined {
   let best = candidates[0];
   for (const c of candidates) if (distance(name, c) < distance(name, best)) best = c;
   return best;
@@ -311,4 +311,83 @@ export function applyOverlay(kind: string, localId: string, body: unknown, overl
   if (overlay.replace) out = replaceAll(out, kind, overlay.replace, matched);
   const replaced = Object.keys(overlay.replace ?? {}).filter((k) => matched.has(k));
   return { body: out, replaced, touched: !isDeepStrictEqual(body, out) };
+}
+
+// ---- check ---------------------------------------------------------------------
+
+export interface OverlayNode { name: string; credentialTypes: string[]; }
+// What checkOverlay compares the overlay with. Build it from the shared files
+// before the overlay is applied, excluded entities included.
+export interface OverlayTree {
+  env: string;                          // names the overlay file in every message
+  ids: Record<string, string[]>;        // kind (workflows, credentials, prompts, promptContents) → localIds
+  nodes: Record<string, OverlayNode[]>; // workflow localId → its nodes (nodesOf its body)
+  replaced: string[];                   // replace keys that matched in any body this environment deploys
+}
+
+export function nodesOf(body: unknown): OverlayNode[] {
+  const nodes: unknown[] = isPlainObject(body) && Array.isArray(body.nodes) ? body.nodes : [];
+  return nodes.filter((n): n is Record<string, any> => isPlainObject(n) && typeof n.name === 'string')
+    .map((n) => ({ name: n.name, credentialTypes: isPlainObject(n.credentials) ? Object.keys(n.credentials) : [] }));
+}
+
+// " — did you mean …?" when a candidate is close, else the next step.
+function hint(name: string, candidates: readonly string[], otherwise: string): string {
+  const best = nearest(name, candidates);
+  return best !== undefined && distance(name, best) <= Math.max(2, Math.floor(name.length / 3))
+    ? ` — did you mean "${best}"?` : ` — ${otherwise}`;
+}
+
+// Every problem at once, each naming the overlay file. Patches that point at
+// nothing do nothing, so the shared files' values — another environment's —
+// would be sent instead: the caller must stop on any problem.
+export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
+  const file = fileName(tree.env);
+  const problems: string[] = [];
+  const say = (path: Seg[], msg: string): void => { problems.push(`${file}: ${at(path)}: ${msg}`); };
+  const workflows = tree.ids.workflows ?? [];
+  const credentials = tree.ids.credentials ?? [];
+  const all = Object.values(tree.ids).flat();
+  const excluded = new Set(overlay.exclude ?? []);
+
+  const workflow = (path: Seg[], id: string): boolean => {
+    if (!workflows.includes(id)) say(path, `there is no workflow "${id}"${hint(id, workflows, "use a workflow's folder name")}`);
+    else if (excluded.has(id)) say(path, `workflow "${id}" is excluded, so it is not deployed — remove one of the two`);
+    else return true;
+    return false;
+  };
+  const credential = (path: Seg[], id: string, whenExcluded: string): void => {
+    if (!credentials.includes(id)) say(path, `there is no credential "${id}"${hint(id, credentials, "check the credential's folder name")}`);
+    else if (excluded.has(id)) say(path, `credential "${id}" is excluded, ${whenExcluded}`);
+  };
+
+  for (const id of overlay.exclude ?? []) {
+    if (!all.includes(id)) say(['exclude'], `no workflow, credential or prompt has the localId "${id}"${hint(id, all, 'check the folder name')}`);
+  }
+  for (const id of Object.keys(overlay.active ?? {})) workflow(['active', id], id);
+  for (const key of Object.keys(overlay.replace ?? {})) {
+    if (!tree.replaced.includes(key)) say(['replace', key], 'matched nothing in what this environment deploys — fix the text, or remove the key');
+  }
+  for (const id of Object.keys(overlay.credentials ?? {})) credential(['credentials', id], id, 'so it is not deployed — remove one of the two');
+  for (const [wf, byName] of Object.entries(overlay.nodes ?? {})) {
+    if (!workflow(['nodes', wf], wf)) continue;
+    const nodes: OverlayNode[] = own(tree.nodes, wf) ?? [];
+    for (const [name, patch] of Object.entries(byName)) {
+      const path = ['nodes', wf, name];
+      const hits = nodes.filter((n) => n.name === name);
+      if (hits.length === 0) say(path, `workflow "${wf}" has no node "${name}"${hint(name, nodes.map((n) => n.name), 'use the name n8n shows on the node')}`);
+      if (hits.length > 1) say(path, `workflow "${wf}" has ${hits.length} nodes named "${name}" — rename one, so the patch has a single target`);
+      const node = hits.length === 1 ? hits[0] : undefined;
+      for (const [type, id] of Object.entries(patch.credentials ?? {})) {
+        const where = [...path, 'credentials', type];
+        // A misspelt type would add a binding and leave the shared one in use.
+        if (node && !node.credentialTypes.includes(type)) {
+          const types = node.credentialTypes;
+          say(where, `node "${name}" has no ${type} credential${hint(type, types, types.length ? `it has ${types.join(', ')}` : 'it has none; bind the type in the shared files first')}`);
+        }
+        credential(where, id, 'so the node would point at nothing — bind a credential this environment deploys');
+      }
+    }
+  }
+  return problems;
 }
