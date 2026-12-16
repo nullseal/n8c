@@ -105,8 +105,9 @@ export class MongoStore implements Store {
     return out;
   }
   async definitionEnvs(): Promise<string[]> {
-    const rows: any[] = await this.db().collection(this.cols.definitions).find({}, { projection: { env: 1 } }).toArray();
-    return [...new Set(rows.map((r) => r.env as string))].sort();
+    const rows: any[] = await this.db().collection(this.cols.definitions).find({}, { projection: { env: 1, mapping: 1 } }).toArray();
+    // `mapping`: the legacy single doc, which may hold no ID at all.
+    return [...new Set(rows.filter((r) => !r.mapping || Object.keys(r.mapping).length).map((r) => r.env as string))].sort();
   }
   async withTransaction<T>(fn: (session: Session) => Promise<T>): Promise<T> {
     const mongoSession = this.client.startSession();

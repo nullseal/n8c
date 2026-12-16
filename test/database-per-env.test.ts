@@ -50,6 +50,16 @@ for (const [name, make, setting] of stores) {
   });
 }
 
+test('mongo: a mapping of the old form, one document per kind, counts only when it holds an ID', async () => {
+  for (const [mapping, envs] of [[{}, []], [{ a: 'W1' }, ['default']]] as const) {
+    const client = new FakeClient();
+    const collections = resolveCollections({});
+    const s = new MongoStore('mongodb://unused', 'db', collections, client as any);
+    await client.db('db').collection(collections.definitions).insertMany([{ env: 'default', kind: 'workflows', mapping }]);
+    assert.deepEqual(await s.definitionEnvs(), envs);
+  }
+});
+
 test('the default environment names .env, and the warning goes to stderr unless told otherwise', async () => {
   const s = new SqliteStore(':memory:');
   await s.init();
