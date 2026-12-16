@@ -1048,6 +1048,42 @@ test('findForbidden: a value with toJSON is searched as what would be sent', () 
   ]);
 });
 
+// Code and JSON inside a parameter escape what they hold: a regular expression
+// writes old\.example\.com, JSON may write http:\/\/, and so may a string twice over.
+test('findForbidden: text whose slashes or characters are escaped is found too, in any case', () => {
+  const body = {
+    regex: 'return /old\\.example\\.com/.test(url);',
+    json: '{"url":"http:\\/\\/old.example.com\\/x"}',
+    unicode: 'old\\u002eexample\\u002Ecom',
+    brace: 'old\\u{2e}example\\x2ecom',
+    twice: "new RegExp('old\\\\.example\\\\.com')",
+    upper: 'OLD\\.EXAMPLE\\.COM',
+    plain: 'nothing here',
+  };
+  assert.deepEqual(findForbidden(body, ['old.example.com', 'HTTP://old.example.com']), [
+    { text: 'old.example.com', path: 'regex' },
+    { text: 'old.example.com', path: 'json' },
+    { text: 'HTTP://old.example.com', path: 'json' },
+    { text: 'old.example.com', path: 'unicode' },
+    { text: 'old.example.com', path: 'brace' },
+    { text: 'old.example.com', path: 'twice' },
+    { text: 'old.example.com', path: 'upper' },
+  ]);
+  assert.deepEqual(findForbidden({ tab: 'x\\ty' }, ['x\ty']), [{ text: 'x\ty', path: 'tab' }], 'a control escape reads as its character');
+  assert.deepEqual(findForbidden({ s: 'no such code point \\u{110000}, a lone \\' }, ['old.example.com']), []);
+});
+
+test('findForbidden: an escaped key or node name holding the text is never printed', () => {
+  const body = { 'http:\\/\\/old.example.com?k=s3cr3t': 1, nodes: [{ name: 'Fetch old\\.example\\.com', parameters: { u: 'old\\.example\\.com' } }] };
+  const hits = findForbidden(body, ['old.example.com']);
+  assert.deepEqual(hits, [
+    { text: 'old.example.com', path: '[<key>]' },
+    { text: 'old.example.com', path: 'nodes[0].name' },
+    { text: 'old.example.com', path: 'nodes[0].parameters.u' },
+  ]);
+  assert.ok(!JSON.stringify(hits).includes('s3cr3t'));
+});
+
 test('findForbidden: does not change the body', () => {
   const body = deepFreeze(workflow());
   findForbidden(body, ['old.example.com']);

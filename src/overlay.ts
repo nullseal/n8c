@@ -631,13 +631,41 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
 
 export interface ForbiddenHit { text: string; path: string; node?: string; }
 
+const SIMPLE_ESCAPES: Record<string, string> = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', 0: '\0' };
+const ESCAPE = /\\(?:u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([\s\S]))/g;
+
+// s with one level of backslash escapes undone, as JSON, a JavaScript string or a
+// regular expression reads it: http:\/\/ is http://, old\.example is old.example.
+function unescaped(s: string): string {
+  return s.replace(ESCAPE, (all: string, brace?: string, u?: string, x?: string, c?: string) => {
+    if (c !== undefined) return SIMPLE_ESCAPES[c] ?? c;
+    const n = parseInt(brace ?? u ?? x!, 16);
+    return n <= 0x10ffff ? String.fromCodePoint(n) : all;
+  });
+}
+
+// What a string can be read as, in lower case: itself, and with up to three levels
+// of escapes undone (a string in code that is itself in a JSON string is two).
+function readings(s: string): string[] {
+  const out = [s.toLowerCase()];
+  for (let i = 0; i < 3 && s.includes('\\'); i++) {
+    s = unescaped(s);
+    out.push(s.toLowerCase());
+  }
+  return out;
+}
+
 // Where any forbidden text appears in a body, by path and node name, ignoring
-// case. Keys are searched too: they are sent like values. A hit gives the text as
+// case and backslash escapes, so old\.example\.com in a regular expression and
+// http:\/\/ in JSON count. Keys are searched too: they are sent like values. A hit gives the text as
 // the overlay wrote it and never the rest of the string, which may hold a secret;
 // for the same reason a key holding the text shows in a path as [<key>].
 export function findForbidden(body: unknown, forbid: string[]): ForbiddenHit[] {
   const texts = forbid.filter((t) => t !== '');
-  const holds = (s: string): string[] => texts.filter((t) => s.toLowerCase().includes(t.toLowerCase()));
+  const holds = (s: string): string[] => {
+    const read = readings(s);
+    return texts.filter((t) => read.some((r) => r.includes(t.toLowerCase())));
+  };
   const hits: ForbiddenHit[] = [];
   const report = (s: string, path: Seg[], node: string | undefined): void => {
     const found = holds(s);
