@@ -196,7 +196,7 @@ test('loadOverlay: a file with code but no export default is an error', async ()
 
 test('loadOverlay: an unclosed comment is the syntax error it is, not an empty overlay', async () => {
   await withOverlay("/* export default { exclude: ['dev-tools'] }\n", async (cwd) => {
-    await assert.rejects(loadOverlay(cwd, ctx()), /^Error: n8c\.overlay\.prod\.ts\b.*Unterminated block comment$/);
+    await assert.rejects(loadOverlay(cwd, ctx()), /^Error: n8c\.overlay\.prod\.ts:1: .*comment/i);
   });
 });
 
@@ -363,10 +363,30 @@ test('loadOverlay: errors never include the value of a variable', async () => {
 
 test('loadOverlay: an error thrown while evaluating the file names the file', async () => {
   await withOverlay("export default ({ vars }) => ({ settings: { url: vars.require('API_URL') } });\n", async (cwd) => {
-    await assert.rejects(loadOverlay(cwd, ctx()), /^Error: n8c\.overlay\.prod\.ts: variable API_URL is not set for prod$/);
+    await assert.rejects(loadOverlay(cwd, ctx()), /^Error: n8c\.overlay\.prod\.ts:1: variable API_URL is not set for prod$/);
   });
   await withOverlay('export default () => { throw 42; };\n', async (cwd) => {
-    await assert.rejects(loadOverlay(cwd, ctx()), /^Error: n8c\.overlay\.prod\.ts: 42$/);
+    await assert.rejects(loadOverlay(cwd, ctx()), /^Error: n8c\.overlay\.prod\.ts: 42$/, 'a value thrown has no stack, so no line');
+  });
+  await withOverlay("export default () => { const e = new Error('custom failure'); e.stack = 'Error: custom failure'; throw e; };\n", async (cwd) => {
+    await assert.rejects(loadOverlay(cwd, ctx()), /^Error: n8c\.overlay\.prod\.ts: custom failure$/);
+  });
+  await withOverlay("export default () => {\n  throw new Error('failed in ' + import.meta.filename);\n};\n", async (cwd) => {
+    await assert.rejects(loadOverlay(cwd, ctx()), /^Error: n8c\.overlay\.prod\.ts:2: failed in /, 'the path in a message is not the place');
+  });
+});
+
+test('loadOverlay: a syntax error names its line', async () => {
+  await withOverlay("export default {\n  exclude: [\n};\n", async (cwd) => {
+    await assert.rejects(loadOverlay(cwd, ctx()), /^Error: n8c\.overlay\.prod\.ts:3: \S/);
+  });
+  await withOverlay('let a = 1;\nlet a = 2;\nexport default {};\n', async (cwd) => {
+    await assert.rejects(loadOverlay(cwd, ctx()), /^Error: n8c\.overlay\.prod\.ts:2: Identifier 'a' has already been declared$/);
+  });
+  await withOverlay(null, async (cwd) => {
+    writeFileSync(join(cwd, 'shared.ts'), "export default {\n  exclude: [\n};\n");
+    symlinkSync(join(cwd, 'shared.ts'), overlayPath(cwd, 'prod'));
+    await assert.rejects(loadOverlay(cwd, ctx()), /^Error: n8c\.overlay\.prod\.ts:3: /, 'through a link, Node names the real file');
   });
 });
 
@@ -1117,10 +1137,24 @@ test('loadOverlay: a key made from a variable shows as [<key>] in an error', asy
   });
 });
 
-test('loadOverlay: a short variable value (a flag, a port) hides no key', async () => {
+// A short value cannot be told from ordinary text, so a key holding one is hidden
+// too, even when that hides more than it must.
+test('loadOverlay: a key holding a short variable value is hidden too', async () => {
   const src = "export default ({ vars }) => ({ settings: { timezone: vars.require('E') }, credentials: { 'mongo-prod': { name: 1 } } });\n";
   await withOverlay(src, async (cwd) => {
-    await assert.rejects(loadOverlay(cwd, ctx('prod', { E: 'prod' })), /credentials\["mongo-prod"\]\.name must be a string, got number/);
+    await assert.rejects(loadOverlay(cwd, ctx('prod', { E: 'prod' })), /^Error: n8c\.overlay\.prod\.ts: credentials\[<key>\]\.name must be a string, got number$/);
+  });
+});
+
+test('checkOverlay: a localId holding part of a variable\'s value, or a short one, is not printed or guessed at', async () => {
+  const src = "export default ({ vars }) => ({ exclude: [vars.require('S').slice(0, 7) + '-x', 'x-' + vars.require('ONE'), vars.require('NEAR')] });\n";
+  await withOverlay(src, async (cwd) => {
+    const overlay = await loadOverlay(cwd, ctx('prod', { S: 'abcdef-secret-1', ONE: '7', NEAR: 'wf-9' }));
+    assert.deepEqual(checkOverlay(overlay!, tree()), [
+      'n8c.overlay.prod.ts: exclude: no workflow, credential or prompt has the localId <hidden> — check the folder name',
+      'n8c.overlay.prod.ts: exclude: no workflow, credential or prompt has the localId <hidden> — check the folder name',
+      'n8c.overlay.prod.ts: exclude: no workflow, credential or prompt has the localId <hidden> — check the folder name',
+    ], 'no "did you mean wf-1": it would tell how close the value is');
   });
 });
 
@@ -1159,18 +1193,27 @@ test('checkOverlay: a replace key inside a node name is a problem', () => {
   ]);
 });
 
-test('loadOverlay: an error the file throws is not shown when it holds part of a variable\'s value', async () => {
-  const cases: [string, Record<string, string>][] = [
-    ["({ vars }) => ({ credentials: { sa: { data: JSON.parse(vars.require('SA')) } } })", { SA: 'sk-live-abcdef123456' }],
-    ["({ vars }) => ({ settings: { n: BigInt(vars.require('N')) } })", { N: 'tok-abcdef123' }],
-    ["({ vars }) => { throw new Error('bad ' + vars.require('P')); }", { P: 'abc' }],
-    ["({ vars }) => { throw vars.require('P'); }", { P: 'abcdefgh' }],
+test('loadOverlay: an error the file throws is not shown when it holds part of a variable\'s value, but its type, line and variable are', async () => {
+  const cases: [string, Record<string, string>, string][] = [
+    ["({ vars }) => {\n  const sa = vars.require('SA');\n  return { credentials: { sa: { data: JSON.parse(sa) } } };\n}", { SA: 'sk-live-abcdef123456' },
+      ':3: evaluating it failed (SyntaxError); the message is not shown, because it holds the value of SA'],
+    ["({ vars }) => ({ settings: { timezone: BigInt(vars.require('N')) } })", { N: 'tok-abcdef123' },
+      ':1: evaluating it failed (SyntaxError); the message is not shown, because it holds the value of N'],
+    ["({ vars }) => { throw new Error('bad ' + vars.require('P')); }", { P: 'abc' },
+      ':1: evaluating it failed (Error); the message is not shown, because it holds the value of P'],
+    ["({ vars }) => { throw vars.require('P'); }", { P: 'abcdefgh' },
+      ': evaluating it failed (string); the message is not shown, because it holds the value of P'],
+    // A common value hides an error that has nothing to do with it: say what can be said.
+    ["({ vars }) => {\n  const on = vars.require('ENABLED') === 'true';\n  throw new TypeError('expected a list, got ' + on);\n}", { ENABLED: 'true' },
+      ':3: evaluating it failed (TypeError); the message is not shown, because it holds the value of ENABLED'],
+    ["({ vars }) => { vars.require('A'); vars.require('A'); throw new Error(vars.require('A') + vars.require('B') + vars.require('C')); }",
+      { A: 'alpha-123456', B: 'beta-1234567', C: 'gamma-123456' },
+      ':1: evaluating it failed (Error); the message is not shown, because it holds the value of A, B and C'],
   ];
-  for (const [fn, values] of cases) {
+  for (const [fn, values, rest] of cases) {
     await withOverlay(`export default ${fn};\n`, async (cwd) => {
       await assert.rejects(loadOverlay(cwd, ctx('prod', values)), (e: Error) => {
-        for (const v of Object.values(values)) assert.ok(!e.message.includes(v.slice(0, 6)), e.message);
-        assert.match(e.message, /^n8c\.overlay\.prod\.ts: evaluating it failed \((SyntaxError|TypeError|Error|string)\); the message is not shown, because it holds part of a variable's value$/);
+        assert.equal(e.message, `n8c.overlay.prod.ts${rest}`);
         assert.equal(e.cause, undefined, 'the original error would carry the value');
         return true;
       });
@@ -1179,18 +1222,18 @@ test('loadOverlay: an error the file throws is not shown when it holds part of a
 });
 
 test('loadOverlay: a missing variable\'s error is shown whole, even beside other values', async () => {
-  const src = "export default ({ vars }) => ({ settings: { a: vars.require('ENV_LABEL'), b: vars.require('MISSING') } });\n";
+  const src = "export default ({ vars }) => ({ settings: { timezone: vars.require('ENV_LABEL'), errorWorkflow: vars.require('MISSING') } });\n";
   await withOverlay(src, async (cwd) => {
-    await assert.rejects(loadOverlay(cwd, ctx('prod', { ENV_LABEL: 'prod' })), /^Error: n8c\.overlay\.prod\.ts: variable MISSING is not set for prod$/);
+    await assert.rejects(loadOverlay(cwd, ctx('prod', { ENV_LABEL: 'prod' })), /^Error: n8c\.overlay\.prod\.ts:1: variable MISSING is not set for prod$/);
   });
 });
 
-test('loadOverlay: an error that holds no variable\'s value is shown, an empty value hiding nothing', async () => {
+test('loadOverlay: an error that holds no variable\'s value is shown, with no cause attached', async () => {
   const src = "export default ({ vars }) => { vars.require('REGION'); vars.require('EMPTY'); throw new Error('no such region'); };\n";
   await withOverlay(src, async (cwd) => {
     await assert.rejects(loadOverlay(cwd, ctx('prod', { REGION: 'eu-west-secret', EMPTY: '' })), (e: Error) => {
-      assert.equal(e.message, 'n8c.overlay.prod.ts: no such region');
-      assert.equal((e.cause as Error).message, 'no such region');
+      assert.equal(e.message, 'n8c.overlay.prod.ts:1: no such region');
+      assert.equal(e.cause, undefined);
       return true;
     });
   });

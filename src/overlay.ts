@@ -118,44 +118,74 @@ export async function loadOverlay(cwd: string, ctx: FileContext): Promise<EnvOve
   try {
     mod = await importFresh(file);
   } catch (e) {
-    throw evaluationError(name, e, []);
+    throw evaluationError(name, file, e, []);
   }
   if (!mod.exportsDefault) {
     // An empty or comment-only file is an overlay that changes nothing yet.
     if (!codeOnly(readFileSync(file, 'utf8')).trim()) return {};
     throw new Error(`${name}: has no \`export default\`, so it would change nothing — export the overlay object, or a function that returns one`);
   }
-  const seen: string[] = [];
+  const seen: Read[] = [];
   const NONE = Symbol('none');
   let varsError: unknown = NONE; // the error Vars itself threw: it names a variable, it holds no value
-  const read = <T>(get: () => T): T => {
+  const read = <T>(name: string, get: () => T): T => {
     let v: T;
     try { v = get(); } catch (e) { varsError = e; throw e; }
-    if (typeof v === 'string' && v !== '') seen.push(v);
+    if (typeof v === 'string' && v !== '') seen.push({ name, value: v });
     return v;
   };
-  const vars: Vars = { require: (n) => read(() => ctx.vars.require(n)), optional: (n) => read(() => ctx.vars.optional(n)) };
+  const vars: Vars = { require: (n) => read(n, () => ctx.vars.require(n)), optional: (n) => read(n, () => ctx.vars.optional(n)) };
   let value: unknown;
   try {
     const def = mod.ns.default;
     value = await (typeof def === 'function' ? def({ env: ctx.env, vars }) : def);
   } catch (e) {
-    throw evaluationError(name, e, e === varsError ? [] : seen);
+    throw evaluationError(name, file, e, e === varsError ? [] : seen);
   }
-  const overlay = checkShape(value, name, hider(seen));
-  origins.set(overlay, { file: name, values: seen });
+  const values = seen.map((r) => r.value);
+  const overlay = checkShape(value, name, hider(values));
+  origins.set(overlay, { file: name, values });
   checked.add(overlay);
   return overlay;
 }
 
-// What the file threw, named by the file. Its message is left out when it holds part
-// of a variable's value: JSON.parse(vars.require('SA')) quotes the text it could not
-// parse, and the original error, which would carry it, is not attached.
-function evaluationError(file: string, e: unknown, values: readonly string[]): Error {
+// A variable the file read, and the value it gave.
+interface Read { name: string; value: string; }
+
+// The line of the overlay file an error points at: the first place in its stack
+// that is in the file, which is also how Node gives a syntax error (path:line).
+// Node names the file by its real path, which a link or macOS's /private/var changes.
+function lineOf(e: unknown, file: string): number | undefined {
+  const real = realpathSync(file);
+  const places = [file, real, pathToFileURL(file).href, pathToFileURL(real).href];
+  const stack = e instanceof Error ? String(e.stack) : '';
+  for (const line of stack.split('\n')) {
+    for (const place of places) {
+      const i = line.indexOf(place);
+      const m = i < 0 ? null : /^(?:\?[^:\s)]*)?:(\d+)/.exec(line.slice(i + place.length));
+      if (m) return Number(m[1]);
+    }
+  }
+  return undefined;
+}
+
+function list(names: string[]): string {
+  return names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0];
+}
+
+// What the file threw, named by the file and the line. Its message is left out
+// when it holds part of a variable's value (JSON.parse(vars.require('SA')) quotes
+// the text it could not parse), and the original error, which would carry it, is
+// never attached. A short or common value (1, true, prod) hides an error that has
+// nothing to do with it, so the type, the line and the variable are still given.
+function evaluationError(name: string, file: string, e: unknown, seen: readonly Read[]): Error {
+  const line = lineOf(e, file);
+  const where = line === undefined ? name : `${name}:${line}`;
   const message = e instanceof Error ? e.message : String(e);
-  if (!leaks(message, values)) return new Error(`${file}: ${message}`, { cause: e });
+  const held = [...new Set(seen.filter((r) => leaks(message, [r.value])).map((r) => r.name))];
+  if (!held.length) return new Error(`${where}: ${message}`);
   const kind = e instanceof Error ? e.name : typeof e;
-  return new Error(`${file}: evaluating it failed (${kind}); the message is not shown, because it holds part of a variable's value`);
+  return new Error(`${where}: evaluating it failed (${kind}); the message is not shown, because it holds the value of ${list(held)}`);
 }
 
 // ---- shape -------------------------------------------------------------------
@@ -194,12 +224,12 @@ function at(path: Seg[], hide: (key: string) => boolean): string {
     : `[${JSON.stringify(s)}]`).join('');
 }
 
-// Picks the keys and localIds made from a variable's value: equal to one, or
-// holding one of MIN_SECRET or more characters. A shorter value (a flag, a port)
-// inside a longer key does not count, or RETRIES=1 would hide "wf-1".
+// Picks the keys and localIds that may be made from a variable's value: holding
+// part of one, as leaks() reads it. A short value (a flag, a port) cannot be told
+// from ordinary text, so it hides every key that holds it, more than it must.
 const MIN_SECRET = 6;
 function hider(values: readonly string[]): (key: string) => boolean {
-  return (key) => values.some((v) => key === v || (v.length >= MIN_SECRET && key.includes(v)));
+  return (key) => leaks(key, values);
 }
 
 // Whether text holds part of a variable's value: any MIN_SECRET characters of it
@@ -546,7 +576,7 @@ export function nodesOf(body: unknown): OverlayNode[] {
 }
 
 // " — did you mean …?" when a candidate is close, else the next step.
-function hint(name: string, candidates: readonly string[], otherwise: string): string {
+function nearHint(name: string, candidates: readonly string[], otherwise: string): string {
   const best = nearest(name, candidates);
   return best !== undefined && distance(name, best) <= Math.max(2, Math.floor(name.length / 3))
     ? ` — did you mean "${best}"?` : ` — ${otherwise}`;
@@ -563,6 +593,9 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
   const say = (path: Seg[], msg: string): void => { problems.push(`${file}: ${at(path, hide)}: ${msg}`); };
   const q = (s: string): string => hide(s) ? '<hidden>' : `"${s}"`;
   const bare = (s: string): string => hide(s) ? '<hidden>' : s;
+  // No "did you mean" for a hidden name: it would tell how close the value is.
+  const hint = (name: string, candidates: readonly string[], otherwise: string): string =>
+    hide(name) ? ` — ${otherwise}` : nearHint(name, candidates, otherwise);
   const workflows = tree.ids.workflows ?? [];
   const credentials = tree.ids.credentials ?? [];
   const all = Object.values(tree.ids).flat();
