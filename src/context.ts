@@ -85,15 +85,41 @@ function databaseIdOf(database: string, vars: Record<string, string | undefined>
   return createHash('sha256').update(JSON.stringify([database, address, name])).digest('hex').slice(0, 16);
 }
 
+// n8c.config.json is optional (a fresh folder has none until `n8c init` writes it),
+// so a missing file reads as undefined. A file that exists but cannot be used is an
+// error: reading it as {} would quietly fall back to the defaults (sqlite, the
+// "default" env) and act on another database than the one the file names.
+export function readConfig(cwd: string): Record<string, any> | undefined {
+  let text: string;
+  try {
+    text = readFileSync(join(cwd, 'n8c.config.json'), 'utf8');
+  } catch (e: any) {
+    if (e?.code === 'ENOENT') return undefined;
+    throw new Error(`cannot read n8c.config.json (${e?.code ?? e?.message}): check that it is a readable file in the project folder`);
+  }
+  let config: unknown;
+  try {
+    config = JSON.parse(text);
+  } catch (e: any) {
+    // Only the position: some of Node's parse messages quote the text around it.
+    const at = /\(line \d+ column \d+\)/.exec(String(e?.message))?.[0];
+    throw new Error(`n8c.config.json is not valid JSON${at ? ' ' + at : ''}: fix the file, or move it away and run n8c init to write a new one`);
+  }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    throw new Error('n8c.config.json must hold a JSON object, such as {"database": "sqlite"}');
+  }
+  return config as Record<string, any>;
+}
+
 // Active env = explicit --env flag > config.defaultEnv > "default". An explicit
 // flag makes the env file strict (see readEnv); `allowShellEnv` relaxes that for CI.
 export async function buildContext(cwd: string, kind: string, envFlag?: string, opts: { allowShellEnv?: boolean } = {}) {
-  let config: any = {};
-  try { config = JSON.parse(readFileSync(join(cwd, 'n8c.config.json'), 'utf8')); } catch {}
+  const config: any = readConfig(cwd) ?? {};
   const defaultEnv = config.defaultEnv ?? 'default';
   const env = envFlag ?? defaultEnv;
   const settings = envSettings(config, env);
   const database = config.database ?? 'sqlite';
+  const strict = envFlag !== undefined && !opts.allowShellEnv;
   const loaded = readEnv(cwd, { name: env, explicit: envFlag !== undefined, allowShellEnv: !!opts.allowShellEnv, database });
   // Publish .env values into process.env BEFORE any entity file is read. A
   // credential's apply.ts references its secret as `process.env.MY_TOKEN`, which is
@@ -117,6 +143,7 @@ export async function buildContext(cwd: string, kind: string, envFlag?: string, 
     promptContentsEnabled: store.capabilities.promptContents,
     files: { env, vars: createVars(vars, loaded.file, loaded.shellOnly) },
     isDefaultEnv: env === defaultEnv,
+    shellOnly: strict ? loaded.shellOnly : undefined,
     n8nHost: hostOf(vars.N8N_BASE),
     databaseId: databaseIdOf(database, vars, config.sqlite?.file),
   };

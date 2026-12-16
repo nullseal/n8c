@@ -232,3 +232,10 @@ test('init -e checks the shell-only variables of the configured database', async
   process.env.MONGO_DB = 'staging_db';
   await assert.rejects(runCli(['init', '-e', 'prod']), /MONGO_DB is set in the shell but not in \.env\.prod/);
 });
+
+test('init stops on a config file that is not valid JSON, instead of setting up the default database', async (t) => {
+  quiet(t);
+  write('n8c.config.json', '{ "database": "mongodb", }');
+  await assert.rejects(runCli(['init']), /n8c\.config\.json is not valid JSON/);
+  assert.ok(!existsSync(join(cwd, 'n8c.sqlite')), 'no sqlite database made in place of the mongodb one the file names');
+});

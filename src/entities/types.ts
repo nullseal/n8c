@@ -12,6 +12,10 @@ export interface EntityContext {
   // The config's defaultEnv (or "default" when it has none): the environment whose
   // n8n IDs a file may hold raw, in place of a workflow reference token.
   isDefaultEnv?: boolean;
+  // Under an explicit -e without --allow-shell-env: the variables set in the shell
+  // but not in the env file. Reading one from a tree file is an error (see vars.ts),
+  // so a production run cannot pick up a value exported for staging. Absent otherwise.
+  shellOnly?: ReadonlySet<string>;
   // N8N_BASE's host and port, without credentials or path: safe to record and print.
   n8nHost?: string;
   // Short sha256 of the database address and name: a state file can recognise its

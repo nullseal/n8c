@@ -1065,13 +1065,11 @@ test('the program version falls back to 0.0.0 when package.json cannot be read',
 });
 
 // ---- init --agents without a usable config
-test('init --agents renders the generic section when the config is unreadable', async (t) => {
+test('init --agents stops on a config that is not valid JSON, instead of rendering the generic section', async (t) => {
   writeFileSync(join(cwd, 'n8c.config.json'), '{ not json');
-  const cap = capture(t);
-  await runCli(['init', '--agents', '--project-only']);
-  assert.match(cap.text(), /AGENTS\.md created/);
-  const md = readFileSync(join(cwd, 'AGENTS.md'), 'utf8');
-  assert.match(md, /n8c\//, 'default root rendered');
+  capture(t);
+  await assert.rejects(runCli(['init', '--agents', '--project-only']), /n8c\.config\.json is not valid JSON \(line 1 column 3\)/);
+  assert.ok(!existsSync(join(cwd, 'AGENTS.md')), 'no section rendered from a config it could not read');
 });
 
 test('init --agents treats a config without `database` as sqlite', async (t) => {

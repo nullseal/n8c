@@ -3,7 +3,7 @@ import { Command } from 'commander';
 import { readFileSync, writeFileSync, realpathSync, existsSync, readdirSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { buildContext, registerConnectionSecrets } from './context.ts';
+import { buildContext, readConfig, registerConnectionSecrets } from './context.ts';
 import { checksum } from './checksum.ts';
 import { entityByKind } from './entities/index.ts';
 import { listEntity } from './engine/list.ts';
@@ -289,11 +289,13 @@ export function buildProgram(): Command {
         if (opts.agents) {
           const { renderAgentSection, upsertAgentsMd } = await import('./engine/agent-context.ts');
           let database: string | undefined; let promptContents: boolean | undefined; let root: string | undefined;
-          try {
-            const cfg = JSON.parse(readFileSync(join(cwd, 'n8c.config.json'), 'utf8'));
+          // No config yet renders the generic section; a config that cannot be read is
+          // an error (see readConfig) rather than a section describing the wrong setup.
+          const cfg = readConfig(cwd);
+          if (cfg) {
             // Mirror the runtime default (see context.ts): an absent `database` means sqlite.
             database = cfg.database ?? 'sqlite'; promptContents = database !== 'sqlite'; root = cfg.root;
-          } catch { /* no config yet — render the generic section */ }
+          }
           const file = join(cwd, 'AGENTS.md');
           const existing = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
           writeFileSync(file, upsertAgentsMd(existing, renderAgentSection({ database, promptContents, root: root ?? 'n8c' })));
@@ -301,8 +303,7 @@ export function buildProgram(): Command {
         }
       }
       if (!opts.projectOnly) {
-        let config: any = {};
-        try { config = JSON.parse(readFileSync(join(cwd, 'n8c.config.json'), 'utf8')); } catch {}
+        const config: any = readConfig(cwd) ?? {};
         const database = config.database ?? 'sqlite';
         const env = envOf() ?? config.defaultEnv ?? 'default';
         // The same rule as every other command: an explicit -e is strict (see readEnv).

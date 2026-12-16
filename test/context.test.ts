@@ -1,6 +1,6 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildContext } from '../src/context.ts';
@@ -342,4 +342,38 @@ test('-e checks the shell-only variables of the configured database', async (t) 
   envFile('.env.prod', `SQLITE_PATH=${join(cwd, 'p.sqlite')}\n`);
   config({});
   await ctxOf('prod'); // sqlite: MONGO_URI is not read
+});
+
+// --- n8c.config.json: only a missing file is ignored ---------------------------------
+
+test('a config file that is not valid JSON is an error naming it, not an empty config', async () => {
+  writeFileSync(join(cwd, 'n8c.config.json'), '{ "environments": { "prod": { "n8nVersion": "2" } }, }');
+  await assert.rejects(buildContext(cwd, 'workflow'), /n8c\.config\.json is not valid JSON/);
+});
+
+test('a config file that does not hold an object is an error', async () => {
+  for (const text of ['[]', 'null', '"x"', '3']) {
+    writeFileSync(join(cwd, 'n8c.config.json'), text);
+    await assert.rejects(buildContext(cwd, 'workflow'), /n8c\.config\.json must hold a JSON object/);
+  }
+});
+
+test('a config file that cannot be read is an error naming it', async () => {
+  mkdirSync(join(cwd, 'n8c.config.json'));
+  await assert.rejects(buildContext(cwd, 'workflow'), /cannot read n8c\.config\.json \(EISDIR\)/);
+});
+
+// --- names set only in the shell, for a later check of tree files ---------------------
+
+test('ctx.shellOnly names the shell-only variables under an explicit -e, and is absent otherwise', async () => {
+  config({});
+  emptyShell();
+  process.env.CTX_SHELL_NAME = 'v';
+  envFile('.env.staging', `SQLITE_PATH=${join(cwd, 's.sqlite')}\nCTX_FILE_NAME=w\n`);
+  const strict = (await ctxOf('staging')).ctx.shellOnly!;
+  assert.ok(strict.has('CTX_SHELL_NAME'));
+  assert.ok(!strict.has('CTX_FILE_NAME') && !strict.has('SQLITE_PATH'));
+  process.env.SQLITE_PATH = join(cwd, 's.sqlite');
+  assert.equal((await ctxOf('staging', { allowShellEnv: true })).ctx.shellOnly, undefined);
+  assert.equal((await ctxOf()).ctx.shellOnly, undefined);
 });
