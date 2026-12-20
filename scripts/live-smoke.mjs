@@ -323,7 +323,11 @@ await step('rotating the secret PATCHes the same credential in place', async () 
 });
 
 await step('a credential edited in the n8n UI is detected and restored from the file', async () => {
-  await api('PATCH', `/credentials/${cred1.id}`, { type: 'httpHeaderAuth', data: { name: 'X-Edited-In-UI', value: 'edited' } });
+  // n8n 2.22 refuses a body without allowedDomains (its schema's allOf if/then/else), as the
+  // UI form would never send one; send it only where the schema has the field (2.14 does not).
+  const schema = await api('GET', '/credentials/schema/httpHeaderAuth');
+  const uiEdit = { name: 'X-Edited-In-UI', value: 'edited', ...(schema?.properties?.allowedDomains ? { allowedDomains: '*' } : {}) };
+  await api('PATCH', `/credentials/${cred1.id}`, { type: 'httpHeaderAuth', data: uiEdit });
   const p = await plan(P1, [], { SMOKE_API_TOKEN: SECRET2 });
   check('plan: update credential Smoke API (the n8n-side edit is noticed)', p.changes.length === 1 && /^update credentials Smoke API/.test(p.changes[0]), p.changes.join('; '));
   const a = await n8c(P1, ['apply'], { SMOKE_API_TOKEN: SECRET2 });
