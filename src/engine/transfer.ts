@@ -127,7 +127,9 @@ function loadingAfresh(): { deregister(): void } | undefined {
   return nodeModule.registerHooks({
     resolve(specifier, context, nextResolve) {
       const resolved = nextResolve(specifier, context);
-      const tag = tagOf(context.parentURL) ?? reading.getStore()?.tag;
+      // The importer's tag, while its read lasts: a module kept from an earlier read,
+      // through globalThis say, that imports later loads afresh for the current one.
+      const tag = [tagOf(context.parentURL), reading.getStore()?.tag].find((t) => t !== undefined && tagged.has(t));
       const read = tagged.get(tag!);
       if (!read || !ownModule(resolved.url)) return resolved;
       // A list, or on some Node 22 releases a Set, for a require().
