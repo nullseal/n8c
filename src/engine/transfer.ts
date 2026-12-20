@@ -96,24 +96,25 @@ function withUnits(body: any, codeByNode: Record<string, string>): any {
 // a stand-in for process.env that only code run for a readCurrent gets, each call
 // with its own record, so reads made at the same time do not mix. Node's module
 // loader reads process.env too; those reads are not the source's.
-interface Reading { read: Set<string>; tag: string }
+interface Reading { read: Set<string>; tag?: string }
 const reading = new AsyncLocalStorage<Reading>();
 let watchers = 0;
 let restore: (() => void) | undefined;
-let afresh = false; // whether helpers load afresh: Node has module hooks
+let hooked = false; // whether helpers can load afresh: Node has module hooks
 
 // Whether the code that read process.env is Node's own: the first frame outside this module.
 const byNode = (): boolean => /^\s*at (?:.*\()?node:/.test(new Error().stack?.split('\n').slice(1).find((frame) => !frame.includes(import.meta.url)) ?? '');
 
 // A module is loaded once per process, so a helper that reads process.env when it
 // loads would record the read for the first file that imports it only, and every
-// later one would read as independent of the environment. During a readCurrent, the
-// project's own modules (any file not in node_modules) are loaded afresh for it: each
-// gets the call's tag in its URL, and passes it on to what it imports, so a helper's
-// read is recorded for every file that imports it, at any depth, while one file's
-// imports of the same helper stay one module. A module Node loads as CommonJS is
-// cached by its path whatever its URL, and one without hooks cannot be told apart:
-// those count as reading process.env, so a file is kept rather than lost.
+// later one would read as independent of the environment. During a readCurrent's
+// second pass, the project's own modules (any file not in node_modules) are loaded
+// afresh for it: each gets the pass's tag in its URL, and passes it on to what it
+// imports, so a helper's read is recorded for every file that imports it, at any
+// depth, while one file's imports of the same helper stay one module. A module Node
+// loads as CommonJS is cached by its path whatever its URL, and one without hooks
+// cannot be told apart: those count as reading process.env, so a file is kept
+// rather than lost.
 const TAG = 'n8c-read';
 const tagged = new Map<string, Set<string>>();
 let tags = 0;
@@ -143,7 +144,8 @@ function loadingAfresh(): { deregister(): void } | undefined {
   });
 }
 
-async function watchingProcessEnv<T>(read: Set<string>, run: () => Promise<T>): Promise<T> {
+// `afresh`: load the project's modules afresh for this run, to record their reads.
+async function watchingProcessEnv<T>(read: Set<string>, afresh: boolean, run: () => Promise<T>): Promise<T> {
   if (watchers++ === 0) {
     const saved = Object.getOwnPropertyDescriptor(process, 'env')!;
     const env = process.env;
@@ -162,28 +164,38 @@ async function watchingProcessEnv<T>(read: Set<string>, run: () => Promise<T>): 
       get: () => (reading.getStore() ? stand : env),
     });
     const hooks = loadingAfresh();
-    afresh = hooks !== undefined;
+    hooked = hooks !== undefined;
     restore = () => { hooks?.deregister(); Object.defineProperty(process, 'env', saved); };
   }
-  if (!afresh) read.add('process.env');
-  const tag = String(++tags);
-  tagged.set(tag, read);
+  const tag = afresh ? String(++tags) : undefined;
+  if (tag !== undefined) {
+    if (!hooked) read.add('process.env');
+    tagged.set(tag, read);
+  }
   try {
     return await reading.run({ read, tag }, run);
   } finally {
-    tagged.delete(tag);
+    if (tag !== undefined) tagged.delete(tag);
     if (--watchers === 0) restore!();
   }
 }
 
 // Whether a source depends on the environment is seen by evaluating it: its text may
 // name vars in a comment only, or pass its context on to a helper without naming it.
+// It is evaluated twice. First as a plan and apply evaluate it, with the helpers all
+// files share, so its body holds what another file put in them; then with helpers of
+// its own, loaded afresh, only to record what they read when they load. The body
+// pass comes first so that it sees shared state as a plan does: the second pass
+// changes no shared helper of the project, but its own file may change a package in
+// node_modules or globalThis again. When the second pass throws, its record may miss
+// a read, so the file counts as reading process.env.
 export async function readCurrent(root: string, kind: string, localId: string, ctx: EntityContext, overlay: EnvOverlay | undefined, units: Units = NO_UNITS): Promise<Current> {
   const files = filesOf(ctx);
   const read = new Set<string>();
   const watched = { get env() { read.add('env'); return files.env; }, get vars() { read.add('vars'); return files.vars; } };
   try {
-    const { metadata, body: raw } = await watchingProcessEnv(read, () => readEntity(root, kind, localId, {}, watched));
+    const { metadata, body: raw } = await watchingProcessEnv(read, false, () => readEntity(root, kind, localId, {}, watched));
+    await watchingProcessEnv(read, true, () => readEntity(root, kind, localId, {}, watched)).catch(() => read.add('process.env'));
     if (!isRecord(raw)) throw new Error('its export is not an object');
     if (kind === 'workflows' && !Array.isArray(raw.nodes ?? [])) throw new Error('its nodes are not a list');
     const built = kind === 'workflows' ? withUnits(raw, units.codeByNode) : raw;
