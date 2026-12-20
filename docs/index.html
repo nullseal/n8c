@@ -361,12 +361,12 @@ n8c apply</code></pre></div>
         <ul class="clean">
           <li><b>Workflow calls follow the environment</b> — write <code>{{n8c:workflow:&lt;localId&gt;}}</code>; <code>n8c refs convert</code> turns raw n8n IDs into tokens.</li>
           <li><b>An apply you can resume</b> — it saves its progress after every step, creates called workflows first, and never makes one twice: run it again.</li>
-          <li><b>Pull stays careful</b> — outside the default environment it writes no shared file; files that already match n8n, or that read <code>env</code> or <code>vars</code>, are left alone.</li>
+          <li><b>Pull stays careful</b> — outside the default environment it writes no shared file; files that already match n8n, or that read <code>env</code>, <code>vars</code> or <code>process.env</code>, are left alone.</li>
           <li><b>A plan belongs to one environment</b> — apply refuses a plan made for another environment, n8n or database.</li>
         </ul>
       </div>
     </div>
-    <p style="color:var(--text-dim); font-size:0.92rem; margin-top:18px">What n8c can't see (an ID built by an expression, agent and data table IDs) and the known limits of 0.6.0 are in the <a href="https://github.com/nullseal/n8c#deploy-to-several-environments" target="_blank" rel="noopener">README</a>.</p>
+    <p style="color:var(--text-dim); font-size:0.92rem; margin-top:18px">What n8c can't see (an ID built by an expression, agent and data table IDs) and the known limits are in the <a href="https://github.com/nullseal/n8c#deploy-to-several-environments" target="_blank" rel="noopener">README</a>.</p>
   </div>
 </section>
 
