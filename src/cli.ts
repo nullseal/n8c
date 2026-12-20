@@ -718,7 +718,9 @@ export function buildProgram(): Command {
     .description('replace raw n8n workflow IDs in the files with {{n8c:workflow:<localId>}}, then set workflowRefs to "token"; asks no n8n')
     .option('--dry-run', 'change nothing; print what would change in each file')
     .action(async (opts) => {
-      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
+      // It reads only the stored n8n IDs, so it makes no database where there is none.
+      const missingDatabase = 'no database yet: refs convert reads the n8n IDs stored there — run `n8c pull` first';
+      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), { ...envOpts(), missingDatabase });
       try {
         const { convertRefs, withTokenRefs } = await import('./engine/refs-convert.ts');
         refForm(ctx, readConfig(process.cwd())); // a workflowRefs that is neither value is an error here too

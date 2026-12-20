@@ -1,4 +1,5 @@
 import '../quiet-warnings.ts'; // must precede loading node:sqlite — silences its experimental warning
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import type { Store, Doc, ManifestEntry, Session, StoreCapabilities } from './store.ts';
 import { mappingRows } from '../engine/cred-map.ts';
@@ -16,13 +17,23 @@ const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof
 // engine skips the promptContents kind entirely when this store is active.
 const resolvedText = (d: Doc): string | null => (d.resolved === undefined ? null : JSON.stringify(d.resolved));
 
+// Whether the file holds a database `n8c init` set up, opened read-only so it stays as it is.
+function hasDatabase(file: string): boolean {
+  if (!existsSync(file)) return false;
+  const db = new DatabaseSync(file, { readOnly: true });
+  try { return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'definitions'").get() !== undefined; } finally { db.close(); }
+}
+
 export class SqliteStore implements Store {
   readonly capabilities: StoreCapabilities = { promptContents: false, backup: false };
   readonly databaseSetting = 'SQLITE_PATH';
   private db: InstanceType<typeof DatabaseSync>; // DatabaseSync is a runtime value (loaded via require), so query its instance type
   private txDepth = 0;
 
-  constructor(file: string) {
+  // `missing`: for a command that only reads, the error to give when the file holds no
+  // n8c database yet. Opening a file that is not there would create it.
+  constructor(file: string, opts: { missing?: string } = {}) {
+    if (opts.missing !== undefined && !hasDatabase(file)) throw new Error(opts.missing);
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
     // A file made before live docs had a resolved body gets the column on open, not

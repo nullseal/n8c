@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { MemoryStore } from '../src/store/memory.ts';
@@ -207,6 +207,20 @@ test('a prompt whose source workflow is excluded is left alone and reported as s
   }
   assert.equal(w.read('n8c/prompts/kept/apply.ts'), prompt('{{n8c:workflow:main}}').replace(SUB, T));
   assert.equal(JSON.parse(w.read('n8c.config.json')).workflowRefs, 'token');
+});
+
+test('with no database yet, refs convert says to pull first, and leaves no database file behind', async (t) => {
+  const w = await project(t, { 'workflows/main/apply.ts': flow(callOf(`'${SUB}'`)) });
+  for (const f of readdirSync(w.dir).filter((f) => f.startsWith('default.sqlite'))) rmSync(join(w.dir, f));
+  const before = w.files('.');
+  for (const dry of [['--dry-run'], []]) {
+    assert.match(await w.fails('refs', 'convert', ...dry), /^no database yet: refs convert reads the n8n IDs stored there — run `n8c pull` first$/);
+    assert.deepEqual(w.files('.'), before, 'no file was made or changed');
+  }
+  // A file an earlier run left empty is no database either, and stays as it is.
+  w.write('default.sqlite', '');
+  assert.match(await w.fails('refs', 'convert', '--dry-run'), /^no database yet/);
+  assert.equal(w.read('default.sqlite'), '');
 });
 
 test('n8c.config.json keeps its content and layout: the key is added or its value replaced', async (t) => {
