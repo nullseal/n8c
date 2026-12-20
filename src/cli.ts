@@ -7,7 +7,7 @@ import { buildContext, readConfig, registerConnectionSecrets } from './context.t
 import { checksum } from './checksum.ts';
 import { entityByKind } from './entities/index.ts';
 import { listEntity } from './engine/list.ts';
-import { pullEntity, isKindChanged, commitPullGeneration } from './engine/pull.ts';
+import { pullEntity, isKindChanged, commitPullGeneration, assertIdListFor } from './engine/pull.ts';
 import { exportDocs, planVersion, refForm, writeExport, type ExportPlan, type Kept, type Units } from './engine/transfer.ts';
 import { readTree } from './engine/apply.ts';
 import { assertDatabaseForEnv } from './store/store.ts';
@@ -502,6 +502,7 @@ export function buildProgram(): Command {
       try {
         const form = refForm(ctx, readConfig(process.cwd()));
         await readTree(root, ctx, {}, []); // an overlay or ID list that cannot be read stops it here
+        await assertIdListFor(root, ctx);
         await assertDatabaseForEnv(store, ctx.env);
         // Every environment shares the files: from another one, none is written
         // without --force, and there is nothing to confirm.

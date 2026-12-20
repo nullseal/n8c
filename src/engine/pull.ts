@@ -1,11 +1,13 @@
 import type { Store, Doc, Session } from '../store/store.ts';
 import type { EntityDescriptor, EntityContext } from '../entities/types.ts';
 import { checksum } from '../checksum.ts';
+import { existsSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { listEntityIds } from '../layout.ts';
 import { isExcluded, type EnvOverlay } from '../overlay.ts';
-import { readTree } from './apply.ts';
-import { toTokens } from './refs.ts';
-import { readCurrent, refForm, type RefForm } from './transfer.ts';
+import { readTree, refOptionsFor } from './apply.ts';
+import { resolveRefs, toTokens } from './refs.ts';
+import { readCurrent, refForm, sourceWorkflow, type RefForm } from './transfer.ts';
 
 // count: what n8n (or, for a kind only the DB holds, the DB) has. docs: that, and the
 // documents kept for what the overlay excludes.
@@ -19,6 +21,37 @@ export async function withExcluded(store: Store, kind: string, docs: Doc[], over
   const pulled = new Set(docs.map((d) => d.localId));
   return [...docs, ...(await store.getLive(kind)).filter((d) => isExcluded(overlay, d.localId) && !pulled.has(d.localId))];
 }
+// Outside the default environment a raw workflow ID in the files is the default
+// environment's, and only n8c/workflow-ids.json says which workflow it names. A pull
+// without that list would take a prompt pulled from such a workflow for another one,
+// and give it a second folder. Refused before anything is written, naming where the
+// files hold such IDs; a project whose files hold tokens only does not need the list.
+export async function assertIdListFor(root: string, ctx: EntityContext): Promise<void> {
+  if (ctx.isDefaultEnv !== false || existsSync(join(root, 'workflow-ids.json'))) return;
+  const { overlay } = await readTree(root, ctx, {}, []);
+  const lookups = await refOptionsFor(ctx);
+  const workflows = new Set(listEntityIds(root, 'workflows'));
+  const found: string[] = [];
+  for (const kind of ['workflows', 'prompts']) {
+    for (const localId of listEntityIds(root, kind).filter((id) => !isExcluded(overlay, id))) {
+      const { body } = await readCurrent(root, kind, localId, ctx, overlay);
+      if (!body) continue; // what cannot be evaluated is reported by the pull, as it is today
+      if (kind === 'prompts') {
+        const written = body.source?.workflow;
+        // n8n's IDs are letters and digits; anything else names no workflow of n8n.
+        if (typeof written === 'string' && /^[A-Za-z0-9]+$/.test(written) && !workflows.has(sourceWorkflow(written, lookups))) found.push(`${kind}/${localId}: source.workflow "${written}"`);
+        continue;
+      }
+      const r = resolveRefs(body, { isDefaultEnv: false, listedIds: {}, idOf: lookups.idOf, willExist: (id) => workflows.has(id) });
+      const ids = [...new Set(r.problems.filter((p) => p.kind === 'unlisted-id').map((p) => `"${p.ref}"`))];
+      if (ids.length) found.push(`${kind}/${localId}: ${ids.join(', ')}`);
+    }
+  }
+  if (found.length) {
+    throw new Error(`${join(basename(root), 'workflow-ids.json')} is missing, and the files name workflows by the default environment's n8n IDs, which only that list maps to folders: run \`n8c pull\` in the default environment first: it writes the list. Nothing was changed. The IDs:\n` + found.map((f) => `  • ${f}`).join('\n'));
+  }
+}
+
 const n8nIdOf = (value: any): string => String(value?.id ?? value);
 
 // n8n never gives a credential's data back, so a pulled document has none, and `plan`
