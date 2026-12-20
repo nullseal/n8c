@@ -213,8 +213,8 @@ test('restore --apply stops before it plans when restore left files alone, and s
   await w.cli('pull', '-y');
   w.variable('default', 'NAME', 'Main');
   w.write('n8c/workflows/main/apply.ts', "export default ({ vars }) => ({ name: vars.require('NAME'), nodes: [], connections: {} });\n");
+  w.write('n8c/workflows/sub/apply.ts', "export default { name: 'Sub now', nodes: [], connections: {} };\n");
   overlay(w, 'default', { active: { sub: false } });
-  w.write('n8c/workflows/sub/apply.ts', w.read('n8c/workflows/sub/apply.ts').replace("'Sub'", "'Sub now'"));
   await release(w, 'default', 'r1', { workflows: { main: { ...mainBody(SUB), name: 'Main as it was' }, sub: subBody }, prompts: { p1: promptBody(MAIN, SUB) } });
   const sent = () => w.n8n.default.calls.filter((c) => c.method !== 'GET');
   w.n8n.default.calls.length = 0;
@@ -223,16 +223,16 @@ test('restore --apply stops before it plans when restore left files alone, and s
   assert.equal(process.exitCode, 1);
   assert.deepEqual(sent(), [], 'nothing is sent to n8n');
   assert.doesNotMatch(out, /Plan:|Apply complete/);
-  assert.match(out, /! not restored:\n {4}workflow {2}\[main\] {2}Main: [^\n]*its source reads vars\n {4}workflow {2}\[sub\] {2}Sub now: [^\n]*n8c\.overlay\.default\.ts changes it/);
+  assert.match(out, /! not restored:\n {4}workflow {2}\[main\] {2}Main: [^\n]*its source reads vars\n {4}workflow {2}\[sub\] {2}Sub: [^\n]*n8c\.overlay\.default\.ts changes it/);
   assert.match(out, /restore --apply stopped before it planned or applied anything: applying now would deploy the current files of what is listed above, not the release's\.\n {2}The files restore wrote stay written\. Run `n8c restore r1 --apply --force`, or edit those files by hand, then run `n8c plan` and `n8c apply`\./);
   assert.match(w.read('n8c/prompts/p1/apply.ts'), /Hand over to/, 'what restore wrote stays written');
   assert.equal(w.n8n.default.workflows.get(MAIN).name, 'Main');
 
   process.exitCode = undefined;
   const forced = await w.cli('restore', 'r1', '--apply', '--force');
-  assert.equal(process.exitCode, undefined);
   assert.doesNotMatch(forced, /stopped before/);
-  assert.match(forced, /Apply complete/);
+  assert.match(forced, /Apply complete: \d+ applied, 0 failed\./, forced);
+  assert.equal(process.exitCode, undefined);
   assert.equal(w.n8n.default.workflows.get(MAIN).name, 'Main as it was');
   assert.equal(w.n8n.default.workflows.get(SUB).name, 'Sub');
 });

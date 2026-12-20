@@ -1270,8 +1270,7 @@ test('restore --apply keeps the baseline it recorded itself when n8n cannot be r
   assert.match(cap.text(), /Apply complete: 1 applied, 0 failed\./);
   const dir = join(cwd, '.states');
   const st = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0]), 'utf8'));
-  const w1 = fake.workflows.find((w: any) => w.id === 'W1');
-  assert.deepEqual(st.serverFacts.workflows, { W1: `${w1.updatedAt}|${w1.active}` }, 'what n8n answered to this apply stays the baseline');
+  assert.deepEqual(st.serverFacts.workflows, { W1: '2027-01-01T00:00:02Z|false' }, 'what n8n answered to this apply stays the baseline');
   assert.equal(st.serverListed, true);
 });
 
