@@ -171,8 +171,24 @@ test('a credential in step keeps its file with the line that reads its secret, a
   await w.cli('pull', '-y');
   assert.equal(w.read('n8c/credentials/api/apply.ts'), source);
   assert.match(await w.cli('plan'), /~ credential {2}\[api\]/);
-  // Another name on n8n is a change like any other.
+  // Another name on n8n: the file reads process.env, as one that reads env or vars,
+  // so it keeps its line that reads the secret, and what differs is reported.
   row.name = 'Api renamed';
+  const renamed = await w.cli('pull', '-y');
+  assert.equal(w.read('n8c/credentials/api/apply.ts'), source);
+  assert.match(renamed, /\[api\] {2}Api: differs from n8n in name; kept, because its source reads process\.env/);
+  await w.cli('pull', '-y', '--force');
+  assert.match(w.read('n8c/credentials/api/apply.ts'), /name: "Api renamed"/);
+});
+
+test('a file that reads process.env only in a comment is no file that reads it', async (t) => {
+  const w = await workspace(t);
+  const source = "// The secret would come from process.env.API_TOKEN.\nexport default { name: 'Api', type: 'httpHeaderAuth', data: { name: 'X-Api-Key', value: 'made-up-value' } };\n";
+  w.write('n8c/credentials/api/metadata.json', '{ "name": "Api" }\n');
+  w.write('n8c/credentials/api/apply.ts', source);
+  await w.cli('plan');
+  await w.cli('apply');
+  [...w.n8n.default.credentials.values()][0].name = 'Api renamed';
   await w.cli('pull', '-y');
   assert.match(w.read('n8c/credentials/api/apply.ts'), /name: "Api renamed"/);
 });
