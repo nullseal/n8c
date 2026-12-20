@@ -1094,8 +1094,8 @@ npm run build         # compile src/ → dist/ (what gets published)
 ```
 
 The **published package ships the compiled `dist/`** — Node disables type stripping for files under
-`node_modules`, so the CLI can't run from raw `.ts` once installed. `prepublishOnly` runs the tests
-and the build automatically. The unit tests cover the MongoDB adapter through an injected fake client
+`node_modules`, so the CLI can't run from raw `.ts` once installed. `prepublishOnly` runs the build
+automatically; it does not run the tests. The unit tests cover the MongoDB adapter through an injected fake client
 (`test/mongo-store.test.ts`); a real MongoDB server is exercised only by manual runs against a live
 instance, and a real n8n by the [live smoke test](#live-smoke-test).
 
@@ -1106,7 +1106,7 @@ npm test             # run the suite
 npm run test:cov     # same, under c8 — FAILS below lines / statements / functions 100, branches 96
 ```
 
-`prepublishOnly` runs `npm run test:cov` before the build, so a release can't ship under the gate.
+`npm publish` does not run the tests: run `npm run test:cov` on the commit before publishing it.
 **Rule: every change keeps `npm run test:cov` green — new code ships with tests.**
 
 Coverage is measured by [c8](https://github.com/bcoe/c8), configured under `"c8"` in `package.json`.
