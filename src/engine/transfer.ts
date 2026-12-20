@@ -3,6 +3,7 @@ import type { EntityDescriptor, EntityContext } from '../entities/types.ts';
 import { canonicalize, checksum } from '../checksum.ts';
 import { nextVersionId } from '../version.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import nodeModule from 'node:module';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readEntity, writeEntity, entityDir, listEntityIds, stripManagedMarker } from '../layout.ts';
@@ -95,18 +96,58 @@ function withUnits(body: any, codeByNode: Record<string, string>): any {
 // a stand-in for process.env that only code run for a readCurrent gets, each call
 // with its own record, so reads made at the same time do not mix. Node's module
 // loader reads process.env too; those reads are not the source's.
-const reading = new AsyncLocalStorage<Set<string>>();
+interface Reading { read: Set<string>; tag: string }
+const reading = new AsyncLocalStorage<Reading>();
 let watchers = 0;
 let restore: (() => void) | undefined;
+let afresh = false; // whether helpers load afresh: Node has module hooks
 
 // Whether the code that read process.env is Node's own: the first frame outside this module.
 const byNode = (): boolean => /^\s*at (?:.*\()?node:/.test(new Error().stack?.split('\n').slice(1).find((frame) => !frame.includes(import.meta.url)) ?? '');
+
+// A module is loaded once per process, so a helper that reads process.env when it
+// loads would record the read for the first file that imports it only, and every
+// later one would read as independent of the environment. During a readCurrent, the
+// project's own modules (any file not in node_modules) are loaded afresh for it: each
+// gets the call's tag in its URL, and passes it on to what it imports, so a helper's
+// read is recorded for every file that imports it, at any depth, while one file's
+// imports of the same helper stay one module. A module Node loads as CommonJS is
+// cached by its path whatever its URL, and one without hooks cannot be told apart:
+// those count as reading process.env, so a file is kept rather than lost.
+const TAG = 'n8c-read';
+const tagged = new Map<string, Set<string>>();
+let tags = 0;
+const tagOf = (url: string | undefined): string | undefined => (url?.startsWith('file:') ? new URL(url).searchParams.get(TAG) ?? undefined : undefined);
+const ownModule = (url: string): boolean => url.startsWith('file:') && !new URL(url).pathname.split('/').includes('node_modules');
+
+// Installed and removed with the stand-in; undefined where Node has no module hooks.
+function loadingAfresh(): { deregister(): void } | undefined {
+  if (typeof nodeModule.registerHooks !== 'function') return undefined;
+  return nodeModule.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const resolved = nextResolve(specifier, context);
+      const tag = tagOf(context.parentURL) ?? reading.getStore()?.tag;
+      const read = tagged.get(tag!);
+      if (!read || !ownModule(resolved.url)) return resolved;
+      // A list, or on some Node 22 releases a Set, for a require().
+      if ([...context.conditions].includes('require')) { read.add('process.env'); return resolved; }
+      const url = new URL(resolved.url);
+      url.searchParams.set(TAG, tag!);
+      return { ...resolved, url: url.href };
+    },
+    load(url, context, nextLoad) {
+      const loaded = nextLoad(url, context);
+      if (String(loaded.format).startsWith('commonjs')) tagged.get(tagOf(url)!)?.add('process.env');
+      return loaded;
+    },
+  });
+}
 
 async function watchingProcessEnv<T>(read: Set<string>, run: () => Promise<T>): Promise<T> {
   if (watchers++ === 0) {
     const saved = Object.getOwnPropertyDescriptor(process, 'env')!;
     const env = process.env;
-    const note = (): void => { if (!byNode()) reading.getStore()?.add('process.env'); };
+    const note = (): void => { if (!byNode()) reading.getStore()?.read.add('process.env'); };
     const stand = new Proxy(env, {
       get(target, key) { note(); return Reflect.get(target, key); },
       has(target, key) { note(); return Reflect.has(target, key); },
@@ -120,9 +161,19 @@ async function watchingProcessEnv<T>(read: Set<string>, run: () => Promise<T>): 
       configurable: true, enumerable: saved.enumerable,
       get: () => (reading.getStore() ? stand : env),
     });
-    restore = () => { Object.defineProperty(process, 'env', saved); };
+    const hooks = loadingAfresh();
+    afresh = hooks !== undefined;
+    restore = () => { hooks?.deregister(); Object.defineProperty(process, 'env', saved); };
   }
-  try { return await reading.run(read, run); } finally { if (--watchers === 0) restore!(); }
+  if (!afresh) read.add('process.env');
+  const tag = String(++tags);
+  tagged.set(tag, read);
+  try {
+    return await reading.run({ read, tag }, run);
+  } finally {
+    tagged.delete(tag);
+    if (--watchers === 0) restore!();
+  }
 }
 
 // Whether a source depends on the environment is seen by evaluating it: its text may
