@@ -217,6 +217,9 @@ test('with no database yet, refs convert says to pull first, and leaves no datab
     assert.match(await w.fails('refs', 'convert', ...dry), /^no database yet: refs convert reads the n8n IDs stored there — run `n8c pull` first$/);
     assert.deepEqual(w.files('.'), before, 'no file was made or changed');
   }
+  // From another environment, the pull that makes its database is that environment's.
+  for (const f of readdirSync(w.dir).filter((f) => f.startsWith('prod.sqlite'))) rmSync(join(w.dir, f));
+  assert.match(await w.fails('-e', 'prod', 'refs', 'convert', '--dry-run'), /^no database yet: refs convert reads the n8n IDs stored there — run `n8c -e prod pull` first$/);
   // A file an earlier run left empty is no database either, and stays as it is.
   w.write('default.sqlite', '');
   assert.match(await w.fails('refs', 'convert', '--dry-run'), /^no database yet/);
