@@ -7,9 +7,9 @@ import { buildContext, readConfig, registerConnectionSecrets } from './context.t
 import { checksum } from './checksum.ts';
 import { entityByKind } from './entities/index.ts';
 import { listEntity } from './engine/list.ts';
-import { pullEntity, isKindChanged, commitPullGeneration } from './engine/pull.ts';
+import { pullEntity, isKindChanged, commitPullGeneration, assertIdListFor } from './engine/pull.ts';
 import { exportDocs, planVersion, refForm, writeExport, type ExportPlan, type Kept, type Units } from './engine/transfer.ts';
-import { readTree } from './engine/apply.ts';
+import { hostLines, readTree } from './engine/apply.ts';
 import type { State } from './engine/state.ts';
 import type { EntityContext } from './entities/types.ts';
 import { assertDatabaseForEnv } from './store/store.ts';
@@ -440,6 +440,12 @@ export function buildProgram(): Command {
           state = readState(process.cwd(), ctx.env);
           const misfit = planMisfit(state, ctx);
           if (misfit) throw new Error(misfit);
+          // forbid is not part of the files' checksum, so a plan made before it changed is
+          // not stale. Every request carries the API key: the host is checked against the
+          // overlay as it is now before n8n is asked anything, as plan does.
+          const { overlay } = await readTree(root, ctx, {}, []);
+          const host = hostLines(ctx, overlay?.forbid ?? []);
+          if (host.length) throw new Error(`this plan cannot be applied (${host.length}), and nothing was changed — correct it and run \`n8c plan\` again:\n` + host.map((p) => `  • ${p}`).join('\n'));
           if (await desiredBundleChecksum(root, ctx) !== state.desiredChecksum) throw new Error('files changed since plan; re-run `n8c plan` (or `n8c apply --force`)');
         }
         printPlanSummary(state); // show what will be applied (with ids) — for a saved plan too, not only --force
@@ -510,6 +516,7 @@ export function buildProgram(): Command {
       try {
         const form = refForm(ctx, readConfig(process.cwd()));
         await readTree(root, ctx, {}, []); // an overlay or ID list that cannot be read stops it here
+        await assertIdListFor(root, ctx);
         await assertDatabaseForEnv(store, ctx.env);
         // Every environment shares the files: from another one, none is written
         // without --force, and there is nothing to confirm.
@@ -727,7 +734,9 @@ export function buildProgram(): Command {
     .description('replace raw n8n workflow IDs in the files with {{n8c:workflow:<localId>}}, then set workflowRefs to "token"; asks no n8n')
     .option('--dry-run', 'change nothing; print what would change in each file')
     .action(async (opts) => {
-      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
+      // It reads only the stored n8n IDs, so it makes no database where there is none.
+      const missingDatabase = 'no database yet: refs convert reads the n8n IDs stored there — run `n8c pull` first';
+      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), { ...envOpts(), missingDatabase });
       try {
         const { convertRefs, withTokenRefs } = await import('./engine/refs-convert.ts');
         refForm(ctx, readConfig(process.cwd())); // a workflowRefs that is neither value is an error here too
@@ -739,6 +748,7 @@ export function buildProgram(): Command {
           console.log(`    ${f.file}: ${f.edits.length} ID${f.edits.length > 1 ? 's' : ''}`);
           if (opts.dryRun) for (const e of f.edits) console.log(dim(`        line ${e.line}: ${e.from} → ${e.to}`));
         }
+        section('skipped, because their source workflow is excluded in this environment', r.skipped);
         section('put back as it was', r.putBack);
         section('not converted, because the files cannot be evaluated', r.unread);
         section('raw IDs that are left: write the token there by hand', r.left);

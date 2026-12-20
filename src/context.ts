@@ -128,7 +128,9 @@ export function readConfig(cwd: string): Record<string, any> | undefined {
 
 // Active env = explicit --env flag > config.defaultEnv > "default". An explicit
 // flag makes the env file strict (see readEnv); `allowShellEnv` relaxes that for CI.
-export async function buildContext(cwd: string, kind: string, envFlag?: string, opts: { allowShellEnv?: boolean } = {}) {
+// `missingDatabase`: for a command that only reads the database, the error to give
+// when there is none yet, instead of making an empty one (SQLite).
+export async function buildContext(cwd: string, kind: string, envFlag?: string, opts: { allowShellEnv?: boolean; missingDatabase?: string } = {}) {
   const config: any = readConfig(cwd) ?? {};
   const defaultEnv = config.defaultEnv ?? 'default';
   const env = envFlag ?? defaultEnv;
@@ -147,7 +149,7 @@ export async function buildContext(cwd: string, kind: string, envFlag?: string, 
   registerConnectionSecrets(vars);
   const root = join(cwd, config.root ?? 'n8c');
   const desc = entityByKind[kind];
-  const store = await createStore(database, vars, { collectionPrefix: config.collectionPrefix, collections: config.collections, sqlite: config.sqlite });
+  const store = await createStore(database, vars, { collectionPrefix: config.collectionPrefix, collections: config.collections, sqlite: config.sqlite }, { missing: opts.missingDatabase });
   const n8n = vars.N8N_BASE ? createN8nClient(settings.n8nVersion, vars.N8N_BASE, vars.N8N_API_KEY ?? '', undefined, settings.n8nProjectId) : undefined;
   const ctx: EntityContext = {
     env,

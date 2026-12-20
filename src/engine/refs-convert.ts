@@ -1,13 +1,13 @@
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import type { EntityContext } from '../entities/types.ts';
 import { codeOnly } from '../build/code-only.ts';
 import { canonicalize } from '../checksum.ts';
 import { entityDir, listEntityIds, readEntity } from '../layout.ts';
-import { applyOverlay, isExcluded, type EnvOverlay } from '../overlay.ts';
+import { applyOverlay, isExcluded, overlayPath, type EnvOverlay } from '../overlay.ts';
 import { filesOf, readTree, refOptionsFor } from './apply.ts';
 import { resolveRefs, type RefOptions, type RefProblem } from './refs.ts';
-import { tokenOf, withoutCaches } from './transfer.ts';
+import { sourceWorkflow, tokenOf, withoutCaches } from './transfer.ts';
 
 // `n8c refs convert`: the raw n8n workflow IDs in the files become
 // {{n8c:workflow:<localId>}}. It edits the source text, so comments, formatting and
@@ -21,6 +21,7 @@ export interface Converted {
   files: { file: string; edits: Edit[] }[];   // converted, or with dryRun what would be
   putBack: string[];                          // "file: why"
   unread: string[];                           // "folder: why": its files cannot be evaluated
+  skipped: string[];                          // "folder: why": a prompt of a workflow the overlay excludes
   left: string[];                             // known IDs that are still raw
   unknown: string[];                          // IDs in ID fields that match no workflow
 }
@@ -41,7 +42,7 @@ export async function convertRefs(root: string, ctx: EntityContext, opts: { dryR
   const listedId = new Map(Object.entries(lookups.listedIds).map(([id, localId]) => [localId, id]));
   const here: RefOptions = { ...lookups, idOf: (localId) => lookups.idOf(localId) ?? (lookups.isDefaultEnv ? listedId.get(localId) : undefined) };
 
-  const out: Converted = { files: [], putBack: [], unread: [], left: [], unknown: [] };
+  const out: Converted = { files: [], putBack: [], unread: [], skipped: [], left: [], unknown: [] };
   const show = (file: string): string => relative(ctx.projectDir ?? dirname(root), file);
   for (const kind of KINDS) {
     for (const localId of listEntityIds(root, kind).filter((id) => !isExcluded(overlay, id))) {
@@ -49,6 +50,14 @@ export async function convertRefs(root: string, ctx: EntityContext, opts: { dryR
       let before: Given;
       try { before = await given(root, kind, localId, ctx, overlay, here); } catch (e) {
         out.unread.push(`${show(dir)}: ${messageOf(e)}`);
+        continue;
+      }
+      // A prompt pulled from an excluded workflow is excluded with it: pull and restore
+      // leave its folder alone too.
+      const source = kind === 'prompts' ? (before.bodies[0].body as any)?.source : undefined;
+      const from = source && typeof source === 'object' ? sourceWorkflow(source.workflow, lookups) : undefined;
+      if (from !== undefined && isExcluded(overlay, from)) {
+        out.skipped.push(`${show(dir)}: workflow "${from}", which ${basename(overlayPath('', ctx.env))} excludes`);
         continue;
       }
       const seen = new Set<string>(); // the IDs an edit or a constant accounts for

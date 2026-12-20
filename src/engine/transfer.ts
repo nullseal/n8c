@@ -2,6 +2,7 @@ import type { Store, Doc } from '../store/store.ts';
 import type { EntityDescriptor, EntityContext } from '../entities/types.ts';
 import { canonicalize, checksum } from '../checksum.ts';
 import { nextVersionId } from '../version.ts';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readEntity, writeEntity, entityDir, listEntityIds, stripManagedMarker } from '../layout.ts';
@@ -77,7 +78,7 @@ const NO_UNITS: Units = { codeByNode: {} };
 // the overlay. `error`: why its files cannot be evaluated; it has no bodies then.
 export interface Current {
   localId: string; name?: string; raw?: any; body?: any;
-  reads: string[];   // which of env and vars its source read
+  reads: string[];   // which of env, process.env and vars its source read
   touched: boolean;  // the overlay changes it
   error?: string;
 }
@@ -88,6 +89,38 @@ function withUnits(body: any, codeByNode: Record<string, string>): any {
   return { ...body, nodes: body.nodes.map((n: any) => (Object.hasOwn(codeByNode, n.id) ? { ...n, parameters: { ...n.parameters, jsCode: codeByNode[n.id] } } : n)) };
 }
 
+// A source that reads a variable straight from the process (a credential's
+// `data: process.env.X`, as `n8c create credential` writes it) depends on the
+// environment as much as one that reads env or vars. Its reads are recorded through
+// a stand-in for process.env that only code run for a readCurrent gets, each call
+// with its own record, so reads made at the same time do not mix. Node's module
+// loader reads process.env too; those reads are not the source's.
+const reading = new AsyncLocalStorage<Set<string>>();
+let watchers = 0;
+let restore: (() => void) | undefined;
+
+// Whether the code that read process.env is Node's own: the first frame outside this module.
+const byNode = (): boolean => /^\s*at (?:.*\()?node:/.test(new Error().stack?.split('\n').slice(1).find((frame) => !frame.includes(import.meta.url)) ?? '');
+
+async function watchingProcessEnv<T>(read: Set<string>, run: () => Promise<T>): Promise<T> {
+  if (watchers++ === 0) {
+    const saved = Object.getOwnPropertyDescriptor(process, 'env')!;
+    const env = process.env;
+    const note = (): void => { if (!byNode()) reading.getStore()?.add('process.env'); };
+    const stand = new Proxy(env, {
+      get(target, key) { note(); return Reflect.get(target, key); },
+      has(target, key) { note(); return Reflect.has(target, key); },
+      ownKeys(target) { note(); return Reflect.ownKeys(target); },
+    });
+    Object.defineProperty(process, 'env', {
+      configurable: true, enumerable: saved.enumerable,
+      get: () => (reading.getStore() ? stand : env),
+    });
+    restore = () => { Object.defineProperty(process, 'env', saved); };
+  }
+  try { return await reading.run(read, run); } finally { if (--watchers === 0) restore!(); }
+}
+
 // Whether a source depends on the environment is seen by evaluating it: its text may
 // name vars in a comment only, or pass its context on to a helper without naming it.
 export async function readCurrent(root: string, kind: string, localId: string, ctx: EntityContext, overlay: EnvOverlay | undefined, units: Units = NO_UNITS): Promise<Current> {
@@ -95,7 +128,7 @@ export async function readCurrent(root: string, kind: string, localId: string, c
   const read = new Set<string>();
   const watched = { get env() { read.add('env'); return files.env; }, get vars() { read.add('vars'); return files.vars; } };
   try {
-    const { metadata, body: raw } = await readEntity(root, kind, localId, {}, watched);
+    const { metadata, body: raw } = await watchingProcessEnv(read, () => readEntity(root, kind, localId, {}, watched));
     if (!isRecord(raw)) throw new Error('its export is not an object');
     if (kind === 'workflows' && !Array.isArray(raw.nodes ?? [])) throw new Error('its nodes are not a list');
     const built = kind === 'workflows' ? withUnits(raw, units.codeByNode) : raw;

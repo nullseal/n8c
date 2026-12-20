@@ -139,7 +139,7 @@ function readListedIds(root: string): Record<string, string> | undefined {
   let ids: unknown;
   try { ids = JSON.parse(text); } catch { ids = undefined; } // not JSON: the same fix
   if (!ids || typeof ids !== 'object' || Array.isArray(ids) || Object.values(ids).some((v) => typeof v !== 'string')) {
-    throw new Error(`${join(basename(root), 'workflow-ids.json')}: must map each of the default environment's n8n workflow IDs to a localId (a folder name under workflows/) — fix the file`);
+    throw new Error(`${join(basename(root), 'workflow-ids.json')}: must map each of the default environment's n8n workflow IDs to a localId (a folder name under workflows/) — fix the file, or delete it and run \`n8c pull\` in the default environment, which writes it again`);
   }
   return ids as Record<string, string>;
 }
