@@ -14,6 +14,7 @@ import { entityByKind } from '../entities/index.ts';
 import { prepareWorkflow } from '../entities/workflow.ts';
 import { overlayPath, applyOverlay } from '../overlay.ts';
 import { readEntity } from '../layout.ts';
+import { maskSecrets } from '../mask.ts';
 
 export type Action = 'create' | 'update' | 'noop' | 'delete';
 export interface Resource {
@@ -410,7 +411,7 @@ async function excludedLookalikes(root: string, ctx: EntityContext, tree: Tree, 
       if (typeof name !== 'string') throw new Error('it gives no name');
       byName.set(name, [...(byName.get(name) ?? []), localId]);
     } catch (e) {
-      unreadable.push(`workflow "${localId}" is excluded in this environment and its name could not be read (workflows/${localId}: ${e instanceof Error ? e.message : String(e)}), so --destroy deletes no workflow that is on n8n with no file and no ID recorded here — any of them could be it; make the file evaluate here, or delete the one you mean on n8n by hand`);
+      unreadable.push(`workflow "${localId}" is excluded in this environment and its name could not be read (workflows/${localId}: ${maskSecrets(e instanceof Error ? e.message : String(e))}), so --destroy deletes no workflow that is on n8n with no file and no ID recorded here — any of them could be it; make the file evaluate here, or delete the one you mean on n8n by hand`);
     }
   }
   for (const r of unknown) {

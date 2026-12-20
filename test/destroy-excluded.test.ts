@@ -90,6 +90,18 @@ for (const version of ['2.14', '3.3'] as FakeN8nVersion[]) {
     assert.match(notices(again, /workflow "report" is excluded/).join('\n'), /gives no name/);
   });
 
+  test(`n8n ${version}: the notice for an excluded workflow whose name cannot be read masks a secret its error repeats`, async (t) => {
+    const w = await production(t, version);
+    w.variable('prod', 'REPORT_SETTINGS', 's3cr3t-example-value');
+    workflowFile(w, 'report', 'Report', "export default ({ vars }) => ({ ...JSON.parse(vars.require('REPORT_SETTINGS')), nodes: [], connections: {} });\n");
+    const out = await w.cli('-e', 'prod', 'plan', '--destroy');
+    assert.equal(destroys(out), 0, out);
+    const said = notices(out, /workflow "report" is excluded/);
+    assert.equal(said.length, 1, out);
+    assert.match(said[0], /not valid JSON/);
+    assert.ok(!out.includes('s3cr3t-example-value'), out);
+  });
+
   test(`n8n ${version}: with nothing excluded, or in the default environment, a workflow on n8n with no file is planned for deletion as before`, async (t) => {
     const w = await production(t, version);
     overlay(w, {});
