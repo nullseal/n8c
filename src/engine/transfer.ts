@@ -111,6 +111,10 @@ async function watchingProcessEnv<T>(read: Set<string>, run: () => Promise<T>): 
       get(target, key) { note(); return Reflect.get(target, key); },
       has(target, key) { note(); return Reflect.has(target, key); },
       ownKeys(target) { note(); return Reflect.ownKeys(target); },
+      getOwnPropertyDescriptor(target, key) { note(); return Reflect.getOwnPropertyDescriptor(target, key); },
+      // Set on process.env itself, as outside a read: with the stand-in as receiver,
+      // process.env would refuse a variable that is already set.
+      set(target, key, value) { return Reflect.set(target, key, value); },
     });
     Object.defineProperty(process, 'env', {
       configurable: true, enumerable: saved.enumerable,

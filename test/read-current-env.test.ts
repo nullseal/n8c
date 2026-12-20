@@ -36,3 +36,30 @@ test('readCurrent records a read of process.env, at the same time for several fi
     assert.deepEqual(Object.getOwnPropertyDescriptor(process, 'env'), before);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('readCurrent records a read that asks only whether process.env has a variable, and a source may still set one that is already set', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'n8c-read-current-'));
+  const saved = process.env.N8C_TEST_SET;
+  process.env.N8C_TEST_SET = 'before';
+  try {
+    const sources: Record<string, string> = {
+      own: "export default { name: 'Own', type: 'httpHeaderAuth', data: { set: Object.prototype.hasOwnProperty.call(process.env, 'N8C_TEST_TOKEN') } };\n",
+      hasOwn: "export default { name: 'HasOwn', type: 'httpHeaderAuth', data: { set: Object.hasOwn(process.env, 'N8C_TEST_TOKEN') } };\n",
+      sets: "process.env.N8C_TEST_SET = 'after';\nexport default { name: 'Sets', type: 'httpHeaderAuth' };\n",
+    };
+    for (const [id, source] of Object.entries(sources)) {
+      mkdirSync(join(root, 'credentials', id), { recursive: true });
+      writeFileSync(join(root, 'credentials', id, 'metadata.json'), `{ "name": "${id}" }\n`);
+      writeFileSync(join(root, 'credentials', id, 'apply.ts'), source);
+    }
+    const read = [];
+    for (const id of Object.keys(sources)) read.push(await readCurrent(root, 'credentials', id, ctx, undefined));
+    assert.deepEqual(Object.fromEntries(read.map((c) => [c.localId, [c.reads, c.error]])), {
+      own: [['process.env'], undefined], hasOwn: [['process.env'], undefined], sets: [[], undefined],
+    });
+    assert.equal(process.env.N8C_TEST_SET, 'after', 'the source set it, as it would outside a read');
+  } finally {
+    if (saved === undefined) delete process.env.N8C_TEST_SET; else process.env.N8C_TEST_SET = saved;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
