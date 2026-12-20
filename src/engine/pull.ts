@@ -1,17 +1,54 @@
 import type { Store, Doc, Session } from '../store/store.ts';
 import type { EntityDescriptor, EntityContext } from '../entities/types.ts';
 import { checksum } from '../checksum.ts';
+import { listEntityIds } from '../layout.ts';
+import { isExcluded, type EnvOverlay } from '../overlay.ts';
+import { readTree } from './apply.ts';
+import { toTokens } from './refs.ts';
+import { readCurrent, refForm, type RefForm } from './transfer.ts';
 
+// count: what n8n (or, for a kind only the DB holds, the DB) has. docs: that, and the
+// documents kept for what the overlay excludes.
 export interface PullResult { kind: string; count: number; checksum: string; docs: Doc[]; }
+
+// Live docs and n8n IDs are saved as a whole set per kind, and n8n may not list what
+// this environment's overlay excludes (it is in another project, say). Dropping its
+// document or ID would not be leaving it alone: a reference to it would be refused
+// from then on, and including it again would create a second one.
+export async function withExcluded(store: Store, kind: string, docs: Doc[], overlay: EnvOverlay | undefined): Promise<Doc[]> {
+  const pulled = new Set(docs.map((d) => d.localId));
+  return [...docs, ...(await store.getLive(kind)).filter((d) => isExcluded(overlay, d.localId) && !pulled.has(d.localId))];
+}
+const n8nIdOf = (value: any): string => String(value?.id ?? value);
+
+// n8n never gives a credential's data back, so a pulled document has none, and `plan`
+// compares the files with it. Pull now leaves a file that holds data in place: with
+// that document beside it, every such credential would plan as changed after a pull.
+// The stored document stays instead, as long as the file still gives it and n8n's
+// credential is the one last pushed or pulled (`untouched`: by its updatedAt).
+async function withCredentialData(store: Store, docs: Doc[], root: string, ctx: EntityContext, overlay: EnvOverlay | undefined, untouched: (localId: string) => boolean): Promise<Doc[]> {
+  const live = new Map((await store.getLive('credentials')).map((d) => [d.localId, d]));
+  const folders = new Set(listEntityIds(root, 'credentials'));
+  return Promise.all(docs.map(async (d) => {
+    const stored = live.get(d.localId);
+    if (!stored || !folders.has(d.localId) || !untouched(d.localId)) return d;
+    const { name, type } = stored.body as any;
+    if (checksum({ name, type }) !== d.checksum) return d;
+    const { body } = await readCurrent(root, 'credentials', d.localId, ctx, overlay);
+    return body && checksum(body) === stored.checksum ? stored : d;
+  }));
+}
 
 // Fetch one kind's current reality — from the n8n server for server-backed kinds,
 // else from the DB live docs. Records the per-env localId→n8nId mapping (ids stay
 // stable across envs/re-pulls) but writes NO version: versioning is generation-wide
 // and committed once by commitPullGeneration, so every kind of a pull shares one id.
 export async function pullEntity(
-  store: Store, desc: EntityDescriptor, _root: string, ctx: EntityContext,
+  store: Store, desc: EntityDescriptor, root: string, ctx: EntityContext, form: RefForm = refForm(ctx, undefined),
 ): Promise<PullResult> {
+  const { overlay } = await readTree(root, ctx, {}, []);
   let docs: Doc[];
+  const before = await ctx.getDefinitions(desc.kind);
   const defMapping: Record<string, unknown> = {};
   if (desc.hasServer && ctx.n8n && desc.pullFromServer) {
     const pulled = await desc.pullFromServer(ctx);
@@ -23,9 +60,28 @@ export async function pullEntity(
   } else {
     docs = await store.getLive(desc.kind);
   }
+  const count = docs.length;
+  docs = await withExcluded(store, desc.kind, docs, overlay);
   if (Object.keys(defMapping).length) {
+    const taken = new Set(Object.values(defMapping).map(n8nIdOf));
+    for (const [localId, value] of Object.entries(before)) {
+      if (isExcluded(overlay, localId) && !Object.hasOwn(defMapping, localId) && !taken.has(n8nIdOf(value))) defMapping[localId] = value;
+    }
     await store.withTransaction((session: Session) => store.putDefinitions(ctx.env, desc.kind, defMapping, session));
   }
+  // A stored token still names the right workflow after that one is created again
+  // with another ID, and a release holds what its files did.
+  if (desc.kind === 'workflows' && form === 'token') {
+    const localIds = new Map(Object.entries(defMapping).map(([localId, value]) => [n8nIdOf(value), localId]));
+    docs = docs.map((d) => {
+      const body = toTokens(d.body, (id) => localIds.get(id));
+      return { ...d, body, checksum: checksum(body) };
+    });
+  }
+  if (desc.kind === 'credentials') docs = await withCredentialData(store, docs, root, ctx, overlay, (localId) => {
+    const [was, is] = [before[localId], defMapping[localId]].map((v: any) => v?.updatedAt);
+    return was !== undefined && String(was) === String(is);
+  });
   // Adopt the pulled state as the live baseline for this kind. Two reasons:
   //
   //  - credentials: a secret can never be read back, so this is the ONLY thing
@@ -39,7 +95,7 @@ export async function pullEntity(
   // Workflow planning diffs against the n8n server, not live, so this never affects
   // the workflow plan.
   await store.withTransaction((session: Session) => store.putLive(desc.kind, docs, session));
-  return { kind: desc.kind, count: docs.length, checksum: checksum(docs.map((d) => d.checksum).sort()), docs };
+  return { kind: desc.kind, count, checksum: checksum(docs.map((d) => d.checksum).sort()), docs };
 }
 
 // Did this pull change `result.kind`, relative to its member in the active

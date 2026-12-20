@@ -5,18 +5,18 @@
 // agent that hits the drift gate should re-plan, not override it.
 export type ToolRunner = (argv: string[]) => Promise<{ text: string; ok: boolean }>;
 
-const env = { env: { type: 'string', description: 'n8c environment name (maps to -e); omit for default' } };
+const env = { env: { type: 'string', description: 'n8c environment name (maps to -e); omit for the default environment. A plan belongs to one environment: plan and apply with the same one' } };
 
 export const MCP_TOOLS = [
-  { name: 'n8c_pull', description: 'Import the live n8n instance into the DB and local files (overwrites local entity files).',
+  { name: 'n8c_pull', description: 'Import the live n8n instance into the DB. In the default environment it also writes the local entity files (overwrites them); in any other environment it writes no file, and lists where the files and that n8n differ.',
     inputSchema: { type: 'object', properties: { ...env }, additionalProperties: false } },
-  { name: 'n8c_plan', description: 'Diff local entity files against live n8n and save the plan. Run after every edit.',
+  { name: 'n8c_plan', description: 'Diff local entity files against the live n8n of the environment and save the plan for it. Run after every edit.',
     inputSchema: { type: 'object', properties: { destroy: { type: 'boolean', description: 'include deletes for entities whose files were removed' }, ...env }, additionalProperties: false } },
-  { name: 'n8c_apply', description: 'Execute the saved plan. Refuses if n8n drifted since plan — then re-run n8c_plan.',
+  { name: 'n8c_apply', description: 'Execute the saved plan of the environment. Refuses if n8n drifted since plan, or if the plan was made for another environment, n8n or database — then re-run n8c_plan. An apply that stopped is continued by running it again.',
     inputSchema: { type: 'object', properties: { message: { type: 'string', description: 'release note shown in n8c_list' }, ...env }, additionalProperties: false } },
   { name: 'n8c_list', description: 'List releases (generations), newest first.',
     inputSchema: { type: 'object', properties: { full: { type: 'boolean' }, ...env }, additionalProperties: false } },
-  { name: 'n8c_restore', description: 'Roll every entity kind back to a generation (from n8c_list); src/ unit code is not rolled back. apply=true deploys it now.',
+  { name: 'n8c_restore', description: 'Roll every entity kind back to a generation (from n8c_list); src/ unit code is not rolled back. apply=true deploys it now. In an environment other than the default one it writes no file, and apply=true is refused.',
     inputSchema: { type: 'object', properties: { generation: { type: 'string' }, apply: { type: 'boolean' }, ...env }, required: ['generation'], additionalProperties: false } },
 ];
 

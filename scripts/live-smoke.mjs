@@ -27,7 +27,9 @@ if (!/^\d+\.\d+\.\d+$/.test(TAG ?? '') || !/^\d+$/.test(PORT ?? '') || !['2', '3
 }
 const [MAJ, MIN] = TAG.split('.').map(Number);
 const atLeast = (maj, min) => MAJ > maj || (MAJ === maj && MIN >= min);
-const HAS_DESCRIPTION = atLeast(2, 16); // n8n 2.0-2.15 refuse `description` in a workflow body
+// Whether n8n stores a workflow's description at all. 2.17 to about 2.41 refuse one when
+// creating and take it when updating, which is how n8c sends it.
+const HAS_DESCRIPTION = atLeast(2, 16);
 const HAS_ARCHIVE = atLeast(2, 15);     // POST /workflows/{id}/archive arrived in 2.15
 const CLI = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 if (!existsSync(CLI)) { console.error(`${CLI} not found: run \`npm run build\` first`); process.exit(2); }
@@ -245,7 +247,8 @@ await step('plan + apply creates both on n8n and publishes the workflow', async 
   check('Shape jsCode is the src unit, inlined (helper v1, no import left)', /smoke: 'v1'/.test(js) && !/\bimport\b/.test(js), js);
   check('connections Every Hour → Call API → Shape → Done', wf1.connections?.['Every Hour']?.main?.[0]?.[0]?.node === 'Call API' && wf1.connections?.['Call API']?.main?.[0]?.[0]?.node === 'Shape' && wf1.connections?.['Shape']?.main?.[0]?.[0]?.node === 'Done', JSON.stringify(wf1.connections));
   if (HAS_DESCRIPTION) check('description carries the [n8c-managed] marker', /\[n8c-managed\]/.test(wf1.description ?? ''), `description=${JSON.stringify(wf1.description)}`);
-  else check('n8n before 2.16: the create was sent again without description, with no warning (only the marker was dropped)', a.calls.filter((c) => c === 'POST /api/v1/workflows').length === 2 && wf1.description == null && !/saved without its description/.test(a.out), JSON.stringify({ description: wf1.description, posts: a.calls.filter((c) => c === 'POST /api/v1/workflows').length }));
+  else check('n8n before 2.16: the content was sent again without description, with no warning (only the marker was dropped)', a.calls.filter((c) => c === `PUT /api/v1/workflows/${wf1.id}`).length === 2 && wf1.description == null && !/saved without its description/.test(a.out), JSON.stringify({ description: wf1.description, writes: a.calls.filter((c) => !c.startsWith('GET')) }));
+  check('the workflow was created once, before its content was sent', a.calls.filter((c) => c === 'POST /api/v1/workflows').length === 1, a.calls.join(' | '));
   const listed = (await workflows()).find((w) => w.id === wf1.id);
   info(`GET /workflows (the list n8c plans and pulls from) returns description: ${listed && 'description' in listed ? JSON.stringify(listed.description) : 'NO such key'}; GET /workflows/{id} returns ${JSON.stringify(wf1.description)}`);
   check('settings.executionOrder = v1', wf1.settings?.executionOrder === 'v1', JSON.stringify(wf1.settings));
@@ -443,10 +446,11 @@ await step('flat layout: a description set in metadata.json reaches n8n, and pla
   const p2 = await plan(P1, [], env);
   if (!HAS_DESCRIPTION) {
     check('n8n before 2.16: apply exits 0, saved without the description, and n8c says so', a.code === 0 && w.description == null && /workflow "Smoke Main" was saved without its description: this n8n refuses workflow descriptions/.test(a.out), a.out);
-    check('…plan keeps listing the description, as the warning says', p2.changes.length === 1 && /\(description\)/.test(p2.changes[0]), p2.changes.join('; ') || 'no change');
-    editJson(meta, (m) => ({ ...m, description: '' }));
+    check('…plan does not list that description again, as the warning says', p2.changes.length === 0, p2.changes.join('; '));
+    editJson(meta, (m) => ({ ...m, description: 'Edited' }));
     const p3 = await plan(P1, [], env);
-    check('…until the files clear it', p3.changes.length === 0, p3.changes.join('; '));
+    check('…and lists an edited one', p3.changes.length === 1 && /\(description\)/.test(p3.changes[0]), p3.changes.join('; ') || 'no change');
+    editJson(meta, (m) => ({ ...m, description: '' }));
     return;
   }
   check('apply exits 0; n8n has exactly the description', a.code === 0 && w.description === 'Live smoke test', a.code ? a.out : JSON.stringify(w.description));

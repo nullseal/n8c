@@ -3,19 +3,22 @@ import { Command } from 'commander';
 import { readFileSync, writeFileSync, realpathSync, existsSync, readdirSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { buildContext } from './context.ts';
+import { buildContext, readConfig, registerConnectionSecrets } from './context.ts';
 import { checksum } from './checksum.ts';
 import { entityByKind } from './entities/index.ts';
 import { listEntity } from './engine/list.ts';
 import { pullEntity, isKindChanged, commitPullGeneration } from './engine/pull.ts';
-import { exportVersion, exportDocs } from './engine/transfer.ts';
+import { exportDocs, planVersion, refForm, writeExport, type ExportPlan, type Kept, type Units } from './engine/transfer.ts';
+import { readTree } from './engine/apply.ts';
+import { assertDatabaseForEnv } from './store/store.ts';
 import { buildSources, unitOverrides } from './engine/build.ts';
 import { createEntity } from './engine/generate.ts';
 import { initProject, initDb } from './engine/init.ts';
 import { verifyBeforeApply, refreshedServerFacts } from './engine/verify.ts';
-import { loadEnv } from './env.ts';
+import { readEnv } from './env.ts';
 import { hash, status as styleStatus, active, dim, info, notice, ok, danger, setStyle } from './style.ts';
 import { setDebug } from './debug.ts';
+import { maskSecrets } from './mask.ts';
 
 const GROUP_TO_KIND: Record<string, string> = { workflow: 'workflows', prompt: 'prompts', 'prompt-content': 'promptContents', credential: 'credentials' };
 const KIND_TO_SINGULAR: Record<string, string> = { workflows: 'workflow', prompts: 'prompt', promptContents: 'prompt-content', credentials: 'credential' };
@@ -79,14 +82,43 @@ export function renderChangedParts(r: { fields?: string[]; nodes?: { name: strin
   return parts.length ? '  (' + parts.join(', ') + ')' : '';
 }
 
-function printPlanSummary(state: { summary: any; resources: any[]; orphans?: any[]; ignored?: any[] }): void {
+// Under a changed workflow, which side each difference comes from: the files, or
+// n8n, each against the version last applied to this environment.
+export function renderPlanSplit(r: { split?: { baseline: true; files: string[]; n8n: string[] } | { baseline: false; changes: string[] } }): string {
+  const s = r.split;
+  if (!s) return '';
+  if ('changes' in s) return dim(`      no version was applied to this environment yet, so n8c cannot tell which side changed: ${s.changes.join(', ')}`);
+  const lines: string[] = [];
+  if (s.files.length) lines.push(dim(`      changes in your files: ${s.files.join(', ')}`));
+  if (s.n8n.length) lines.push(dim(`      changed on n8n: ${s.n8n.join(', ')}`));
+  return lines.join('\n');
+}
+
+// What the files no longer name that n8n keeps: an update merges into what n8n
+// has, so taking it out of the files changes nothing there. Not a change.
+export function renderPlanKept(resources: { kind: string; localId?: string; name: string; kept?: string[] }[]): string {
+  const rows = resources.filter((r) => r.kept?.length);
+  if (!rows.length) return '';
+  const lines = [notice('\n! the files no longer name these, and n8n keeps them on update:')];
+  for (const r of rows) lines.push(dim(`    ${KIND_TO_SINGULAR[r.kind] ?? r.kind}  ${renderResourceId(r)}${r.name}: ${r.kept!.join(', ')}`));
+  lines.push(dim('  give each a value in the files to change it on n8n.'));
+  return lines.join('\n');
+}
+
+// `split`: the plan command's own view — where each difference comes from, and what
+// n8n keeps.
+function printPlanSummary(state: { summary: any; resources: any[]; orphans?: any[]; ignored?: any[] }, opts: { split?: boolean } = {}): void {
   for (const r of state.resources) {
     if (r.action === 'noop') continue;
     const type = KIND_TO_SINGULAR[r.kind] ?? r.kind;
     console.log(`  ${styleStatus(ACTION_STATUS[r.action])} ${ACTION_SIGN[r.action]} ${type}  ${renderResourceId(r)}${r.name}${renderChangedParts(r)}`);
+    const split = opts.split ? renderPlanSplit(r) : '';
+    if (split) console.log(split);
   }
   const s = state.summary;
   console.log(`Plan: ${s.create} to create, ${s.update} to update, ${s.delete} to destroy.`);
+  const kept = opts.split ? renderPlanKept(state.resources) : '';
+  if (kept) console.log(kept);
   // Deleted-locally entities are never destroyed implicitly — say so loudly rather
   // than letting `plan` look like nothing happened.
   const orphansOut = renderPlanOrphans(state.orphans ?? []);
@@ -108,9 +140,10 @@ function printApplied(state: { resources: any[]; applied: { ok: string[]; failed
   }
   for (const f of a.failed) {
     const r = byId.get(f.localId);
-    console.error(`  ${styleStatus('failed')} ✗ ${KIND_TO_SINGULAR[r?.kind] ?? ''} ${r?.name ?? f.localId} — ${f.error}`);
+    console.error(`  ${styleStatus('failed')} ✗ ${KIND_TO_SINGULAR[r?.kind] ?? ''} ${r?.name ?? f.localId} — ${maskSecrets(f.error)}`);
   }
   console.log(`Apply complete: ${a.ok.length} applied, ${a.failed.length} failed.`);
+  if (a.failed.length) process.exitCode = 1;
 }
 
 
@@ -130,6 +163,24 @@ function printSecretWarnings(warnings: string[]): void {
   if (!warnings.length) return;
   console.error(`  ⚠ possible hardcoded secret(s) in exported files (n8c/ is committed — scrub & rotate):`);
   for (const w of warnings) console.error(`    - ${w}`);
+}
+
+// What an export left as it is in the files although it differs, and why.
+function printKept(kept: Kept[], title: string, force: boolean): void {
+  if (!kept.length) return;
+  console.log(notice(`! ${title}`));
+  for (const k of kept) {
+    const why = k.why === undefined ? '' : `kept, because ${k.why}`;
+    console.log(`    ${KIND_TO_SINGULAR[k.kind]}  ${renderResourceId(k)}${k.name}: ${maskSecrets([k.what, why].filter(Boolean).join('; '))}`);
+  }
+  if (!force) console.log(dim('  --force replaces files that differ; it deletes none of these.'));
+}
+
+// The code src/ units put into workflow nodes. One that does not build must block
+// neither a pull nor a rollback of the files: plan reports the build error.
+async function builtUnits(root: string): Promise<Units> {
+  try { return { codeByNode: (await buildSources(dirname(root))).codeByNode }; }
+  catch (e: any) { return { codeByNode: {}, error: String(e.message).split('\n')[0] }; }
 }
 
 // After a restore: the nodes whose restored code a src/<unit> replaces (unitOverrides).
@@ -259,11 +310,13 @@ export function buildProgram(): Command {
     .name('n8c')
     .description('Code-first CLI to version n8n workflows, prompts and credentials in a database')
     .version(pkgVersion())
-    .option('-e, --env <name>', 'environment (overrides config defaultEnv)')
+    .option('-e, --env <name>', 'environment (overrides config defaultEnv); its env file must exist and agree with the shell')
+    .option('--allow-shell-env', 'with -e: shell variables win over the env file, which may be missing (meant for CI)')
     .option('--pipe', 'raw output — no color/style (for piping/parsing)')
     .option('--debug', 'log every n8n API call (secrets redacted) to stderr');
 
   const envOf = () => program.opts().env as string | undefined;
+  const envOpts = () => ({ allowShellEnv: !!program.opts().allowShellEnv });
 
   // Enable color per run unless --pipe (anywhere on the line), a non-TTY
   // stdout, or NO_COLOR. Scanning argv keeps --pipe position-independent.
@@ -286,11 +339,13 @@ export function buildProgram(): Command {
         if (opts.agents) {
           const { renderAgentSection, upsertAgentsMd } = await import('./engine/agent-context.ts');
           let database: string | undefined; let promptContents: boolean | undefined; let root: string | undefined;
-          try {
-            const cfg = JSON.parse(readFileSync(join(cwd, 'n8c.config.json'), 'utf8'));
+          // No config yet renders the generic section; a config that cannot be read is
+          // an error (see readConfig) rather than a section describing the wrong setup.
+          const cfg = readConfig(cwd);
+          if (cfg) {
             // Mirror the runtime default (see context.ts): an absent `database` means sqlite.
             database = cfg.database ?? 'sqlite'; promptContents = database !== 'sqlite'; root = cfg.root;
-          } catch { /* no config yet — render the generic section */ }
+          }
           const file = join(cwd, 'AGENTS.md');
           const existing = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
           writeFileSync(file, upsertAgentsMd(existing, renderAgentSection({ database, promptContents, root: root ?? 'n8c' })));
@@ -298,11 +353,12 @@ export function buildProgram(): Command {
         }
       }
       if (!opts.projectOnly) {
-        let config: any = {};
-        try { config = JSON.parse(readFileSync(join(cwd, 'n8c.config.json'), 'utf8')); } catch {}
+        const config: any = readConfig(cwd) ?? {};
         const database = config.database ?? 'sqlite';
         const env = envOf() ?? config.defaultEnv ?? 'default';
-        const vars = { ...loadEnv(cwd, env), ...process.env };
+        // The same rule as every other command: an explicit -e is strict (see readEnv).
+        const vars = readEnv(cwd, { name: env, explicit: envOf() !== undefined, ...envOpts(), database }).values;
+        registerConnectionSecrets(vars);
         if (database === 'mongodb' && !vars.MONGO_URI) { console.log('DB setup skipped (no MONGO_URI configured yet)'); return; }
         const { createStore } = await import('./store/factory.ts');
         const store = await createStore(database, vars as any, { collectionPrefix: config.collectionPrefix, collections: config.collections, sqlite: config.sqlite });
@@ -321,10 +377,10 @@ export function buildProgram(): Command {
 
   // --- plan: diff desired files vs live n8n/Mongo → write a state file ---
   program.command('plan')
-    .description('diff desired files vs live n8n + Mongo; write .states/n8c.state.<env>.json')
-    .option('--destroy', 'include deletes for workflows on the server but absent from files')
+    .description('diff the files against the environment\'s live n8n and database; write .states/n8c.state.<env>.json (a plan belongs to one environment)')
+    .option('--destroy', 'include deletes for what has no file (workflows on n8n, credentials, prompts); read the plan before applying it')
     .action(async (opts) => {
-      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
         const { computePlan, writeState } = await import('./engine/state.ts');
         // Transient only — never written to State/disk (Fix 1: the message can carry
@@ -334,12 +390,12 @@ export function buildProgram(): Command {
           destroy: !!opts.destroy, version: pkgVersion(),
           onCredentialsListError: (message) => { listError = message; },
         });
-        printPlanSummary(state);
+        printPlanSummary(state, { split: true });
         if (!state.serverListed && ctx.n8n) {
           if (listError) {
             console.log(danger('! could not list credentials on n8n — this plan compared files against the local DB only'));
             console.log(dim('  an expired API key or missing permission will do this; credential drift on n8n is NOT reflected above'));
-            console.log(dim(`  n8n said: ${listError}`));
+            console.log(dim(`  n8n said: ${maskSecrets(listError)}`));
           } else {
             // Listing succeeded (so the diff above IS accurate) but the follow-up
             // baseline snapshot failed — a different, narrower degradation. Saying
@@ -354,21 +410,23 @@ export function buildProgram(): Command {
 
   // --- apply: execute the saved plan (push then commit, per resource) ---
   program.command('apply')
-    .description('execute the saved plan from `n8c plan` (push to n8n, then commit the DB)')
+    .description('execute the saved plan from `n8c plan` (push to n8n, then commit the DB); one that stopped is continued by running it again')
     .option('--force', 'compute a fresh plan and apply it in one step (no saved plan needed, like `terraform apply`)')
     .option('--destroy', 'with --force: include workflow deletes for server-only workflows: archived (deleted permanently on n8n before 2.15, which has no archive endpoint)')
     .option('-m, --message <msg>', 'note recorded on the release (shown in `n8c list`)')
     .option('--no-verify', 're-check nothing on n8n before applying (not recommended)')
     .action(async (opts) => {
-      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
-        const { computePlan, readState, desiredBundleChecksum, writeState } = await import('./engine/state.ts');
+        const { computePlan, readState, desiredBundleChecksum, planMisfit, writeState } = await import('./engine/state.ts');
         const { applyFromState } = await import('./engine/apply-state.ts');
         let state;
         if (opts.force) {
           state = await computePlan(store, root, ctx, { destroy: !!opts.destroy, version: pkgVersion() });
         } else {
           state = readState(process.cwd(), ctx.env);
+          const misfit = planMisfit(state, ctx);
+          if (misfit) throw new Error(misfit);
           if (await desiredBundleChecksum(root, ctx) !== state.desiredChecksum) throw new Error('files changed since plan; re-run `n8c plan` (or `n8c apply --force`)');
         }
         printPlanSummary(state); // show what will be applied (with ids) — for a saved plan too, not only --force
@@ -387,7 +445,7 @@ export function buildProgram(): Command {
           // read, so a store failure on either surfaces as 'stop' here, not a crash.
           const outcome = await verifyBeforeApply(ctx, state);
           if (outcome.decision === 'stop') {
-            console.error(danger(`! cannot verify n8n state: ${outcome.error}`));
+            console.error(danger(`! cannot verify n8n state: ${maskSecrets(String(outcome.error))}`));
             console.error(dim('  re-run with --no-verify to apply without checking'));
             process.exitCode = 1; return;
           }
@@ -407,20 +465,15 @@ export function buildProgram(): Command {
         }
 
         writeState(process.cwd(), ctx.env, state);
-        const done = await applyFromState(store, root, ctx, state, { message: opts.message });
+        const done = await applyFromState(store, root, ctx, state, {
+          message: opts.message, onProgress: (s) => { writeState(process.cwd(), ctx.env, s); },
+        });
         // Refresh the baseline to "now" before persisting — otherwise a retry after a
-        // partial failure would compare against pre-apply facts and see this apply's
-        // OWN successful writes as drift (fail open on a false positive it caused).
-        // If the refresh itself fails, serverListed must fall to false alongside it
-        // (Fix 1) — otherwise the NEXT apply sees "no facts, but listed=true" and
-        // fails open on the very state this refresh was meant to protect.
-        const facts = await refreshedServerFacts(ctx);
-        done.serverFacts = facts;
-        done.serverListed = facts !== undefined && done.serverListed;
-        if (facts === undefined) console.log(notice('! could not refresh the post-apply baseline — the next apply will ask for a fresh `n8c plan`'));
+        // partial failure could see this apply's OWN writes as drift. When n8n cannot be
+        // read, what it answered to each write, which the state already has, has to do.
+        done.serverFacts = await refreshedServerFacts(ctx) ?? done.serverFacts;
         writeState(process.cwd(), ctx.env, done);
         printApplied(done);
-        if (done.applied!.failed.length) process.exitCode = 1;
       } finally { await store.close(); }
     });
 
@@ -431,7 +484,7 @@ export function buildProgram(): Command {
     .description('list generation versions (releases), newest first')
     .option('--full', 'show untruncated messages')
     .action(async (opts) => {
-      const { ctx, store } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { ctx, store } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
         for (const gen of groupByGeneration(await readGenerations(store, ctx))) console.log(renderGeneration(gen, !!opts.full));
       } finally { await store.close(); }
@@ -439,17 +492,24 @@ export function buildProgram(): Command {
 
   // --- pull: n8n + Mongo → DB, then write the pulled version to files ---
   program.command('pull')
-    .description('pull all entities from the active env and write them to files (use --no-export to skip files)')
+    .description('pull all entities from the environment into the database; the default environment also writes the files (--no-export skips that), any other one writes none')
     .option('--no-export', 'pull into the DB only; do not write files')
     .option('-y, --yes', 'skip the overwrite confirmation (for non-interactive use)')
+    .option('--force', 'also write files that pull leaves alone and reports: all of them from an environment that is not the default one, and those that read env or vars or that the overlay changes')
     .option('-m, --message <msg>')
     .action(async (opts) => {
-      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
+        const form = refForm(ctx, readConfig(process.cwd()));
+        await readTree(root, ctx, {}, []); // an overlay or ID list that cannot be read stops it here
+        await assertDatabaseForEnv(store, ctx.env);
+        // Every environment shares the files: from another one, none is written
+        // without --force, and there is nothing to confirm.
+        const writes = opts.export !== false && (ctx.isDefaultEnv !== false || !!opts.force);
         // pull rewrites files under the n8c root to mirror n8n's current state —
         // it OVERWRITES and PRUNES entity dirs, so any un-pulled local edits are
         // lost. Confirm first (unless --no-export, --yes, or the root is empty).
-        if (opts.export !== false && !opts.yes && dirHasEntities(root)) {
+        if (writes && !opts.yes && dirHasEntities(root)) {
           if (!process.stdin.isTTY) throw new Error('pull overwrites files under the n8c root (local edits are lost). Re-run with -y/--yes to confirm in a non-interactive shell.');
           const { createInterface } = await import('node:readline/promises');
           const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -467,9 +527,9 @@ export function buildProgram(): Command {
           let result;
           if (kind === 'prompts') {
             const { pullPromptsFromNodes } = await import('./engine/pull-prompts.ts');
-            result = await pullPromptsFromNodes(store, ctx);
+            result = await pullPromptsFromNodes(store, root, ctx, form);
           } else {
-            result = await pullEntity(store, desc, root, ctx);
+            result = await pullEntity(store, desc, root, ctx, form);
           }
           pulled.push({ g, kind, desc, result });
         }
@@ -507,19 +567,25 @@ export function buildProgram(): Command {
         // pulled — no re-read of a stored version). A per-kind failure is reported
         // but never aborts the whole pull (other kinds still export).
         if (opts.export !== false) {
-          // regenerate types first — the exported files `import type` from it
-          try { await writeTypesFile(store, ctx, root); console.log('  ' + info('↳ types regenerated')); }
-          catch (e: any) { console.error('  ' + `⚠ types skipped: ${String(e?.message ?? e)}`); }
+          if (writes) {
+            // regenerate types first — the exported files `import type` from it
+            try { await writeTypesFile(store, ctx, root); console.log('  ' + info('↳ types regenerated')); }
+            catch (e: any) { console.error('  ' + `⚠ types skipped: ${maskSecrets(String(e?.message ?? e))}`); }
+          } else console.log('  ' + info(`↳ no file was changed: "${ctx.env}" is not the default environment, and every environment shares the files (--force writes them)`));
+          const units = await builtUnits(root);
+          const kept: Kept[] = [];
           for (const p of pulled) {
-            if (!p.result.docs.length) continue;
+            if (!p.result.count) continue; // n8n has none: the folders stay as they are
             try {
-              const warns = await exportDocs(p.desc, root, p.result.docs, ctx);
-              console.log('  ' + info(`↳ exported ${p.g} to files`));
-              printSecretWarnings(warns);
+              const done = await exportDocs(p.desc, root, p.result.docs, ctx, { form, units, force: !!opts.force, idList: p.kind === 'workflows' });
+              if (writes) console.log('  ' + info(`↳ exported ${p.g} to files`));
+              printSecretWarnings(done.warnings);
+              kept.push(...done.kept);
             } catch (e: any) {
-              console.error('  ' + `⚠ export skipped for ${p.g}: ${String(e?.message ?? e)}`);
+              console.error('  ' + `⚠ export skipped for ${p.g}: ${maskSecrets(String(e?.message ?? e))}`);
             }
           }
+          printKept(kept, writes ? 'left as they are in the files:' : `the files and "${ctx.env}" differ:`, !!opts.force);
         }
       } finally { await store.close(); }
     });
@@ -528,7 +594,7 @@ export function buildProgram(): Command {
   program.command('types')
     .description('generate n8c/n8c.types.ts — credential field types (from n8n) + entity shapes')
     .action(async () => {
-      const { ctx, store, root } = await buildContext(process.cwd(), 'credentials', envOf());
+      const { ctx, store, root } = await buildContext(process.cwd(), 'credentials', envOf(), envOpts());
       try { console.log(`types written → ${await writeTypesFile(store, ctx, root)}`); }
       finally { await store.close(); }
     });
@@ -540,7 +606,7 @@ export function buildProgram(): Command {
     .description('dump all n8c collections (records + indexes) to a backup file')
     .option('-o, --out <file>', 'output file', 'db.n8c-backup')
     .action(async (opts) => {
-      const { store } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { store } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
         const { dumpBackup } = await import('./engine/backup.ts');
         const file = await dumpBackup(store.backupDb(), pkgVersion());
@@ -552,7 +618,7 @@ export function buildProgram(): Command {
   db.command('import [file]')
     .description('recreate collections + import records from a backup file (drops existing n8c collections)')
     .action(async (fileArg?: string) => {
-      const { store } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { store } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
         const { restoreBackup } = await import('./engine/backup.ts');
         const data = JSON.parse(readFileSync(fileArg ?? 'db.n8c-backup', 'utf8'));
@@ -584,35 +650,56 @@ export function buildProgram(): Command {
 
   // --- restore: roll the whole instance back to a generation version ---
   program.command('restore <generation>')
-    .description('roll every kind back to a generation version (rollback); then `plan`/`apply`, or --apply now')
+    .description('roll every kind back to a generation version (rollback); then `plan`/`apply`, or --apply now; writes no file outside the default environment without --force')
     .option('--apply', 'materialize → plan → apply in one shot (incident rollback)')
+    .option('--force', 'also write files that restore leaves alone and reports: all of them from an environment that is not the default one, and those that read env or vars or that the overlay changes')
     .action(async (ref: string, opts) => {
-      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
         // An apply writes ALL kinds under one shared generation, so resolving the
         // ref (short hash or full versionId) gives one versionId to restore across
         // every kind that generation covers.
         const perKind = await readGenerations(store, ctx);
         const vid = resolveGenerationRef(groupByGeneration(perKind), ref);
+        // Every environment shares the files, so from another one none is written
+        // without --force; what --apply deployed then would not be the release.
+        const writes = ctx.isDefaultEnv !== false || !!opts.force;
+        if (opts.apply && !writes) throw new Error(`restore --apply deploys the files it restored, and from "${ctx.env}", which is not the default environment, restore writes no file without --force — add --force`);
+        // Every kind is worked out before the first file changes, and all are written
+        // in one go: a rollback that stops halfway would leave no release at all.
+        const units = await builtUnits(root);
+        const opt = { form: refForm(ctx, readConfig(process.cwd())), units, force: !!opts.force };
+        const plans: ExportPlan[] = [];
         for (const { kind, versions } of perKind) {
           if (!versions.some((v: any) => v.versionId === vid)) continue; // not part of this generation
-          printSecretWarnings(await exportVersion(store, entityByKind[kind], root, vid, ctx));
-          console.log(`restored ${KIND_TO_SINGULAR[kind] ?? kind} → files.`);
-          if (kind === 'workflows') {
-            // A unit that does not build must not block a rollback of the files: plan
-            // reports the build error, and until it builds there is nothing to compare.
-            const units = await buildSources(dirname(root)).catch(() => undefined);
-            if (units) printUnitOverrides(unitOverrides(await store.getVersion(kind, vid), units.codeByNode));
-          }
+          plans.push(await planVersion(store, entityByKind[kind], root, vid, ctx, opt));
         }
-        console.log(`generation ${hash(ref)} (${vid}) restored.`);
+        writeExport(root, plans);
+        const kept = plans.flatMap((p) => p.kept);
+        if (!writes) {
+          console.log(notice(`! nothing was restored: "${ctx.env}" is not the default environment, and every environment shares the files — --force writes them`));
+          printKept(kept, 'the files and the release differ:', false);
+          return;
+        }
+        for (const p of plans) {
+          printSecretWarnings(p.warnings);
+          console.log(`restored ${KIND_TO_SINGULAR[p.kind]} → files.`);
+          if (p.kind !== 'workflows') continue;
+          const restored = (await store.getVersion(p.kind, vid)).filter((d) => p.holds.includes(d.localId));
+          printUnitOverrides(unitOverrides(restored, units.codeByNode));
+        }
+        printKept(kept, 'not restored:', !!opts.force);
+        console.log(`generation ${hash(ref)} (${vid}) restored${kept.length ? ', except what is listed above' : ''}.`);
         if (!opts.apply) { console.log('Run `n8c plan` to preview, `n8c apply` to deploy.'); return; }
         const { computePlan, writeState } = await import('./engine/state.ts');
         const { applyFromState } = await import('./engine/apply-state.ts');
         const state = await computePlan(store, root, ctx, { destroy: false, version: pkgVersion() });
         printPlanSummary(state);
         writeState(process.cwd(), ctx.env, state);
-        const done = await applyFromState(store, root, ctx, state, { message: `restore ${ref}` });
+        // Saved as it goes, as by apply: a create whose answer is lost is looked up next time.
+        const done = await applyFromState(store, root, ctx, state, {
+          message: `restore ${ref}`, onProgress: (s) => { writeState(process.cwd(), ctx.env, s); },
+        });
         // Same reasoning as `apply`: persist a post-apply baseline, not the pre-apply one.
         const facts = await refreshedServerFacts(ctx);
         done.serverFacts = facts;
@@ -623,11 +710,48 @@ export function buildProgram(): Command {
       } finally { await store.close(); }
     });
 
+  // --- refs: how the files name other workflows ---
+  const refs = program.command('refs').description('workflow references in the files');
+  refs.action(() => refs.help());
+  refs.command('convert')
+    .description('replace raw n8n workflow IDs in the files with {{n8c:workflow:<localId>}}, then set workflowRefs to "token"; asks no n8n')
+    .option('--dry-run', 'change nothing; print what would change in each file')
+    .action(async (opts) => {
+      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
+      try {
+        const { convertRefs, withTokenRefs } = await import('./engine/refs-convert.ts');
+        refForm(ctx, readConfig(process.cwd())); // a workflowRefs that is neither value is an error here too
+        const r = await convertRefs(root, ctx, { dryRun: !!opts.dryRun });
+        const section = (title: string, lines: string[]) => { if (lines.length) console.log([notice(`! ${title}:`), ...lines.map((l) => `    ${maskSecrets(l)}`)].join('\n')); };
+        const n = r.files.length;
+        console.log(n ? ok(`${opts.dryRun ? 'would convert' : 'converted'} ${n} file${n > 1 ? 's' : ''}:`) : 'no ID to convert.');
+        for (const f of r.files) {
+          console.log(`    ${f.file}: ${f.edits.length} ID${f.edits.length > 1 ? 's' : ''}`);
+          if (opts.dryRun) for (const e of f.edits) console.log(dim(`        line ${e.line}: ${e.from} → ${e.to}`));
+        }
+        section('put back as it was', r.putBack);
+        section('not converted, because the files cannot be evaluated', r.unread);
+        section('raw IDs that are left: write the token there by hand', r.left);
+        section('IDs that match no workflow here, left as they are', r.unknown);
+        if (opts.dryRun) { console.log('nothing was changed. A real run also checks that each file still gives the same, and puts back one that does not.'); return; }
+        if (r.putBack.length) process.exitCode = 1;
+        if (r.putBack.length || r.unread.length) {
+          console.log(notice('workflowRefs was not changed: fix the files above and run this again, or set it to "token" in n8c.config.json yourself.'));
+          return;
+        }
+        const file = join(process.cwd(), 'n8c.config.json');
+        const before = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
+        const after = withTokenRefs(before);
+        if (after !== before) writeFileSync(file, after);
+        console.log(ok('n8c.config.json: workflowRefs is now "token"'));
+      } finally { await store.close(); }
+    });
+
   // --- drop: delete one or more versions from history ---
   program.command('drop <generations...>')
     .description('delete generation versions from history (each drops across every kind); live docs untouched')
     .action(async (refs: string[]) => {
-      const { ctx, store } = await buildContext(process.cwd(), 'workflows', envOf());
+      const { ctx, store } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
         // Resolve each ref (short hash or full versionId) to a generation, then
         // delete it across every kind it covers.
@@ -688,5 +812,6 @@ if (isEntryPoint()) {
   // so they're accepted after any subcommand (the preAction hook reads process.argv).
   const argv = process.argv.filter((a) => a !== '--pipe' && a !== '--debug');
   if (argv.slice(2).length === 0) { program.outputHelp(); process.exit(0); } // no command → help
-  program.parseAsync(argv).catch((e) => { console.error(e.message); process.exit(1); });
+  // Last line of defence: whatever escaped, no registered secret reaches the terminal.
+  program.parseAsync(argv).catch((e) => { console.error(maskSecrets(String(e?.message ?? e))); process.exit(1); });
 }

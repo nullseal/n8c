@@ -340,8 +340,8 @@ test('n8n 2.0-2.15: apply deploys a workflow without its description and says so
   await runCli(['apply']);
   assert.match(cap.text(), /Apply complete: 1 applied, 0 failed\./);
   assert.match(cap.errText(), /workflow "Greeter" was saved without its description: this n8n refuses workflow descriptions/);
-  const posts = fake.calls.filter((c) => c.method === 'POST' && c.url === '/api/v1/workflows');
-  assert.deepEqual(posts.map((c) => c.body.description), ['says hi\n[n8c-managed]', undefined]);
+  const sent = (method: string) => fake.calls.filter((c) => c.method === method && c.url.startsWith('/api/v1/workflows')).map((c) => c.body.description);
+  assert.deepEqual([sent('POST'), sent('PUT')], [[undefined], ['says hi\n[n8c-managed]', undefined]]);
 });
 
 test('apply pushes the plan and prints applied', async (t) => {
@@ -442,7 +442,7 @@ test('apply on a plan that predates state verification proceeds with a notice', 
   assert.match(cap.text(), /Apply complete: 1 applied, 0 failed\./);
 });
 
-test('apply warns when the post-apply baseline cannot be refreshed', async (t) => {
+test('apply keeps the baseline it recorded itself when n8n cannot be read again afterwards', async (t) => {
   const { fake, cap } = await seedPulled(t);
   renameWf('Local Edit');
   await runCli(['plan']);
@@ -450,11 +450,85 @@ test('apply warns when the post-apply baseline cannot be refreshed', async (t) =
   fake.fail.push((c, calls) => c.method === 'GET' && c.url.startsWith('/api/v1/workflows') && calls.some((x) => x.method === 'PUT'));
   cap.out.length = 0;
   await runCli(['apply']);
-  assert.match(cap.text(), /could not refresh the post-apply baseline/);
+  assert.match(cap.text(), /Apply complete: 1 applied, 0 failed\./);
   const dir = join(cwd, '.states');
   const st = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0]), 'utf8'));
-  assert.equal(st.serverListed, false, 'state records that no baseline exists');
-  assert.equal(st.serverFacts, undefined);
+  assert.deepEqual(st.serverFacts.workflows, { W1: '2027-01-01T00:00:01Z|false' }, 'what n8n answered to this apply stays the baseline');
+});
+
+function editState(change: (st: any) => void): any {
+  const dir = join(cwd, '.states');
+  const file = join(dir, readdirSync(dir)[0]);
+  const st = JSON.parse(readFileSync(file, 'utf8'));
+  change(st);
+  writeFileSync(file, JSON.stringify(st));
+  return st;
+}
+
+test('apply refuses a saved plan made for another environment, n8n or database, or by an older n8c, and sends nothing', async (t) => {
+  const { fake } = await seedPulled(t);
+  renameWf('Local Edit');
+  for (const [change, says] of [
+    [(st: any) => { delete st.target; }, /saved by an older n8c and does not say which n8n and database it was made for — run `n8c plan` again/],
+    [(st: any) => { st.target.env = 'staging'; }, /made for environment "staging", not "default"/],
+    [(st: any) => { st.target.n8nHost = 'other.example.com'; }, /made against n8n at other\.example\.com, and N8N_BASE now names 127\.0\.0\.1:\d+/],
+    [(st: any) => { st.target.databaseId = 'another'; }, /made with another database/],
+  ] as const) {
+    await runCli(['plan']);
+    editState(change);
+    fake.calls.length = 0;
+    await assert.rejects(runCli(['apply', '--no-verify']), says);
+    assert.deepEqual(fake.calls, [], 'n8n is not even asked');
+  }
+});
+
+test('apply keeps the state file up to date, goes on with what failed, and refuses the plan once it is done', async (t) => {
+  const { fake, cap } = await seedPulled(t);
+  renameWf('Local Edit');
+  await runCli(['plan']);
+  let during: any;
+  fake.fail.push((c) => {
+    if (c.method !== 'PUT') return false;
+    during = editState(() => {});
+    return true;
+  });
+  await runCli(['apply']);
+  assert.ok(during.resources.find((r: any) => r.kind === 'workflows').startedAt, 'the state file says a call is out before it is made');
+  assert.equal(process.exitCode, 1);
+  process.exitCode = undefined;
+  fake.fail.length = 0;
+  cap.out.length = 0;
+  await runCli(['apply']);
+  assert.match(cap.text(), /Apply complete: 1 applied, 0 failed\./);
+  assert.equal(process.exitCode, undefined);
+  fake.calls.length = 0;
+  await assert.rejects(runCli(['apply']), /this plan was already applied completely \([^)]+\) — run `n8c plan` again/);
+  assert.deepEqual(fake.calls, []);
+});
+
+// Running `apply --force` again is what its users do after a failure.
+test('apply --force after a create whose answer was lost uses what n8n made, and creates nothing twice', async (t) => {
+  const fake = await withFake({ workflows: [] });
+  const cap = capture(t);
+  await runCli(['init']);
+  const dir = join(cwd, 'n8c', 'workflows', 'greeter');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'metadata.json'), JSON.stringify({ name: 'Greeter' }));
+  writeFileSync(join(dir, 'apply.ts'), `export default ${JSON.stringify({ name: 'Greeter', nodes: WF('', '').nodes, connections: {} })};\n`);
+  let down = false;
+  // n8n makes the workflow, then is gone: no answer, and no list either.
+  fake.fail.push((c) => {
+    if (c.method === 'POST' && c.url === '/api/v1/workflows') { fake.workflows.push({ ...WF('LOST', 'Greeter'), nodes: [] }); down = true; }
+    return down;
+  });
+  await runCli(['apply', '--force']);
+  assert.match(cap.errText(), /workflow Greeter — .*500/);
+  fake.fail.length = 0;
+  cap.out.length = 0;
+  await runCli(['apply', '--force']);
+  assert.match(cap.text(), /Apply complete: 1 applied, 0 failed\./);
+  assert.equal(fake.calls.filter((c) => c.method === 'POST' && c.url === '/api/v1/workflows').length, 1);
+  assert.deepEqual(fake.workflows.map((w) => w.id), ['LOST']);
 });
 
 // ---------------------------------------------------------------- pull
@@ -869,6 +943,15 @@ test('restore --apply rolls back and deploys in one shot', async (t) => {
   assert.equal(JSON.parse(readFileSync(wfMetaPath(), 'utf8')).name, 'Main');
 });
 
+test('restore --apply sets exit code 1 when a row fails', async (t) => {
+  const { fake, cap, first } = await twoGenerations(t);
+  fake.fail.push('PUT /api/v1/workflows/W1');
+  cap.out.length = 0;
+  await runCli(['restore', first, '--apply']);
+  assert.match(cap.text(), /Apply complete: 0 applied, 1 failed\./);
+  assert.equal(process.exitCode, 1);
+});
+
 // restore rolls back n8c/, not src/: a node a src/<unit> feeds gets the unit's
 // current code from plan/apply, whatever the restored generation held.
 test('restore names the restored nodes whose code a src/<unit> replaces', async (t) => {
@@ -1065,13 +1148,11 @@ test('the program version falls back to 0.0.0 when package.json cannot be read',
 });
 
 // ---- init --agents without a usable config
-test('init --agents renders the generic section when the config is unreadable', async (t) => {
+test('init --agents stops on a config that is not valid JSON, instead of rendering the generic section', async (t) => {
   writeFileSync(join(cwd, 'n8c.config.json'), '{ not json');
-  const cap = capture(t);
-  await runCli(['init', '--agents', '--project-only']);
-  assert.match(cap.text(), /AGENTS\.md created/);
-  const md = readFileSync(join(cwd, 'AGENTS.md'), 'utf8');
-  assert.match(md, /n8c\//, 'default root rendered');
+  capture(t);
+  await assert.rejects(runCli(['init', '--agents', '--project-only']), /n8c\.config\.json is not valid JSON \(line 1 column 3\)/);
+  assert.ok(!existsSync(join(cwd, 'AGENTS.md')), 'no section rendered from a config it could not read');
 });
 
 test('init --agents treats a config without `database` as sqlite', async (t) => {

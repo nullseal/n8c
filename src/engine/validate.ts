@@ -1,8 +1,8 @@
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import type { Store } from '../store/store.ts';
 import type { EntityContext } from '../entities/types.ts';
-import { listEntityIds, readEntity, entityDir } from '../layout.ts';
+import { listEntityIds } from '../layout.ts';
+import { checkOverlay, checkTriggers, nodesOf, type OverlayTree } from '../overlay.ts';
+import { readTree, activeKinds, KINDS, type Tree } from './apply.ts';
 
 // Collect every `.node` reference inside a connections subtree.
 function collectTargets(conn: unknown, out: string[]): void {
@@ -14,26 +14,51 @@ function collectTargets(conn: unknown, out: string[]): void {
   }
 }
 
-// validateAll returns a list of human-readable problems (empty = OK).
-export async function validateAll(root: string, ctx: EntityContext, _store: Store): Promise<string[]> {
+// The overlay's own problems: patches that point at nothing, and the triggers
+// rules. Checked after the overlay has been applied to every body, so `replaced`
+// is complete and a rule sees the body n8n would get.
+function overlayProblems(root: string, ctx: EntityContext, tree: Tree): string[] {
+  const overlay = tree.overlay;
+  if (!overlay) return [];
+  const deployed = Object.values(tree.entries).flat();
+  const ids: Record<string, string[]> = {};
+  for (const kind of KINDS) ids[kind] = listEntityIds(root, kind);
+  const workflows = tree.entries.workflows ?? [];
+  const check: OverlayTree = {
+    env: ctx.env,
+    ids,
+    nodes: Object.fromEntries(workflows.map((e) => [e.localId, nodesOf(e.raw)])),
+    credentialType: Object.fromEntries((tree.entries.credentials ?? []).map((e) => [e.localId, (e.raw as any)?.type])),
+    replaced: [...new Set([...deployed, ...deployed.flatMap((e) => e.prompts)].flatMap((e) => e.replaced))],
+  };
+  return [
+    ...checkOverlay(overlay, check),
+    ...checkTriggers(overlay, check, Object.fromEntries(workflows.map((e) => [e.localId, e.body]))),
+  ];
+}
+
+// validateAll returns a list of human-readable problems (empty = OK). `tree`:
+// the files as already read for this run (every active kind), so they are not
+// evaluated again.
+export async function validateAll(root: string, ctx: EntityContext, _store: Store, tree?: Tree): Promise<string[]> {
+  const t = tree ?? await readTree(root, ctx, {}, activeKinds(ctx));
   const problems: string[] = [];
   const credDefs = await ctx.getDefinitions('credentials');
   // A node credential ref is OK if it is EITHER already deployed (in credDefs)
   // OR a local credential entity exists — the global apply deploys credentials
-  // first, so a local entity will have a mapping by the time workflows push.
-  const localCreds = new Set(listEntityIds(root, 'credentials'));
+  // first, so a local entity will have a mapping by the time workflows push. An
+  // excluded one is not deployed here, so it does not count.
+  const localCreds = new Set((t.entries.credentials ?? []).map((e) => e.localId));
   const promptKeys = new Set<string>();
 
   // (2a) top-level prompts contribute keys
-  for (const id of listEntityIds(root, 'prompts')) {
-    const { body, metadata } = await readEntity(root, 'prompts', id);
+  for (const { localId: id, body, metadata } of t.entries.prompts ?? []) {
     const key = (body as any)?.key ?? metadata.key ?? id;
     if (promptKeys.has(key)) problems.push(`duplicate prompt key ${key}`);
     else promptKeys.add(key);
   }
 
-  for (const wid of listEntityIds(root, 'workflows')) {
-    const { body, prompts, metadata } = await readEntity(root, 'workflows', wid);
+  for (const { localId: wid, raw, body, prompts, metadata } of t.entries.workflows ?? []) {
     const nodes: any[] = (body as any).nodes ?? [];
     const wfName = metadata.name ?? wid;
 
@@ -43,7 +68,8 @@ export async function validateAll(root: string, ctx: EntityContext, _store: Stor
     // name (read from metadata) while n8n keeps the old one (from the body). Refuse
     // the plan instead. Exploded workflows build the body FROM metadata, so their two
     // names cannot disagree and this never fires.
-    const bodyName = (body as any)?.name;
+    // The files' own name, before the overlay: a replace may change the name sent.
+    const bodyName = (raw as any)?.name;
     if (bodyName !== undefined && metadata.name !== undefined && bodyName !== metadata.name) {
       problems.push(`workflow ${wid}: name mismatch — metadata.json says "${metadata.name}" but apply.ts returns "${bodyName}". ` +
         `n8n is given the apply.ts name; rename in both files so the plan and the deploy agree.`);
@@ -88,9 +114,7 @@ export async function validateAll(root: string, ctx: EntityContext, _store: Stor
   // JSON drops it, so the secret would silently become `{}` — and pushing that can
   // WIPE the real secret in n8n. Fail loudly instead.
   let needsKey = false;
-  for (const cid of listEntityIds(root, 'credentials')) {
-    if (!existsSync(join(entityDir(root, 'credentials', cid), 'apply.ts'))) continue;
-    const { body, metadata } = await readEntity(root, 'credentials', cid);
+  for (const { localId: cid, body, metadata } of t.entries.credentials ?? []) {
     const data = (body as any)?.data;
     if (data === undefined) continue;
     needsKey = true;
@@ -107,5 +131,6 @@ export async function validateAll(root: string, ctx: EntityContext, _store: Stor
     problems.push('N8C_CREDENTIAL_ENCRYPTION_KEY required to encrypt credential data');
   }
 
+  problems.push(...overlayProblems(root, ctx, t));
   return problems;
 }

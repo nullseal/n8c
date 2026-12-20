@@ -183,6 +183,7 @@
     <nav class="nav-links">
       <a href="#why">Why</a>
       <a href="#quickstart">Quickstart</a>
+      <a href="#environments">Environments</a>
       <a href="#backends">Backends</a>
       <a href="#concepts">Concepts</a>
       <a href="#commands">Commands</a>
@@ -236,7 +237,7 @@
       <div class="card">
         <div class="ic">🧭</div>
         <h3>Staging → prod, same files</h3>
-        <p>Entities use env-neutral IDs and n8c <b>auto-maps</b> each environment's real n8n and credential IDs. Build on staging, then <code>n8c -e prod apply</code> the exact same files — no hand-editing IDs.</p>
+        <p>Entities use env-neutral IDs and n8c <b>maps</b> each environment's real n8n and credential IDs. Build on staging, then <code>n8c -e prod apply</code> the exact same files. What differs in production — an address, a time zone, a token, a workflow that exists only there — lives in an env file and a small overlay file, not in a copy of the tree. <a href="#environments">More below.</a></p>
       </div>
       <div class="card">
         <div class="ic">📐</div>
@@ -276,8 +277,8 @@
 
     <div class="codeblock" style="margin-bottom:44px">
       <button class="copy-btn">Copy</button>
-      <pre><code>npm install -g n8c
-# …or run without installing:  npx n8c --help</code></pre>
+      <pre><code>npm install -g @nullseal/n8c
+# …or run without installing:  npx @nullseal/n8c --help</code></pre>
     </div>
 
     <div class="steps">
@@ -334,8 +335,38 @@ n8c apply</code></pre></div>
 
     <div class="callout">
       <span class="ci">💡</span>
-      <p><b>Promote the same files to production.</b> Run <code>n8c -e prod pull</code> once on prod's fresh DB to build its credential mapping, then <code>n8c -e prod plan</code> and <code>n8c -e prod apply</code>. The env-neutral local IDs resolve to prod's real n8n IDs at push time.</p>
+      <p><b>Promote the same files to production.</b> Give production its own <code>.env.prod</code> (with its own database), then run <code>n8c -e prod plan</code> and <code>n8c -e prod apply</code>. The env-neutral local IDs resolve to prod's real n8n IDs at push time. <a href="#environments">Several environments</a> explains the rest.</p>
     </div>
+  </div>
+</section>
+
+<section id="environments">
+  <div class="wrap">
+    <div class="eyebrow">Several environments</div>
+    <h2>One tree of files, several n8n instances</h2>
+    <p class="sub">Each environment has its own n8n, its own database and its own n8n IDs. <code>n8c -e prod plan</code> and <code>n8c -e prod apply</code> read the same files as <code>n8c plan</code> and <code>n8c apply</code>.</p>
+    <div class="cols">
+      <div class="card">
+        <h3 style="margin-bottom:14px">What differs, and where</h3>
+        <ul class="clean">
+          <li><b>An env file per environment</b> — <code>.env</code> and <code>.env.prod</code>. With <code>-e</code> it is the only source: a stale shell variable can't reach production. <code>--allow-shell-env</code> is for CI.</li>
+          <li><b>One database per environment</b> — n8n reads prompt contents from it, and live docs and history belong to one environment.</li>
+          <li><b>Variables in files</b> — a file may export a function called with <code>{ env, vars }</code>; <code>vars.require('TOKEN')</code> reads this environment's value.</li>
+          <li><b>An overlay</b> — <code>n8c.overlay.prod.ts</code> excludes workflows, switches them on or off, patches settings and nodes, replaces text and <code>forbid</code>s text that must never reach prod.</li>
+          <li><b>Public entry points</b> — with <code>triggers</code> in the overlay every webhook, form, chat and MCP trigger must be listed as <code>signIn</code>, <code>inactive</code> or <code>open</code>.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3 style="margin-bottom:14px">What n8c does for you</h3>
+        <ul class="clean">
+          <li><b>Workflow calls follow the environment</b> — write <code>{{n8c:workflow:&lt;localId&gt;}}</code>; <code>n8c refs convert</code> turns raw n8n IDs into tokens.</li>
+          <li><b>An apply you can resume</b> — it saves its progress after every step, creates called workflows first, and never makes one twice: run it again.</li>
+          <li><b>Pull stays careful</b> — outside the default environment it writes no shared file; files that already match n8n, or that read <code>env</code> or <code>vars</code>, are left alone.</li>
+          <li><b>A plan belongs to one environment</b> — apply refuses a plan made for another environment, n8n or database.</li>
+        </ul>
+      </div>
+    </div>
+    <p style="color:var(--text-dim); font-size:0.92rem; margin-top:18px">What n8c can't see (an ID built by an expression, agent and data table IDs) and the known limits of 0.6.0 are in the <a href="https://github.com/nullseal/n8c#deploy-to-several-environments" target="_blank" rel="noopener">README</a>.</p>
   </div>
 </section>
 
@@ -404,8 +435,10 @@ MONGO_DB=n8c</code></pre></div>
 │   └── apply.ts        # returns the workflow body
 ├── prompts/&lt;localId&gt;/
 ├── prompt-contents/&lt;localId&gt;/
-└── credentials/&lt;localId&gt;/</code></pre></div>
-        <p style="color:var(--text-dim); font-size:0.92rem; margin-top:14px"><code>apply.ts</code> default-exports the entity body. Workflows export as readable code — each node a named object, connections inline. Local IDs are env-neutral UUIDs, never the n8n ID.</p>
+├── credentials/&lt;localId&gt;/
+└── workflow-ids.json   # default environment's n8n IDs → localIds
+n8c.overlay.&lt;env&gt;.ts    # optional: what differs in one environment</code></pre></div>
+        <p style="color:var(--text-dim); font-size:0.92rem; margin-top:14px"><code>apply.ts</code> default-exports the entity body (a value, or a function called with <code>{ env, vars }</code>). Workflows export as readable code — each node a named object, connections inline. Local IDs are env-neutral UUIDs, never the n8n ID.</p>
       </div>
       <div>
         <h3 style="margin-bottom:14px">Database collections</h3>
@@ -427,17 +460,18 @@ MONGO_DB=n8c</code></pre></div>
   <div class="wrap">
     <div class="eyebrow">Reference</div>
     <h2>Commands</h2>
-    <p class="sub">Every command self-documents via <code>--help</code>. Global flags: <code>-e, --env &lt;name&gt;</code> and <code>--pipe</code>.</p>
+    <p class="sub">Every command self-documents via <code>--help</code>. Global flags: <code>-e, --env &lt;name&gt;</code>, <code>--allow-shell-env</code> (with <code>-e</code>: the shell wins over the env file; for CI) and <code>--pipe</code>.</p>
     <div class="table-wrap">
       <div class="table-scroll">
       <table class="cmds">
         <tr><td class="c">n8c init [--agents]</td><td class="d">Scaffold config / .env / .gitignore and reconcile DB indexes; <code>--agents</code> also writes the AGENTS.md section for AI agents.</td></tr>
-        <tr><td class="c">n8c pull</td><td class="d">n8n + DB → files. <code>--no-export</code> = DB only.</td></tr>
+        <tr><td class="c">n8c pull</td><td class="d">n8n → DB, and in the default environment → files too. <code>--no-export</code> = DB only. In any other environment it writes no file and reports where the files and that n8n differ; <code>--force</code> writes them.</td></tr>
         <tr><td class="c">n8c plan</td><td class="d">Diff files vs live — including each node's credential binding — and record a server baseline for drift checks → <code>.states/n8c.state.&lt;env&gt;.json</code>. Archived workflows are skipped for update but stay deletable. <code>--destroy</code> includes deletes.</td></tr>
-        <tr><td class="c">n8c apply</td><td class="d">Execute the saved plan (push to n8n, then commit the DB). Re-checks n8n and stops if a workflow or credential it writes drifted since <code>plan</code>. <code>--force</code> = plan + apply in one step; <code>--no-verify</code> skips the drift check.</td></tr>
+        <tr><td class="c">n8c apply</td><td class="d">Execute the saved plan (push to n8n, then commit the DB). Re-checks n8n and stops if a workflow or credential it writes drifted since <code>plan</code>. <code>--force</code> = plan + apply in one step; <code>--no-verify</code> skips the drift check. An apply that stopped is continued by running it again.</td></tr>
         <tr><td class="c">n8c list</td><td class="d">Generation versions (releases), newest first — id, kinds covered, message. <code>--full</code> untruncates.</td></tr>
         <tr><td class="c">n8c create</td><td class="d">Scaffold a <code>workflow</code> | <code>prompt</code> | <code>credential</code> | <code>node</code>.</td></tr>
-        <tr><td class="c">n8c restore &lt;generation&gt;</td><td class="d">Roll <b>every kind</b> back to a generation version; <code>--apply</code> deploys it now.</td></tr>
+        <tr><td class="c">n8c restore &lt;generation&gt;</td><td class="d">Roll <b>every kind</b> back to a generation version; <code>--apply</code> deploys it now. Outside the default environment it needs <code>--force</code>.</td></tr>
+        <tr><td class="c">n8c refs convert</td><td class="d">Replace raw workflow IDs in the files with <code>{{n8c:workflow:&lt;localId&gt;}}</code> tokens, then set <code>workflowRefs</code> to <code>"token"</code>. <code>--dry-run</code> changes nothing.</td></tr>
         <tr><td class="c">n8c drop &lt;generation…&gt;</td><td class="d">Delete generation versions from history (each drops across all kinds; the active one can't be dropped).</td></tr>
         <tr><td class="c">n8c db export</td><td class="d">Dump all n8c collections to a backup file (MongoDB only).</td></tr>
         <tr><td class="c">n8c db import</td><td class="d">Recreate + re-import collections from a backup file (MongoDB only).</td></tr>
@@ -494,7 +528,7 @@ MONGO_DB=n8c</code></pre></div>
     <div class="foot-links">
       <a href="https://github.com/nullseal/n8c" target="_blank" rel="noopener">GitHub</a>
       <a href="https://github.com/nullseal/n8c#readme" target="_blank" rel="noopener">Docs</a>
-      <a href="https://www.npmjs.com/package/n8c" target="_blank" rel="noopener">npm</a>
+      <a href="https://www.npmjs.com/package/@nullseal/n8c" target="_blank" rel="noopener">npm</a>
       <a href="https://n8n.io" target="_blank" rel="noopener">n8n</a>
     </div>
   </div>

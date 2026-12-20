@@ -27,6 +27,7 @@ n8c plan       # diff files vs live n8n — run after EVERY edit, review before 
 n8c apply      # deploy; refuses if n8n drifted since plan (then: re-run n8c plan)
 n8c list       # releases, newest first — every apply is a restorable generation
 n8c restore <generation>   # roll ${root}/ back to a known-good release (src/ unit code stays current)
+n8c -e <env> plan | apply  # the same files, deployed to another environment
 \`\`\`
 
 Layout:
@@ -49,6 +50,26 @@ Rules for agents working here:
   reports drift, someone changed n8n meanwhile: re-run \`n8c plan\`, do not force.
 - Archived workflows are skipped for update by design; unarchive in n8n first.
 - Never bump version fields or delete history (\`n8c drop\`) on your own.
+
+Environments (one tree of files, deployed to several n8n instances):
+
+- \`-e <env>\` (the \`env\` argument of the MCP tools) picks the environment; without it
+  the default one is used. Each environment has its own n8n, its own database, its own
+  env file (\`.env.<env>\`) and its own n8n IDs.
+- A plan belongs to one environment, one n8n and one database. Before applying in an
+  environment, run \`n8c -e <env> plan\` for it again. Never apply, or copy, a plan
+  made for another one.
+- What differs per environment lives in \`n8c.overlay.<env>.ts\` (next to
+  \`n8c.config.json\`) and in the variables of the environment's env file, read with
+  \`vars.require('NAME')\`. Never write one environment's address, ID or secret into a
+  shared file, and never copy the tree per environment. Don't open env files.
+- Name another workflow as \`{{n8c:workflow:<localId>}}\`, not by its n8n ID: the ID
+  differs in every environment. \`${root}/workflow-ids.json\`, which \`n8c pull\` writes,
+  lists the default environment's IDs.
+- \`n8c pull\` rewrites the shared files only in the default environment. In any
+  other one it writes no file: it updates that environment's IDs and database and lists
+  where the files and its n8n differ. Don't change the shared files to match one
+  environment's n8n; put the difference in its overlay.
 
 Agent-native access: \`n8c mcp\` starts an MCP (stdio) server exposing
 pull / plan / apply / list / restore as tools.

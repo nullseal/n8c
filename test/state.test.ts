@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MemoryStore } from '../src/store/memory.ts';
-import { computePlan, desiredBundleChecksum, writeState, readState, statePath, type State } from '../src/engine/state.ts';
+import { computePlan, desiredBundleChecksum, planMisfit, writeState, readState, statePath, type State } from '../src/engine/state.ts';
 import { applyFromState } from '../src/engine/apply-state.ts';
 import { verifyBeforeApply } from '../src/engine/verify.ts';
 import { checksum } from '../src/checksum.ts';
@@ -25,10 +25,10 @@ function writeWorkflow(nroot: string, id: string, name: string, nodes: any[]) {
   writeFileSync(join(dir, 'metadata.json'), JSON.stringify({ name }));
   writeFileSync(join(dir, 'apply.ts'), `export default ${JSON.stringify({ name, nodes, connections: {} })};\n`);
 }
-function writeCredential(nroot: string, id: string, name: string, type = 'httpHeaderAuth') {
+function writeCredential(nroot: string, id: string, name: string, type = 'httpHeaderAuth', data?: Record<string, string>) {
   const dir = join(nroot, 'credentials', id); mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'metadata.json'), JSON.stringify({ name }));
-  writeFileSync(join(dir, 'apply.ts'), `export default ${JSON.stringify({ name, type })};\n`);
+  writeFileSync(join(dir, 'apply.ts'), `export default ${JSON.stringify({ name, type, data })};\n`);
 }
 const ctxOf = (store: MemoryStore, n8n: any = { listWorkflows: async () => [] }) =>
   ({ env: 'default', encrypted: false, n8n, getDefinitions: (k: string) => store.getDefinitions('default', k) } as any);
@@ -180,7 +180,7 @@ test('applyFromState deletes a credential via deleteCredential (not deleteWorkfl
 test('computePlan: an unmapped credential is create', async () => {
   const { root, nroot } = scaffold();
   try {
-    writeCredential(nroot, 'c1', 'OpenAI');
+    writeCredential(nroot, 'c1', 'OpenAI', 'httpHeaderAuth', { value: 'test-token' });
     const store = new MemoryStore();
     const state = await computePlan(store, nroot, ctxOf(store), { destroy: false, version: '0' });
     assert.equal(state.resources.find((r) => r.localId === 'c1')!.action, 'create');
@@ -194,10 +194,11 @@ const credCtx = (store: MemoryStore, serverCreds: any[]) =>
 
 // `seedLive: false` reproduces a credential that was pulled/mapped but never
 // applied — i.e. no live doc, so there's no baseline for the file's content.
-async function planCredAction(server: any[], mapping: any, opts: { seedLive?: boolean } = {}): Promise<string> {
+// `data`: what the file gives n8n; creating a credential needs some.
+async function planCredAction(server: any[], mapping: any, opts: { seedLive?: boolean; data?: Record<string, string> } = {}): Promise<string> {
   const { root, nroot } = scaffold();
   try {
-    writeCredential(nroot, 'c1', 'OpenAI', 'openAiApi');
+    writeCredential(nroot, 'c1', 'OpenAI', 'openAiApi', opts.data);
     const store = new MemoryStore();
     if (mapping) await store.withTransaction((s) => store.putDefinitions('default', 'credentials', { c1: mapping }, s));
     if (opts.seedLive !== false) {
@@ -234,7 +235,7 @@ test('credential server-diff: name/type drift → update', async () => {
   assert.equal(action, 'update');
 });
 test('credential server-diff: mapped id gone on n8n → create (recreate)', async () => {
-  const action = await planCredAction([], { id: 'N1', name: 'OpenAI', updatedAt: 'T1' });
+  const action = await planCredAction([], { id: 'N1', name: 'OpenAI', updatedAt: 'T1' }, { data: { apiKey: 'test-key' } });
   assert.equal(action, 'create');
 });
 
@@ -808,12 +809,14 @@ test('applyFromState: creating a workflow pushes it as new and records the id n8
     writeWorkflow(nroot, 'w1', 'W', [{ id: 'n1', name: 'A', parameters: {} }]);
     const store = new MemoryStore();
     const created: any[] = [];
-    const n8n = { listWorkflows: async () => [], createWorkflow: async (b: any) => { created.push(b); return { id: 'NEW1' }; } };
+    const updated: any[] = [];
+    const n8n = { listWorkflows: async () => [], createWorkflow: async (b: any) => { created.push(b); return { id: 'NEW1' }; }, updateWorkflow: async (id: string, b: any) => { updated.push([id, b.nodes.length]); } };
     const state: State = { env: 'default', n8cVersion: '0', createdAt: '', desiredChecksum: '', summary: { create: 1, update: 0, noop: 0, delete: 0 },
       resources: [{ kind: 'workflows', localId: 'w1', name: 'W', action: 'create', fromChecksum: null, toChecksum: 'x' }], applied: null };
     const done = await applyFromState(store, nroot, ctxOf(store, n8n), state);
     assert.deepEqual(done.applied!.ok, ['w1']);
-    assert.equal(created.length, 1, 'created on n8n');
+    assert.deepEqual(created, [{ name: 'W', nodes: [], connections: {}, settings: {} }], 'created on n8n, without its content');
+    assert.deepEqual(updated, [['NEW1', 1]], 'which follows');
     assert.deepEqual(await store.getDefinitions('default', 'workflows'), { w1: 'NEW1' });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -830,4 +833,73 @@ test('applyFromState: a push that rejects with a non-Error value is reported wit
     const done = await applyFromState(store, nroot, ctxOf(store, n8n), state);
     assert.deepEqual(done.applied!.failed, [{ localId: 'w1', error: 'gateway timeout' }]);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// ---- what a saved plan needs so that a stopped apply can go on -------------------
+
+const emptyState = (extra: Partial<State> = {}): State => ({ env: 'default', n8cVersion: '0', createdAt: '', desiredChecksum: '', summary: { create: 0, update: 0, noop: 0, delete: 0 }, resources: [], applied: null, ...extra });
+
+test('writeState never leaves half a file: a write that fails keeps the state file that was there', () => {
+  const { root } = scaffold();
+  try {
+    const file = writeState(root, 'default', emptyState({ n8cVersion: '1' }));
+    writeState(root, 'default', emptyState({ n8cVersion: '2' }));
+    assert.equal(readState(root, 'default').n8cVersion, '2');
+    assert.deepEqual(readdirSync(join(root, '.states')), ['n8c.state.json'], 'no temporary file is left');
+    const broken = emptyState({ n8cVersion: '3' });
+    Object.defineProperty(broken, 'resources', { enumerable: true, get() { throw new Error('cannot be written'); } });
+    assert.throws(() => writeState(root, 'default', broken), /cannot be written/);
+    // The rename is the last step: with the target in the way, the old content is still whole.
+    rmSync(file); mkdirSync(join(file, 'in-the-way'), { recursive: true });
+    assert.throws(() => writeState(root, 'default', emptyState({ n8cVersion: '4' })));
+    assert.ok(existsSync(join(file, 'in-the-way')));
+    assert.deepEqual(readdirSync(join(root, '.states')), ['n8c.state.json'], 'the temporary file is removed');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('computePlan records which n8n IDs existed, also outside the project when a new workflow is made there first', async () => {
+  const listed = async (opts: any = {}) => (opts.everywhere ? [{ id: 'IN' }, { id: 'ELSEWHERE' }] : [{ id: 'IN', name: 'In', nodes: [], connections: {} }]);
+  const n8n = { listWorkflows: listed, listCredentials: async () => [{ id: 'C1', name: 'c', type: 't' }] };
+  assert.deepEqual((await computePlanForTest(n8n)).known, { workflows: ['IN'], credentials: ['C1'] });
+  assert.deepEqual((await computePlanForTest({ ...n8n, createsElsewhere: true })).known, { workflows: ['IN', 'ELSEWHERE'], credentials: ['C1'] });
+  const noList = await computePlanForTest({ ...n8n, listCredentials: async () => { throw new Error('401'); } });
+  assert.equal(noList.known, undefined, 'without a baseline nothing is claimed');
+});
+
+test('planMisfit: a plan runs only for the environment, the n8n and the database it was made for, and only until it is done', () => {
+  const ctx: any = { env: 'staging', n8n: {}, n8nHost: 'stg.example.com', databaseId: 'db-stg' };
+  const target = { env: 'staging', n8nHost: 'stg.example.com', databaseId: 'db-stg' };
+  const row = (extra: any = {}) => ({ kind: 'workflows', localId: 'w', name: 'W', action: 'create', fromChecksum: null, toChecksum: 'x', ...extra }) as any;
+  const fits = (extra: Partial<State>, c: any = ctx) => planMisfit(emptyState({ env: 'staging', target, resources: [row()], ...extra }), c);
+  assert.equal(fits({}), undefined);
+
+  assert.match(fits({ target: undefined })!, /does not say which n8n and database it was made for.*run `n8c plan` again/);
+  assert.match(fits({ target: { ...target, env: 'production' } })!, /made for environment "production", not "staging"/);
+  assert.match(fits({ env: 'production' })!, /made for environment "production", not "staging"/);
+  assert.match(fits({ target: { ...target, n8nHost: 'prod.example.com' } })!, /made against n8n at prod\.example\.com, and N8N_BASE now names stg\.example\.com/);
+  assert.match(fits({ target: { ...target, n8nHost: undefined } })!, /made against n8n at an address n8c did not record, and N8N_BASE now names stg\.example\.com/);
+  assert.match(fits({ target: { ...target, databaseId: 'db-prod' } })!, /made with another database/);
+  // Without a connection there is no host to compare: apply says what is missing.
+  assert.equal(fits({}, { ...ctx, n8n: undefined, n8nHost: undefined }), undefined);
+
+  const applied = { at: '2026-01-01T00:00:00.000Z', ok: ['w'], failed: [] };
+  assert.match(fits({ applied, resources: [row({ appliedAt: applied.at }), row({ action: 'noop' })] })!, /already applied completely \(2026-01-01T00:00:00\.000Z\).*run `n8c plan`/);
+  assert.equal(fits({ applied, resources: [row({ appliedAt: applied.at }), row()] }), undefined, 'a row is left');
+  assert.equal(fits({ applied, resources: [row({ appliedAt: applied.at })], release: {} }), undefined, 'its release is still to be written');
+  assert.equal(fits({ resources: [row({ action: 'noop' })] }), undefined, 'a plan without changes that never ran');
+});
+
+test('computePlan prints what is worth telling when it is not given onWarning', async () => {
+  const { root, nroot } = scaffold();
+  const error = console.error;
+  const said: string[] = [];
+  try {
+    const store = new MemoryStore();
+    for (const env of ['default', 'production']) await store.putDefinitions(env, 'workflows', { gone: 'W1' }, { id: 'test' } as any);
+    const n8n = { listWorkflows: async () => [], listCredentials: async () => [] };
+    const ctx = { env: 'default', encrypted: false, n8n, getDefinitions: (k: string) => store.getDefinitions('default', k) } as any;
+    console.error = (...a: any[]) => { said.push(a.join(' ')); };
+    await computePlan(store, nroot, ctx, { destroy: false, version: '0.0.0' });
+  } finally { console.error = error; rmSync(root, { recursive: true, force: true }); }
+  assert.deepEqual(said.filter((s) => /shares this database with "production"/.test(s)).length, 1, said.join('\n'));
 });

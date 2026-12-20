@@ -2,37 +2,154 @@ import { randomUUID } from 'node:crypto';
 import type { EntityDescriptor, EntityContext } from './types.ts';
 import type { Doc } from '../store/store.ts';
 import { checksum } from '../checksum.ts';
-import { readEntity, listEntityIds } from '../layout.ts';
+import { WRITABLE, WRITABLE_SETTINGS, WRITABLE_NODE, stripManagedMarker } from '../layout.ts';
+import { readTree, refOptionsFor, refLines, forbiddenLines, hostLines } from '../engine/apply.ts';
+import { resolveRefs, type RefUse } from '../engine/refs.ts';
 
 // The n8c localId is carried inside the n8n workflow's `meta` on PULL so a pull
 // can recover the SAME env-neutral id. It is NOT sent back on push — n8n's
 // Public API marks `meta` (and id/active/tags/…) read-only. localId stability on
 // push comes from the committed folder name + the per-env workflow mapping.
 const META_KEY = 'n8cLocalId';
-// The ONLY fields the n8n Public API accepts on workflow create/update. Anything
-// else (id, meta, active, isArchived, tags, versionId, pinData, shared, …) is
-// read-only and makes the request 400 — so we whitelist rather than blacklist.
-// (per the `workflow` schema, additionalProperties:false; `pinData` is intentionally
-// NOT pushed — pins would override production execution.)
-export const WRITABLE = ['name', 'description', 'nodes', 'connections', 'settings', 'staticData', 'nodeGroups'] as const;
-// n8n's GET returns MORE settings keys than its PUT/POST schema accepts (UI/instance
-// extras like binaryMode/timeSavedMode → 400 "settings must NOT have additional
-// properties"). Whitelist exactly the Public-API (1.1.x) workflowSettings keys.
-export const WRITABLE_SETTINGS = ['saveExecutionProgress', 'saveManualExecutions', 'saveDataErrorExecution', 'saveDataSuccessExecution', 'executionTimeout', 'executionOrder', 'errorWorkflow', 'timezone', 'callerPolicy', 'callerIds', 'timeSavedPerExecution', 'redactionPolicy', 'availableInMCP', 'customTelemetryTags'] as const;
-// The node schema is additionalProperties:false too — a node key n8n's GET returns
-// but its PUT rejects (or the readOnly createdAt/updatedAt) would 400. Strip nodes
-// to the API-accepted keys.
-const WRITABLE_NODE = ['id', 'name', 'webhookId', 'disabled', 'notesInFlow', 'notes', 'type', 'typeVersion', 'executeOnce', 'alwaysOutputData', 'retryOnFail', 'maxTries', 'waitBetweenTries', 'continueOnFail', 'onError', 'position', 'parameters', 'credentials', 'customTelemetryTags'] as const;
+// The fields n8n's public API accepts live in layout.ts, which imports neither this
+// module nor the overlay, so the overlay's shape check can use them without a cycle.
+export { WRITABLE, WRITABLE_SETTINGS } from '../layout.ts';
+
+const isRecord = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
+
+// Only the keys n8n's public API accepts, at each level: a key its GET returns but
+// its PUT rejects would make the request 400.
+function writableOnly(b: any): any {
+  // Send ONLY writable fields — n8n rejects read-only ones (meta/id/tags/…).
+  const out: any = {};
+  for (const k of WRITABLE) if (b[k] !== undefined) out[k] = b[k];
+  // name/nodes/connections/settings are REQUIRED by the schema — default the
+  // structural ones so a from-scratch workflow (no settings yet) doesn't 400.
+  if (out.connections === undefined) out.connections = {};
+  if (out.settings === undefined) out.settings = {};
+  // strip each node to the API-accepted keys (drops readOnly createdAt/updatedAt
+  // and any UI-only field n8n's GET returns but its schema rejects).
+  if (Array.isArray(out.nodes)) {
+    out.nodes = out.nodes.map((n: any) => {
+      const o: any = {};
+      for (const k of WRITABLE_NODE) if (n[k] !== undefined) o[k] = n[k];
+      return o;
+    });
+  }
+  // …and only the writable KEYS inside settings.
+  if (out.settings && typeof out.settings === 'object') {
+    const s: any = {};
+    for (const k of WRITABLE_SETTINGS) if (out.settings[k] !== undefined) s[k] = out.settings[k];
+    out.settings = s;
+  }
+  return out;
+}
+
+// n8n merges the settings an update sends into those it has, and keeps a field the
+// update leaves out, so taking a setting or a field out of the files changes nothing
+// on n8n by itself. These settings can be cleared by sending the value that means
+// n8n's default; anything else stays until the files name a new value.
+export const UNSET_SETTINGS: Readonly<Record<string, unknown>> = { errorWorkflow: 'DEFAULT', timezone: 'DEFAULT', executionTimeout: -1 };
+
+const has = (o: unknown, k: string): boolean => isRecord(o) && Object.hasOwn(o, k) && o[k] !== undefined;
+const hasDescription = (o: unknown): boolean => isRecord(o) && stripManagedMarker(o.description) !== '';
+const hasGroups = (o: unknown): boolean => isRecord(o) && Array.isArray(o.nodeGroups) && o.nodeGroups.length > 0;
+
+// What the last version applied here had, the files no longer have, and n8n still
+// has. `unset`: the settings a push clears (UNSET_SETTINGS). `kept`: the paths n8n
+// keeps on update. `sent`: the body a push sends, before any unset value is put in.
+export function removedFromFiles(previous: unknown, sent: unknown, server: unknown): { unset: string[]; kept: string[] } {
+  const unset: string[] = [];
+  const kept: string[] = [];
+  if (!isRecord(previous) || !isRecord(server)) return { unset, kept };
+  const s = isRecord(sent) ? sent : {};
+  for (const k of WRITABLE_SETTINGS) {
+    if (!has(previous.settings, k) || has(s.settings, k) || !has(server.settings, k)) continue;
+    if (Object.hasOwn(UNSET_SETTINGS, k)) unset.push(k); else kept.push(`settings.${k}`);
+  }
+  if (hasDescription(previous) && s.description === undefined && hasDescription(server)) kept.push('description');
+  if (hasGroups(previous) && !hasGroups(s) && hasGroups(server)) kept.push('nodeGroups');
+  return { unset, kept };
+}
+
+export interface Prepared {
+  body: any;          // exactly what a push sends
+  uses: RefUse[];     // the workflows it references, by localId
+  pending: string[];  // referenced workflows this plan creates, so with no ID yet
+  problems: string[]; // the body must not be sent while any remains
+  notices: string[];  // worth telling; never block
+}
+
+// n8n before 2.16 stores no workflow description, and nothing in its answers tells that
+// from a description someone removed. So a push that had to leave one out records which
+// one, per environment under this kind, and the plan does not list that same
+// description as a change again.
+export const REFUSED_DESCRIPTIONS = 'refusedDescriptions';
+// Never the same for two workflows: a store keeps each recorded value once.
+export function descriptionMark(localId: string, description: unknown): string {
+  return checksum([localId, stripManagedMarker(description)]);
+}
+
+// What a push sends for one workflow, and whether it may be sent: credential
+// bindings mapped to this environment's credentials, only the writable keys,
+// workflow references replaced with this environment's IDs, then forbidden text
+// looked for in that body (pinData is never sent, so never searched) and in the
+// n8n address. The plan compares this very body with n8n. With `plan`, a binding
+// to a credential the plan creates keeps its localId instead of failing. With
+// `previous` (the body last applied here) and `server` (n8n's), a setting the files
+// no longer name is cleared where n8n lets it be (UNSET_SETTINGS).
+export async function prepareWorkflow(ctx: EntityContext, localId: string, body: unknown, credDefs: Record<string, unknown>, opts: { plan?: boolean; previous?: unknown; server?: unknown } = {}): Promise<Prepared> {
+  const b = JSON.parse(JSON.stringify(body)) as any;
+  for (const node of b.nodes ?? []) {
+    if (!node.credentials) continue;
+    for (const type of Object.keys(node.credentials)) {
+      const ref = node.credentials[type]?.id;
+      const mapped = (Object.hasOwn(credDefs, ref) ? credDefs[ref] : undefined) as any;
+      // Older databases map a credential to its bare n8n ID (see credIdMap).
+      if (mapped) node.credentials[type] = { id: mapped.id ?? mapped, name: mapped.name };
+      else if (!opts.plan) throw new Error(`missing credential mapping for ${ref}`);
+    }
+  }
+  const lookups = await refOptionsFor(ctx);
+  const r = resolveRefs(writableOnly(b), lookups);
+  const out = r.body;
+  // 2.14 and 2.22 refuse nodeGroups, even empty; n8n returns [] when there are none.
+  if (Array.isArray(out.nodeGroups) && !out.nodeGroups.length) delete out.nodeGroups;
+  // n8n reads callerIds as a comma-separated string: no entry is the empty string.
+  if (isRecord(out.settings) && Object.hasOwn(out.settings, 'callerIds')) {
+    const ids = out.settings.callerIds;
+    if (ids === null || (typeof ids === 'string' && ids.trim() === '')) out.settings.callerIds = '';
+  }
+  if (isRecord(out.settings)) for (const k of removedFromFiles(opts.previous, out, opts.server).unset) out.settings[k] = UNSET_SETTINGS[k];
+  if (opts.plan && opts.server !== undefined && hasDescription(out) && !hasDescription(opts.server)) {
+    if ((await ctx.getDefinitions(REFUSED_DESCRIPTIONS))[localId] === descriptionMark(localId, out.description)) delete out.description;
+  }
+  const label = `workflow "${localId}"`;
+  const lines = refLines(label, ctx.env, r, lookups);
+  return {
+    body: out, uses: r.uses, pending: r.pending,
+    problems: [...lines.problems, ...forbiddenLines(label, ctx.env, out, lookups.forbid), ...hostLines(ctx, lookups.forbid)],
+    notices: lines.notices,
+  };
+}
+
+// What a push sends, or an error listing every reason it may not be sent.
+export async function preparePush(ctx: EntityContext, localId: string, body: unknown, defs: Record<string, unknown>, opts: { previous?: unknown; server?: unknown } = {}): Promise<Prepared> {
+  const p = await prepareWorkflow(ctx, localId, body, defs, opts);
+  if (p.problems.length) throw new Error(`workflow "${localId}" cannot be sent (${p.problems.length}):\n` + p.problems.map((x) => `  • ${x}`).join('\n'));
+  if (p.pending.length) throw new Error(`workflow "${localId}" calls ${p.pending.join(', ')}, which has no n8n ID in this environment yet — push ${p.pending.length > 1 ? 'them' : 'it'} first`);
+  return p;
+}
 
 export const workflow: EntityDescriptor = {
   kind: 'workflows',
   hasServer: true,
-  async collectExtra(root: string, _ctx: EntityContext): Promise<{ kind: string; docs: Doc[] }[]> {
-    const ids = listEntityIds(root, 'workflows');
+  async collectExtra(root: string, ctx: EntityContext): Promise<{ kind: string; docs: Doc[] }[]> {
+    // The same reader as every other: this environment's files, overlay and exclusions.
+    const tree = await readTree(root, ctx, {}, ['workflows']);
     const docs: Doc[] = [];
     const seen = new Set<string>();
-    for (const id of ids) {
-      const { prompts } = await readEntity(root, 'workflows', id);
+    for (const { prompts } of tree.entries.workflows) {
       for (const p of prompts) {
         if (seen.has(p.localId)) throw new Error(`duplicate prompt key ${p.localId}`);
         seen.add(p.localId);
@@ -41,41 +158,8 @@ export const workflow: EntityDescriptor = {
     }
     return docs.length ? [{ kind: 'prompts', docs }] : [];
   },
-  async beforePush(_ctx: EntityContext, body: unknown, defs: Record<string, unknown>): Promise<unknown> {
-    const b = JSON.parse(JSON.stringify(body)) as any;
-    for (const node of b.nodes ?? []) {
-      if (!node.credentials) continue;
-      for (const type of Object.keys(node.credentials)) {
-        const ref = node.credentials[type];
-        const localId = ref?.id;
-        const mapped = defs[localId] as { id: string; name: string } | undefined;
-        if (!mapped) throw new Error(`missing credential mapping for ${localId}`);
-        node.credentials[type] = { id: mapped.id, name: mapped.name };
-      }
-    }
-    // Send ONLY writable fields — n8n rejects read-only ones (meta/id/tags/…).
-    const out: any = {};
-    for (const k of WRITABLE) if (b[k] !== undefined) out[k] = b[k];
-    // name/nodes/connections/settings are REQUIRED by the schema — default the
-    // structural ones so a from-scratch workflow (no settings yet) doesn't 400.
-    if (out.connections === undefined) out.connections = {};
-    if (out.settings === undefined) out.settings = {};
-    // strip each node to the API-accepted keys (drops readOnly createdAt/updatedAt
-    // and any UI-only field n8n's GET returns but its schema rejects).
-    if (Array.isArray(out.nodes)) {
-      out.nodes = out.nodes.map((n: any) => {
-        const o: any = {};
-        for (const k of WRITABLE_NODE) if (n[k] !== undefined) o[k] = n[k];
-        return o;
-      });
-    }
-    // …and only the writable KEYS inside settings.
-    if (out.settings && typeof out.settings === 'object') {
-      const s: any = {};
-      for (const k of WRITABLE_SETTINGS) if (out.settings[k] !== undefined) s[k] = out.settings[k];
-      out.settings = s;
-    }
-    return out;
+  async beforePush(ctx: EntityContext, body: unknown, defs: Record<string, unknown>): Promise<unknown> {
+    return (await preparePush(ctx, String((body as any)?.name ?? 'workflow'), body, defs)).body;
   },
   async pushToServer(ctx, docs, status): Promise<Record<string, unknown>> {
     const defs = await ctx.getDefinitions('credentials');
@@ -85,7 +169,7 @@ export const workflow: EntityDescriptor = {
       const existingId = wfDefs[d.localId] as string | undefined;
       // unchanged & already deployed → keep the id, skip the re-PUT (which republishes).
       if (existingId && status?.[d.localId] === 'identical') { mapping[d.localId] = existingId; continue; }
-      const remapped = await this.beforePush!(ctx, d.body, defs) as any;
+      const remapped = (await preparePush(ctx, d.localId, d.body, defs)).body;
       // staticData is n8n's live runtime state (polling cursors, dedupe keys). n8n's
       // update persists it when sent (WorkflowService.update lists 'staticData' in
       // fieldsToUpdate), so re-sending the last-pulled copy would rewind it. Send it on

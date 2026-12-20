@@ -113,3 +113,32 @@ test('collectFieldDefaults: ignores a missing schema and gives up past 5 levels 
   for (let i = 0; i < 7; i++) schema = { allOf: [schema] };
   assert.deepEqual(collectFieldDefaults(schema), {});
 });
+
+test('renderTypesFile: FileContext and EnvOverlay are exactly the types n8c reads the files with', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const ts = (await import('typescript')).default;
+  const dir = mkdtempSync(join(tmpdir(), 'n8c-types-'));
+  try {
+    writeFileSync(join(dir, 'n8c.types.ts'), renderTypesFile([]));
+    const own = (file: string) => JSON.stringify(fileURLToPath(new URL(`../src/${file}`, import.meta.url)));
+    // Every key required at every depth, so a key missing on one side is a difference.
+    writeFileSync(join(dir, 'check.ts'), `
+import type { EnvOverlay as GenOverlay, FileContext as GenFiles } from './n8c.types.ts';
+import type { EnvOverlay } from ${own('overlay.ts')};
+import type { FileContext } from ${own('vars.ts')};
+type Deep<T> = T extends (...a: any[]) => any ? T : T extends (infer U)[] ? Deep<U>[] : T extends object ? { [K in keyof T]-?: Deep<T[K]> } : T;
+type Same<A, B> = [Deep<A>] extends [Deep<B>] ? ([Deep<B>] extends [Deep<A>] ? true : false) : false;
+export const overlay: Same<GenOverlay, EnvOverlay> = true;
+export const files: Same<GenFiles, FileContext> = true;
+`);
+    const program = ts.createProgram([join(dir, 'check.ts')], {
+      noEmit: true, strict: true, skipLibCheck: true, allowImportingTsExtensions: true, types: [],
+      target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    });
+    const mine = ts.getPreEmitDiagnostics(program).filter((d) => d.file && d.file.fileName.startsWith(dir.replaceAll('\\', '/')));
+    assert.deepEqual(mine.map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n')), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

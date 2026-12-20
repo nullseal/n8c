@@ -60,7 +60,8 @@ test('push whitelists settings keys — drops n8n UI-only extras (400 additional
   await store.withTransaction((s) => store.putDefinitions('staging', 'workflows', { 'w': 'n8n-1' }, s));
   const ctx = { env: 'staging', encrypted: false, n8n: { updateWorkflow: async (id: string, b: any) => { pushed.push(b); } },
     getDefinitions: (k: string) => store.getDefinitions('staging', k) } as any;
-  const settings = { executionOrder: 'v1', errorWorkflow: 'EW1', callerPolicy: 'workflowsFromSameOwner', availableInMCP: true, binaryMode: 'separate', timeSavedMode: 'fixed' };
+  // Outside the default environment a workflow is named by its token, not a raw ID.
+  const settings = { executionOrder: 'v1', errorWorkflow: '{{n8c:workflow:w}}', callerPolicy: 'workflowsFromSameOwner', availableInMCP: true, binaryMode: 'separate', timeSavedMode: 'fixed' };
   await workflow.pushToServer!(ctx, [{ localId: 'w', name: 'W', body: { name: 'W', nodes: [], connections: {}, settings } }], { w: 'changed' });
   assert.deepEqual(Object.keys(pushed[0].settings).sort(), ['availableInMCP', 'callerPolicy', 'errorWorkflow', 'executionOrder'], 'kept API-accepted keys (incl. availableInMCP)');
   for (const bad of ['binaryMode', 'timeSavedMode']) assert.ok(!(bad in pushed[0].settings), `${bad} (not in schema) dropped`);

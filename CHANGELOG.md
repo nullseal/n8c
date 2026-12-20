@@ -1,0 +1,174 @@
+# Changelog
+
+## 0.6.0
+
+### Upgrading from 0.5.0: what you will notice
+
+**`n8nVersion` now defaults to `"3"`.** A project that talks to n8n 2.x must set
+`"n8nVersion": "2"` in `n8c.config.json`. A config without the key is read as `"3"`, which uses
+endpoints that n8n 2.x before 2.33 does not have.
+
+**`plan` shows differences that it did not show before.** It now compares exactly what `apply` would send
+with what n8n has:
+
+- A setting, connection or field that the last applied version had, your files no longer have, and n8n
+  still has is named. A setting n8n keeps when a file stops naming it (all but `errorWorkflow`,
+  `timezone` and `executionTimeout`) is listed apart as `the files no longer name these, and n8n keeps
+  them on update`, and is not counted as a change.
+- Under a changed workflow, `changes in your files` and `changed on n8n` are separate, each against the
+  version last applied to this environment.
+- A difference in something that the old comparison ignored, such as a node parameter named `id`, is a
+  change. What n8n adds by itself (default settings, a `webhookId`, an `id` on a node that had none, an
+  empty `nodeGroups`) and a resource locator's cached name and URL are no longer reported.
+- A warning for a workflow that n8n would refuse to publish: an active workflow whose enabled call
+  points at a workflow that is inactive, or excluded in this environment.
+- A workflow description that n8n refused is not listed again as a change until you edit it (before, it was
+  listed on every plan).
+
+**Commands that now refuse:**
+
+- With an explicit `-e`: n8c's own connection variables (`N8N_BASE`, `N8N_API_KEY`,
+  `N8C_CREDENTIAL_ENCRYPTION_KEY` and the database's variables) that are set only in the shell, a shell
+  variable that differs from the env file, and a missing env file. `--allow-shell-env` restores the old
+  behaviour, where the shell wins (meant for CI).
+- An `n8c.config.json` that is not valid JSON. It was ignored before, so the defaults were used. One that
+  starts with a byte-order mark is now read.
+- An environment name whose upper and lower case differ from its env file (`-e prod` with `.env.PROD`).
+- Creating a credential without `data`. Updating one without `data` is still allowed.
+- `apply` of a plan saved by 0.5.0, which does not record its environment, n8n address and database: run
+  `n8c plan` again. `apply` also refuses a plan made for another environment, n8n address or database, and
+  one that was already applied completely.
+- `plan` (so also `apply --force` and `restore --apply`) and `pull` in an environment that has no n8n IDs in a
+  database that holds other environments' IDs: give each environment a database of its own. An environment
+  that already shares one gets a warning.
+
+### Added
+
+**Deploying one tree of files to several environments** (see the README, "Deploy to several
+environments"):
+
+- `n8c -e <env> plan|apply` with an env file per environment, read strictly under `-e`;
+  `--allow-shell-env` for CI.
+- Files may export a function that is called with `{ env, vars }`; `vars.require(name)` and
+  `vars.optional(name)` read the environment's variables, and every value read is masked in errors and
+  `--debug` output.
+- `n8c.overlay.<env>.ts`: `exclude`, `active`, `settings`, `replace`, `forbid`, `credentials`, `nodes` and
+  `triggers`. Every problem is listed at once, and a patch that points at nothing is an error.
+- `triggers` in the overlay: every enabled webhook, form, chat and MCP trigger must be listed as `signIn`,
+  `inactive` or `open`, and `signIn` is checked against what n8n accepts for that node's `typeVersion`.
+- References between workflows by token, `{{n8c:workflow:<localId>}}`, or by the raw ID of the default
+  environment through `n8c/workflow-ids.json`; `workflowRefs` in the config (`init` writes `"token"`);
+  `n8c refs convert [--dry-run]`.
+- `environments.<name>` in `n8c.config.json` for `n8nVersion` and `n8nProjectId`.
+- One database per environment, checked by `plan`, `apply` and `pull`.
+- A workflow that exists in one environment only, through `exclude`.
+- `n8c/n8c.types.ts` exports `FileContext` and `EnvOverlay`.
+- `n8c.overlay.<env>.ts`, the env files and the `-e` flag in the AGENTS.md section and in the MCP tool
+  descriptions.
+
+**An apply that can be resumed:**
+
+- Work goes in the order n8n needs: credentials, a shell for every new workflow, content, called workflows
+  first, then deletes. Workflows that call each other in a circle are sent with the closing call disabled,
+  published, and sent again.
+- Each new n8n ID is saved as soon as n8n returns it, and the state file is rewritten after every step, also
+  by `restore --apply`. A stopped apply is continued by running it again.
+- A create that gets no clear answer is looked up on n8n instead of being sent again, for workflows and for
+  credentials.
+- A workflow whose update failed, or whose dependency failed, is not published and not updated while live,
+  and the run goes on with unrelated workflows.
+
+**Pull and restore:**
+
+- Outside the default environment, `pull` updates that environment's IDs and database and reports where the
+  files and its n8n differ; it writes no file. `--force` writes them, with tokens, and deletes none.
+- Files that already give what n8n has stay as they are, byte for byte. Files that read `env` or `vars`,
+  that the overlay changes, or that cannot be evaluated are kept and reported, with the fields that differ.
+- Excluded folders are never written or deleted, also with `--force`.
+- `n8c/workflow-ids.json`, written by a pull from the default environment.
+- `restore` outside the default environment needs `--force` to write files, and `restore --apply` needs it
+  too; it says which parts it did not restore.
+
+**n8n 3 and every n8n 2.x:**
+
+- `n8nVersion` (`"2"` or `"3"`) picks the API: publish and unpublish, and `projectId` on create for 3 and
+  n8n 2.33 and later; activate, deactivate and a transfer into the project for earlier 2.x.
+- `plan` and `apply` handle workflow descriptions by n8n version: n8n before 2.16 refuses them on create and
+  update, 2.17 to about 2.41 only on create, and later versions take them.
+
+**Other:**
+
+- `scripts/live-smoke.mjs`, a smoke test against a real n8n in Docker.
+- Coverage is measured with c8 (lines, statements and functions 100%, branches 96%).
+
+### Changed
+
+- `pull` from the default environment leaves a file that already gives what n8n has as it is, and so keeps
+  hand-written code that is in step with n8n. It asks before overwriting, as before.
+- `restore` works out every kind before it changes a file, and writes all of them or none.
+- The state file now records the environment, n8n host and database of its plan, and is replaced in one
+  step (a temporary file, renamed).
+- A workflow is created without its description, and the content update carries it. n8c remembers a refused
+  create and a refused update apart, so a version that refuses it only on create still gets it on update.
+- The README, the architecture diagrams and the site describe several environments, resuming an apply and
+  the limits below.
+
+### Fixed
+
+What a user of 0.5.0 could have met:
+
+- A credential that an older database maps by its bare n8n ID was planned as `create`, so an apply could
+  make a second one. It is planned as the update `apply` makes.
+- An `apply` that stopped partway could create the same workflow or credential again when it was run again.
+- On n8n 2.17 to about 2.41, one refused description (on create) switched descriptions off for every later
+  call, so they never reached n8n; the message also said that n8n 2.16 added them.
+- A workflow renamed in its files, or changed in `settings`, `connections` or `description`, could plan as
+  no change; a change that lived only in a `src/<unit>` did too.
+- A retried `apply` created a credential a second time, and an `apply` without an n8n connection recorded a
+  release that was never deployed. It now skips what was applied and refuses to start without a connection.
+- `apply` lost a new workflow's ID when a later step of its row failed, so a retry created a second one.
+- Only an HTTP 404 counts as "already deleted".
+- `--destroy` now deletes workflows on n8n 2.0 to 2.14, which have no archive endpoint, and its help text no
+  longer promises an archive everywhere.
+- Moving a new item into `n8nProjectId`: credentials move on every n8n 2.x; a failed move deletes the new item
+  instead of leaving a copy that a retry duplicates, and says what to do; a workflow that already belongs to
+  the project (n8n 2.3 and later) is no longer deleted again.
+- `pull` keeps each credential's `updatedAt`, so `plan` sees an edit made in the n8n UI; it creates no
+  generation for a kind that has always been empty; the first pull in a fresh project writes
+  `n8c.types.ts`.
+- A workflow update no longer sends `staticData`, which rewound the state of a live trigger.
+- A 403 about a missing publish permission is called a saved draft only when n8n's message names it, with
+  advice that fits.
+- The code inliner ignores `import` and `export` text inside comments, strings and template literals, and
+  checks its result once more; a `code.ts` is read in module form only when it really exports.
+- A file that holds only comments counts as absent; `n8c create node` stubs say what is true.
+- `n8c create credential` writes the credential type's real fields, and the MongoDB example selects the
+  connection string. Apply failures read "failed".
+- From a real n8n: the workflow list has no `description`, so a description set in the files planned as a
+  change forever and `pull` dropped one written in the UI; n8n 2.0 to 2.15 refused every workflow built from
+  a `nodes/` folder; `src/<unit>` code was not inlined into workflows written by `pull` and `restore`;
+  n8n 2.0 to 2.14 answer an archive with 405.
+- Node's experimental warning for stripping types is hidden.
+
+### Known limits
+
+These wait for a later release. The README lists them under "Limits in 0.6.0".
+
+- `-e <env> pull --force` and `restore --force` outside the default environment write a workflow ID of that
+  environment that n8c does not know, and that stands inside text, into the shared files as it is.
+- `restore --apply` deploys the files it kept (they read `env` or `vars`, or the overlay changes them) as
+  they are.
+- `plan --destroy` lists an excluded workflow that is on n8n with no recorded ID in this environment.
+- `-e <env> pull --force` without `n8c/workflow-ids.json`, when prompts hold raw IDs, can write a second
+  folder for a prompt.
+- A credential renamed on n8n gets its `apply.ts` written again without a hand-written `data` line.
+- `refs convert` also converts prompt folders whose source workflow is excluded.
+- A `forbid` added after a plan was made is checked after `apply` has read from n8n.
+- A missing variable stops the plan before the other problems are listed.
+- `restore` does not check one database per environment.
+- A file that reads `process.env` directly can pick up a shell value under `-e`.
+- Keys an older n8n refuses are still sent; a missing `n8c/workflow-ids.json` does not stop a plan outside the
+  default environment; the "files changed since the plan" check ignores a change of only a node's credential;
+  an environment name in two Unicode forms is two environments; a database password with an unencoded `/`,
+  `?` or `#` before a later `@` is not masked on its own; `create` ignores a broken config file.
+- Not tested on Windows.

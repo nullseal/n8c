@@ -177,6 +177,32 @@ export interface Workflow {
   active?: boolean;
   [k: string]: unknown;
 }
+
+/** This environment's variables, from its env file. */
+export interface Vars {
+  /** The value; an error naming the variable and its env file when it is not set. */
+  require(name: string): string;
+  /** The value, or undefined when it is not set. */
+  optional(name: string): string | undefined;
+}
+
+/** What a file's default export is called with when it is a function. */
+export interface FileContext { env: string; vars: Vars; }
+
+/** Who may call a webhook, form, chat or MCP trigger in this environment. */
+export type TriggerRule = 'signIn' | 'inactive' | 'open';
+
+/** The default export of n8c.overlay.<env>.ts: what differs in one environment. */
+export interface EnvOverlay {
+  exclude?: string[];
+  active?: Record<string, boolean>;
+  settings?: Record<string, unknown>;
+  replace?: Record<string, string>;
+  forbid?: string[];
+  credentials?: Record<string, { name?: string; data?: Record<string, unknown> }>;
+  nodes?: Record<string, Record<string, { parameters?: Record<string, unknown>; credentials?: Record<string, string | null> }>>;
+  triggers?: Record<string, Record<string, TriggerRule>>;
+}
 ${opts.declareProcess ? PROCESS_DECL : ''}`;
 }
 

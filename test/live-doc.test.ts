@@ -33,3 +33,15 @@ test('n8c fields win over a colliding body field', () => {
   assert.equal(doc.checksum, 'real');
   assert.equal(doc.localId, 'p3');
 });
+
+test('a resolved body is what the runtime reads; the nested body stays as the files wrote it', () => {
+  const d = { localId: 'k', name: 'k', body: { key: 'k', content: 'call {{n8c:workflow:main}}' }, checksum: 'c', resolved: { key: 'k', content: 'call W1' } };
+  const doc = liveStorageDoc('promptContents', d) as any;
+  assert.equal(doc.content, 'call W1');
+  assert.deepEqual(doc.body, d.body);
+  assert.deepEqual(doc.resolved, d.resolved);
+  // Other kinds keep it as a field of its own.
+  assert.deepEqual((liveStorageDoc('prompts', d) as any).resolved, d.resolved);
+  // No resolved body: no key at all, so Mongo stores no null for it.
+  assert.equal('resolved' in liveStorageDoc('prompts', { ...d, resolved: undefined }), false);
+});

@@ -3,7 +3,7 @@
 These diagrams are maintained with the code: any PR that changes a flow shown here updates the diagram (same rule as the 100% coverage gate).
 
 Every arrow is a real call or data flow in `src/`; dotted or dashed lines are not call arrows: diagram 12's dotted arrow is n8n reading
-the DB (outside n8c), and dashed lines in diagrams 6, 9 and 10 are sequence replies or class relations. The **Source** line under each diagram names the files and functions it depicts;
+the DB (outside n8c), and dashed lines in diagrams 6, 9, 10 and 18 are sequence replies or class relations. The **Source** line under each diagram names the files and functions it depicts;
 re-check those when that code changes. The diagrams use Mermaid 11 syntax, which GitHub renders.
 
 ## Vocabulary
@@ -12,10 +12,13 @@ re-check those when that code changes. The diagrams use Mermaid 11 syntax, which
 |---|---|
 | kind | `workflows`, `credentials`, `prompts`, `promptContents` (folder `prompt-contents/`); one descriptor each in `src/entities/` |
 | localId | env-neutral id of an entity: its folder name under `n8c/<kind>/`, never the n8n id |
-| definitions | per-env mapping localId → n8n id (credentials: `{ id, name, updatedAt }`; workflows: the id string) |
+| environment | one n8n with its own database, env file and n8n ids, chosen with `-e <name>`; the **default environment** is `defaultEnv` in `n8c.config.json` (`default` when absent). Every environment shares one tree of files |
+| overlay | `n8c.overlay.<env>.ts` next to `n8c.config.json`: what differs in one environment (diagram 16) |
+| token | `{{n8c:workflow:<localId>}}`: how a file names another workflow; replaced by the environment's n8n id when a body is compared or pushed |
+| definitions | per-env mapping localId → n8n id (credentials: `{ id, name, updatedAt }`; workflows: the id string); also, under the kind `refusedDescriptions`, the workflow descriptions an n8n refused |
 | live doc | the last applied or pulled body of an entity, as stored in the DB |
 | version, generation | a snapshot of one kind's live docs under a `versionId`; one apply or pull snapshots every kind under the same `versionId`, which `n8c list` shows as one generation |
-| state file | `.states/n8c.state.json` (default env) or `.states/n8c.state.<env>.json`: the frozen plan, its server baseline and the apply result |
+| state file | `.states/n8c.state.json` (env `default`) or `.states/n8c.state.<env>.json`: the frozen plan, the environment, n8n host and database it was made for (`target`), its server baseline and the apply result; apply rewrites it after every step |
 
 ## Contents
 
@@ -34,26 +37,33 @@ re-check those when that code changes. The diagrams use Mermaid 11 syntax, which
 13. [Pull and export](#13-pull-and-export)
 14. [CLI commands and context](#14-cli-commands-and-context)
 15. [n8n API clients (2.x / 3.x)](#15-n8n-api-clients-2x--3x)
+16. [From a file to what n8n receives](#16-from-a-file-to-what-n8n-receives)
+17. [Apply: the order of work](#17-apply-the-order-of-work)
+18. [Resuming an apply](#18-resuming-an-apply)
 
 ## 1. Command and data flow
 
-The plan → apply loop, and the pull and restore paths back to files. Each step is detailed in a later
-diagram.
+The plan → apply loop, and the pull and restore paths back to files, for one environment. Each step is
+detailed in a later diagram.
 
 ```mermaid
 flowchart TB
     FILES["n8c/{kind}/{localId}/<br/>metadata.json + apply.ts"]
     UNITS["src/{unit}/<br/>Code-node units"]
-    FILES --> RE["readEntity"]
-    UNITS -->|"buildSources: codeByNode, inlined into the<br/>workflow plan diff (planAgainstServer) and<br/>the staleness checksum (desiredBundleChecksum,<br/>recomputed by plan and by the apply<br/>handler files-unchanged check),<br/>not validateAll"| CP
-    UNITS -->|"codeByNode"| AFS
-    RE -->|"apply re-reads files + codeByNode<br/>(desiredByKind)"| AFS
-    RE --> VAL["validateAll"]
-    RE --> BD["buildDocs:<br/>checksum + beforeSave"]
+    ENVF[".env or .env.{env}<br/>(diagram 14)"]
+    OVL["n8c.overlay.{env}.ts<br/>(diagram 16)"]
+    IDS["n8c/workflow-ids.json<br/>default environment's n8n id<br/>to localId"]
+    FILES --> RT["readTree: readEntity with { env, vars },<br/>then the overlay, once per command<br/>(diagram 16)"]
+    ENVF -->|"vars"| RT
+    OVL --> RT
+    IDS -->|"listedIds"| RT
+    UNITS -->|"buildSources: codeByNode, inlined by readTree<br/>into every consumer below: the plan diff,<br/>the staleness checksum (desiredBundleChecksum)<br/>and apply"| RT
+    RT --> VAL["validateAll"]
+    RT --> BD["buildDocs:<br/>checksum + beforeSave"]
     VAL -->|"a problem<br/>refuses the plan"| CP["computePlan"]
     BD --> CP
     N8N[("n8n Public API")]
-    subgraph db["Store: sqlite (default) or mongodb"]
+    subgraph db["Store: sqlite (default) or mongodb, one database per environment"]
         LIVE[("live docs")]
         DEFS[("definitions:<br/>localId to n8n id")]
         VERS[("versions +<br/>manifests")]
@@ -61,40 +71,43 @@ flowchart TB
     N8N -->|"workflows, credentials,<br/>baseline facts"| CP
     LIVE -->|"prompts, prompt-contents,<br/>credential checksums"| CP
     DEFS --> CP
-    CP -->|"writeState"| STATE[".states/n8c.state.{env}.json"]
-    STATE -->|"readState, then the<br/>files-unchanged check"| GATE["verifyBeforeApply<br/>(drift gate)"]
+    CP -->|"writeState (target: environment,<br/>n8n host, database)"| STATE[".states/n8c.state.{env}.json"]
+    STATE -->|"readState, planMisfit, then the<br/>files-unchanged check"| GATE["verifyBeforeApply<br/>(drift gate)"]
     N8N -->|"fresh facts"| GATE
     GATE -->|"block or stop"| HALT(["exit 1, nothing applied"])
-    GATE -->|"proceed"| AFS["applyFromState"]
+    GATE -->|"proceed"| AFS["applyFromState<br/>(diagrams 3, 17, 18)"]
     CP -->|"apply --force:<br/>fresh plan, no gate"| AFS
+    RT -->|"apply reads the tree again<br/>(readWork)"| AFS
     AFS -->|"push, archive, delete,<br/>activate, deactivate<br/>(n8nVersion 2: POST activate, deactivate,<br/>3: POST publish, unpublish,<br/>diagram 15). Refuses up front<br/>without an n8n client when a workflow<br/>or credential row is pending"| N8N
     AFS -->|"upsertLive, putLive"| LIVE
-    AFS -->|"putDefinitions"| DEFS
+    AFS -->|"putDefinitions, as soon as<br/>n8n returns an id"| DEFS
     AFS -->|"createSnapshot +<br/>markActive"| VERS
+    AFS -->|"onProgress: writeState<br/>after every step"| STATE
     AFS -->|"state.applied"| CLI["CLI (cli.ts apply handler)"]
     CLI -->|"refreshed baseline +<br/>writeState"| STATE
     N8N -->|"listWorkflows,<br/>listCredentials"| PULL["n8c pull"]
     PULL -->|"putLive"| LIVE
     PULL -->|"putDefinitions"| DEFS
     PULL -->|"commitPullGeneration"| VERS
-    PULL -->|"exportDocs"| FILES
-    VERS -->|"n8c restore:<br/>exportVersion"| FILES
+    PULL -->|"exportDocs: only in the default<br/>environment, or with --force<br/>(diagram 13)"| FILES
+    VERS -->|"n8c restore: planVersion,<br/>writeExport (diagram 8)"| FILES
 ```
 
-**Source:** `src/cli.ts` (plan, apply, pull, restore handlers), `src/engine/state.ts` (`computePlan`, `writeState`, `readState`, `desiredBundleChecksum`), `src/engine/apply-state.ts` (`applyFromState`), `src/engine/verify.ts` (`verifyBeforeApply`, `refreshedServerFacts`), `src/engine/apply.ts` (`buildDocs`), `src/engine/validate.ts` (`validateAll`), `src/layout.ts` (`readEntity`), `src/engine/build.ts` (`buildSources`), `src/engine/pull.ts`, `src/engine/pull-prompts.ts`, `src/engine/transfer.ts` (`exportDocs`, `exportVersion`).
+**Source:** `src/cli.ts` (plan, apply, pull, restore handlers), `src/engine/state.ts` (`computePlan`, `writeState`, `readState`, `planMisfit`, `desiredBundleChecksum`), `src/engine/apply-state.ts` (`applyFromState`), `src/engine/apply-run.ts`, `src/engine/apply-workflows.ts`, `src/engine/verify.ts` (`verifyBeforeApply`, `refreshedServerFacts`), `src/engine/apply.ts` (`readTree`, `buildDocs`), `src/engine/validate.ts` (`validateAll`), `src/layout.ts` (`readEntity`), `src/overlay.ts`, `src/engine/build.ts` (`buildSources`), `src/engine/pull.ts`, `src/engine/pull-prompts.ts`, `src/engine/transfer.ts` (`planExport`, `exportDocs`, `planVersion`, `writeExport`).
 
 ## 2. Plan: workflow diff
 
-`planAgainstServer` diffs each workflow file against the live n8n body (`planDiff` compares nodes,
-then pushed fields, then the active flag); `computePlan` turns the rows into plan resources.
-Credentials and prompts are planned differently (diagrams 5 and 12).
+`planAgainstServer` diffs each workflow of the environment against the live n8n body, as a push would send
+it (`planDiff` compares nodes, then pushed fields, then the active flag); `computePlan` turns the rows into
+plan resources. Credentials and prompts are planned differently (diagrams 5 and 12).
 
 ```mermaid
 flowchart TD
-    PAS["planAgainstServer"] --> DES["desired = buildDocs(workflows,<br/>codeByNode): src/unit code<br/>inlined as apply pushes it"]
+    PAS["planAgainstServer"] --> DES["desired = the tree's workflow entries:<br/>src/unit code inlined and the<br/>overlay applied, as apply pushes it<br/>(excluded ones have no row)"]
+    DES --> PW["prepareWorkflow: credentials mapped,<br/>writable keys only, references replaced<br/>by this environment's ids, settings the<br/>files dropped cleared where n8n lets them be<br/>(errorWorkflow, timezone, executionTimeout),<br/>forbid checked: a hit fails the plan"]
     PAS --> SRV["server = workflow.pullFromServer<br/>listWorkflows with descriptions<br/>(diagram 15), a description kept<br/>only when it is non-empty text.<br/>localId = meta.n8cLocalId,<br/>else the env mapping,<br/>else a new UUID"]
     PAS --> CM["credMap = credIdMap(<br/>credential definitions)"]
-    DES --> HAS{"server body with<br/>the same localId?"}
+    PW --> HAS{"server body with<br/>the same localId?"}
     SRV --> HAS
     SRV -->|"no file has<br/>its localId"| REM["removed: carries<br/>archived + serverId"]
     HAS -->|"no"| NEW["new: every node new<br/>setActive true if the<br/>file sets active"]
@@ -113,6 +126,8 @@ flowchart TD
     OTH --> ACT
     ACT["activeChanged: the file's<br/>active flag differs<br/>from the server's"] --> DEC{"a node not identical,<br/>a field reported,<br/>or activeChanged?"}
     DEC -->|"yes"| CHG["changed: nodes + fields,<br/>setActive = file value<br/>if activeChanged"]
+    CHG --> SPL["splitChanges against the version<br/>last applied here (the live doc):<br/>changes in your files / changed on n8n;<br/>no such version: one group"]
+    PW --> KEPT["removedFromFiles: what the last applied<br/>version had, the files no longer have<br/>and n8n has. Cleared where n8n lets it be,<br/>else kept: listed, not a change"]
     DEC -->|"no"| IDN["identical"]
     NEW --> ROW{"computePlan:<br/>row to resource"}
     CHG --> ROW
@@ -134,137 +149,109 @@ flowchart TD
   `listWorkflows` for descriptions, one extra GET per workflow, or a description edit would plan forever and
   removing one would never plan. n8n reports "none" as `null`, and n8n 2.16+ rejects `null` in a push, so
   only non-empty text is kept.
-- `plan` prints the reported fields, then the changed node names (`renderChangedParts` in `cli.ts`).
+- `plan` prints the reported fields, then the changed node names (`renderChangedParts` in `cli.ts`),
+  then under each changed workflow the two groups of `splitChanges`, and after the summary what n8n keeps
+  (`renderPlanKept`).
+- The comparison is exact: `planDiff` compares the body `prepareWorkflow` makes with n8n's, not `checksum()`,
+  which drops every key named `id`. n8n's own additions (default settings, a `webhookId`, an `id` on a
+  node that had none, an empty `nodeGroups`) and a resource locator's `cachedResultName` and
+  `cachedResultUrl` are no change.
+- A workflow description n8n refused in an earlier apply and that has not changed since is left out of the
+  desired body (`refusedDescriptions`, diagram 15), so it does not plan as a change again.
+- A plan warns about a workflow n8n would refuse to publish: an active workflow whose enabled Execute
+  Workflow node calls a workflow that is inactive, or excluded or without a folder here and shown inactive
+  by n8n (`unpublishable` in `state.ts`).
 
-**Source:** `src/engine/plan.ts` (`planAgainstServer`, `planDiff`, `normalizeCredentials`, `diffPushedFields`), `src/engine/apply.ts` (`diffNodes`, `buildDocs`), `src/entities/workflow.ts` (`pullFromServer`, `WRITABLE`, `WRITABLE_SETTINGS`), `src/engine/cred-map.ts` (`credIdMap`), `src/layout.ts` (`stripManagedMarker`), `src/checksum.ts`, `src/engine/build.ts` (`buildSources`), `src/engine/state.ts` (`computePlan`, workflows block).
+**Source:** `src/engine/plan.ts` (`planAgainstServer`, `planDiff`, `splitChanges`, `normalizeCredentials`, `diffPushedFields`), `src/engine/apply.ts` (`readTree`, `buildDocs`), `src/entities/workflow.ts` (`pullFromServer`, `prepareWorkflow`, `removedFromFiles`, `WRITABLE`, `WRITABLE_SETTINGS`), `src/engine/cred-map.ts` (`credIdMap`), `src/layout.ts` (`stripManagedMarker`), `src/checksum.ts`, `src/engine/build.ts` (`buildSources`), `src/engine/state.ts` (`computePlan`, workflows block).
 
 ## 3. Apply and destroy
 
 `applyFromState` runs the saved plan row by row: push to n8n first, then commit the DB, so a failed
-push never leaves the DB claiming success. Kinds run in a fixed order, so credentials are mapped before
-the workflows that reference them. A failing row is recorded and the loop continues. Rows an earlier
-run of the same saved plan already applied are skipped, and without an n8n client the whole apply is
-refused before it writes anything.
+push never leaves the DB claiming success. Before it writes anything it reads everything (`readWork`) and
+refuses the plan as a whole if anything is wrong. A failing row is recorded and the run continues with
+what does not depend on it. Rows an earlier run of the same saved plan already applied are skipped, and
+without an n8n client the whole apply is refused before it writes anything. The order of work is diagram
+17, and how a stopped apply is continued is diagram 18.
 
 ```mermaid
-stateDiagram-v2
-    direction TB
-    state "For each kind with non-noop rows, in order: credentials, prompts, promptContents (when enabled), workflows" as Kinds {
-        state "Load the kind<br/>desired = desiredByKind (files + codeByNode)<br/>mapping = getDefinitions(env, kind)" as Load
-        state "For each pending row: non-noop, appliedAt not set" as Rows {
-            state action <<choice>>
-            state "Delete" as Delete {
-                state "Resolve the n8n id<br/>workflows: mapping, else the plan's serverId<br/>credentials: the mapping's id<br/>prompts, promptContents: none" as Resolve
-                state target <<choice>>
-                state "archiveWorkflow<br/>round 1: soft, recoverable<br/>(V2 on n8n before 2.15: permanent delete, diagram 15)" as Archive
-                state "deleteWorkflow<br/>round 2: permanent" as Purge
-                state "deleteCredential<br/>permanent" as DelCred
-                state "Forget it locally<br/>remove the mapping entry<br/>putLive(kind, live docs minus this one)" as Forget
-                [*] --> Resolve
-                Resolve --> target
-                target --> Archive : live workflow
-                target --> Purge : archived workflow
-                target --> DelCred : mapped credential
-                target --> Forget : no id
-                Archive --> Forget : done, or HTTP status 404
-                Purge --> Forget : done, or HTTP status 404
-                DelCred --> Forget : done, or HTTP status 404
-                Forget --> [*]
-            }
-            state "Create or update" as Upsert {
-                state serverKind <<choice>>
-                state "pushToServer(doc, new or changed)<br/>merge the returned ids into mapping" as Push
-                state "activateWorkflow or deactivateWorkflow<br/>n8nVersion 2: POST activate or deactivate<br/>n8nVersion 3: POST publish or unpublish" as SetActive
-                state "upsertLive(kind, doc)" as Commit
-                [*] --> serverKind
-                serverKind --> Push : workflows or credentials
-                serverKind --> Commit : DB-only kind
-                Push --> SetActive : workflow row with setActive
-                Push --> Commit : otherwise
-                SetActive --> Commit
-                Commit --> [*]
-            }
-            state "row ok, appliedAt stamped on the plan row" as Ok
-            state "row failed, error recorded" as Failed
-            [*] --> action
-            action --> Delete : delete
-            action --> Upsert : create or update, doc found
-            action --> Failed : desired doc missing
-            Delete --> Ok
-            Upsert --> Ok
-            Delete --> Failed : a step throws, HTTP status 404 counts as done
-            Upsert --> Failed : a step throws
-            Ok --> [*]
-            Failed --> [*]
-        }
-        state saved <<choice>>
-        state "putDefinitions(env, kind, mapping)" as SaveDefs
-        [*] --> Load
-        Load --> Rows
-        Rows --> saved
-        saved --> SaveDefs : a row succeeded, or n8n assigned an id to a row that then failed
-        saved --> [*] : no row succeeded and no id assigned
-        SaveDefs --> [*]
-    }
-    state clientCheck <<choice>>
-    state "throws: apply needs an n8n connection<br/>nothing applied, nothing written" as Refused
-    state anyChange <<choice>>
-    state "One release: each kind with live docs<br/>createSnapshot(generation) + markActive" as Release
-    state "CLI: refreshedServerFacts" as Refresh
-    state "writeState<br/>applied result + fresh baseline" as Saved
-    state "writeState<br/>no baseline, serverListed false" as Blind
-    [*] --> clientCheck : applyFromState
-    clientCheck --> Refused : no n8n client, and a pending workflow or credential row
-    clientCheck --> Kinds : otherwise
-    Refused --> [*]
-    Kinds --> anyChange
-    anyChange --> Release : something changed
-    anyChange --> Refresh : nothing changed
-    Release --> Refresh
-    Refresh --> Saved : facts read
-    Refresh --> Blind : read failed
-    Saved --> [*]
-    Blind --> [*] : the next apply of this plan stops at the drift gate
+flowchart TD
+    IN["apply, restore --apply, apply --force"] --> MIS{"planMisfit (not --force):<br/>a state file without target,<br/>another environment, n8n host or<br/>database, or already applied completely?"}
+    MIS -->|"yes"| REF0(["refused, with the next step:<br/>run n8c plan again"])
+    MIS -->|"no"| STALE{"files changed<br/>since plan?"}
+    STALE -->|"yes"| REF0
+    STALE -->|"no"| GATE["verifyBeforeApply<br/>(drift gate, diagram 9)"]
+    GATE -->|"stop or block"| REF1(["exit 1, nothing applied"])
+    GATE -->|"proceed"| CL{"an n8n client,<br/>or no workflow or<br/>credential row?"}
+    CL -->|"no client, such a row"| REF2(["throws: apply needs an<br/>n8n connection, nothing written"])
+    CL -->|"yes"| OPEN["ApplyRun.open: this environment's<br/>workflow and credential mappings"]
+    OPEN --> RW["readWork, reads only: the tree, n8n's list,<br/>references resolved, forbid, excluded rows"]
+    RW -->|"a problem"| REF3(["throws: this plan cannot be applied (n),<br/>nothing was changed, every problem listed"])
+    RW --> REL0{"state.release.versionId:<br/>a release was being written?"}
+    REL0 -->|"yes"| WR0["finish that release first"]
+    REL0 -->|"no"| CO
+    WR0 --> CO["carryOut: the order of work (diagram 17)<br/>each row: appliedAt stamped, state saved"]
+    CO --> ANY{"something changed?<br/>(state.release)"}
+    ANY -->|"yes"| WR["writeRelease: every kind with live docs<br/>createSnapshot(generation) + markActive"]
+    ANY -->|"no"| RF
+    WR --> RF["CLI: refreshedServerFacts, then writeState:<br/>applied result + fresh baseline<br/>(none if the read failed)"]
+    RF --> EX["printApplied: exit 1<br/>when any row failed"]
+    subgraph DEL["A delete row"]
+        direction TB
+        D0["resolve the n8n id: workflows: mapping,<br/>else the plan's serverId; credentials: the<br/>mapping's id; prompts: none"] --> D1{"target"}
+        D1 -->|"live workflow"| DA["unpublish if published, then archiveWorkflow<br/>round 1: soft, recoverable<br/>(V2 on n8n before 2.15: permanent delete, diagram 15)"]
+        D1 -->|"archived workflow"| DP["deleteWorkflow<br/>round 2: permanent"]
+        D1 -->|"mapped credential"| DC["deleteCredential, permanent"]
+        D1 -->|"no id, or a prompt"| DF
+        DA --> DF["forget it locally: mapping entry removed,<br/>putLive without it"]
+        DP --> DF
+        DC --> DF
+        D2["another workflow that failed<br/>and is live still names it:<br/>not deleted, because workflow X failed"] -.-> D1
+    end
+    CO -.-> DEL
 ```
 
 - Removing a workflow that has no file takes two `--destroy` rounds. Round 1 archives a live workflow
   (recoverable); n8n keeps listing it, so the next `plan --destroy` plans it again with
   `archived: true`, and round 2 deletes it permanently. A workflow made in the n8n UI has no mapping,
-  so its id is the `serverId` the plan recorded.
+  so its id is the `serverId` the plan recorded. An excluded workflow (the overlay) is never planned for
+  deletion when n8c has its id recorded in this environment; one that is on n8n without a recorded id
+  cannot be recognised, so `plan --destroy` lists it (see the limits in the README).
 - "Already gone" means the error's HTTP status is 404 (`err.status`), never the message text, which also
   carries the request path and response body. On n8n 2.0 to 2.14 `archiveWorkflow` has no endpoint to call,
   so the V2 client deletes the workflow permanently in round 1 (diagram 15).
 - Credentials are deleted permanently in one round; prompts and prompt-contents only leave the DB.
 - The refresh and `writeState` steps belong to the CLI (`apply`, and `restore --apply`); `apply` exits 1
-  when any row failed.
+  when any row failed, also through `restore --apply`.
 - Without an n8n client (for example `N8N_BASE` unset when applying a plan saved with it) `applyFromState`
   throws before any write, naming the number of workflow and credential changes it could not deploy.
   Prompts, noop rows and rows an earlier attempt applied do not need a client, so they do not block.
   Skipping the pushes while still committing live docs, mappings and a release would record a deploy
   that never happened.
-- A saved plan applies each row at most once. A successful row is stamped `appliedAt`, and the CLI writes
-  the state back, so running `apply` again after a partial failure skips the stamped rows (the CLI prints
-  how many) and redoes only the failed or unreached ones. That is how a retry avoids re-creating a
-  credential: a `create` POSTs again even when the first attempt's mapping exists, and a workflow would
-  be re-PUT and republished. The drift gate (diagram 9) still checks the stamped rows' entities, so a
-  retry stops if one of them changed on n8n since.
-- The mapping is stored whenever `pushToServer` returned ids, even if the row then fails (n8n refusing to activate
-  a new workflow, say): the failed row does not commit its live doc or stamp `appliedAt` and does not count toward
-  the release, but its created id is kept, so the retry updates that workflow instead of creating a second one.
+- A saved plan applies each row at most once. A successful row is stamped `appliedAt` and the state is saved
+  (written to a temporary file and renamed), so running `apply` again after a partial failure skips the
+  stamped rows (the CLI prints how many) and redoes only the failed or unreached ones. The drift gate
+  (diagram 9) still checks the stamped rows' entities, so a retry stops if one of them changed on n8n since.
+- A new n8n id is saved to the definitions as soon as n8n returns it (`ApplyRun.saveId`), before the row
+  is finished, so a failed row keeps what n8n made and the retry updates it instead of creating a second one.
+  Error text stored in the state file is masked (`maskSecrets`).
+- `restore --apply` saves its progress after every step the same way, and is refused outside the default
+  environment without `--force` (diagram 8).
 
-**Source:** `src/engine/apply-state.ts` (`applyFromState`, `pendingRows`, the no-client guard), `src/engine/state.ts` (`activeKinds`, `desiredByKind`, `Resource.appliedAt`), `src/entities/workflow.ts` and `src/entities/credential.ts` (`pushToServer`), `src/n8n/base.ts` (`archiveWorkflow`, `deleteWorkflow`, `deleteCredential`), `src/n8n/v2.ts` (`archiveWorkflow` fallback, and `activateWorkflow` / `deactivateWorkflow` as /activate and /deactivate) and `src/n8n/v3.ts` (the same two verbs as /publish and /unpublish), `src/engine/verify.ts` (`refreshedServerFacts`), `src/cli.ts` (apply and restore handlers).
+**Source:** `src/engine/apply-state.ts` (`applyFromState`, `readWork`, `carryOut`, `writeRelease`, the no-client guard), `src/engine/apply-run.ts` (`ApplyRun`), `src/engine/apply-workflows.ts` (`deleteWorkflows`, `stillNamedBy`), `src/engine/state.ts` (`planMisfit`, `writeState`, `activeKinds`, `Resource.appliedAt`), `src/entities/workflow.ts` and `src/entities/credential.ts` (`pushToServer`, `pushCredential`), `src/n8n/base.ts` (`archiveWorkflow`, `deleteWorkflow`, `deleteCredential`), `src/n8n/v2.ts` (`archiveWorkflow` fallback, and `activateWorkflow` / `deactivateWorkflow` as /activate and /deactivate) and `src/n8n/v3.ts` (the same two verbs as /publish and /unpublish), `src/engine/verify.ts` (`refreshedServerFacts`), `src/cli.ts` (apply and restore handlers).
 
 ## 4. Credential secrets
 
-A credential file references its secret as `process.env.NAME`, and the value is resolved when the file
-is imported. No secret is ever written to a file. The DB stores the resolved secret, encrypted unless
-`credentials.encrypted` is `false` in `n8c.config.json`.
+A credential file references its secret as `process.env.NAME` or, per environment, `vars.require('NAME')`,
+and the value is resolved when the file is imported. No secret is ever written to a file. The DB stores
+the resolved secret, encrypted unless `credentials.encrypted` is `false` in `n8c.config.json`.
 
 ```mermaid
 flowchart TD
-    ENVF[".env or .env.{env}"] -->|"loadEnv"| CTX["buildContext: each key is<br/>copied into process.env unless<br/>the shell already set it"]
-    FILE["n8c/credentials/{localId}/apply.ts<br/>data fields read process.env.MY_TOKEN"] -->|"readEntity imports<br/>the module"| BODY["body.data holds<br/>the resolved secret"]
-    CTX --> BODY
+    ENVF[".env or .env.{env}"] -->|"readEnv: with -e the only source,<br/>else the shell wins"| CTX["buildContext: each key is copied into<br/>process.env unless the shell already set it,<br/>and given to files as vars (registered as secrets)"]
+    FILE["n8c/credentials/{localId}/apply.ts<br/>data fields read process.env.MY_TOKEN<br/>or vars.require('MY_TOKEN')"] -->|"readEntity imports the module,<br/>calls it with { env, vars }"| RAW["the file's body"]
+    CTX --> RAW
+    OVC["overlay credentials.{localId}:<br/>name, data"] -->|"applyOverlay"| BODY["body.data holds<br/>the resolved secret"]
+    RAW --> BODY
     BODY --> VAL{"validateAll"}
     VAL -->|"a data value<br/>is undefined"| E1["plan refused: is the<br/>referenced environment<br/>variable set?"]
     VAL -->|"encryption on,<br/>data present, no<br/>N8C_CREDENTIAL_ENCRYPTION_KEY"| E2["plan refused:<br/>key required"]
@@ -301,8 +288,12 @@ flowchart TD
   default anywhere ends the loop; any other error is rethrown and worded by `explainCredentialError`.
 - The export decrypts the stored body but writes only `name` and `type`; restoring a version whose
   credential data is encrypted therefore needs the key.
+- A plan that would create a credential whose body has no `data` fails, naming the file or the overlay
+  entry that needs one; an update without `data` is allowed (the stored secret stays).
+- Every value read through `vars`, and any `data` the overlay gives, is registered with `registerSecret`, so
+  it is masked in errors and in `--debug` output.
 
-**Source:** `src/context.ts` (`buildContext`), `src/env.ts` (`loadEnv`), `src/layout.ts` (`readEntity`), `src/engine/validate.ts` (`validateAll`, rule 4 and the key check), `src/engine/apply.ts` (`buildDocs`), `src/entities/credential.ts` (`beforeSave`, `beforePush`, `decryptCredentialData`, `pushToServer`, `sendWithSchemaDefaults`, `fillMissingFields`, `credentialFieldDefaults`, `explainCredentialError`, `pullFromServer`), `src/crypto.ts`, `src/engine/types-gen.ts` (`collectFieldDefaults`), `src/engine/transfer.ts` (`exportDocs`, `credentialSource`), `src/n8n/base.ts` (`updateCredential`, `getCredentialSchema`), `src/n8n/v2.ts` and `src/n8n/v3.ts` (`createCredential`), `src/engine/apply-state.ts`.
+**Source:** `src/context.ts` (`buildContext`), `src/env.ts` (`readEnv`), `src/vars.ts` (`createVars`), `src/overlay.ts` (`applyOverlay`), `src/layout.ts` (`readEntity`), `src/engine/validate.ts` (`validateAll`, rule 4 and the key check), `src/engine/apply.ts` (`buildDocs`), `src/entities/credential.ts` (`beforeSave`, `beforePush`, `decryptCredentialData`, `pushToServer`, `sendWithSchemaDefaults`, `fillMissingFields`, `credentialFieldDefaults`, `explainCredentialError`, `pullFromServer`), `src/crypto.ts`, `src/engine/types-gen.ts` (`collectFieldDefaults`), `src/engine/transfer.ts` (`exportDocs`, `credentialSource`), `src/n8n/base.ts` (`updateCredential`, `getCredentialSchema`), `src/n8n/v2.ts` and `src/n8n/v3.ts` (`createCredential`), `src/engine/apply-state.ts`.
 
 ## 5. Credential ids and node bindings
 
@@ -320,7 +311,7 @@ flowchart TD
     AP -->|"putDefinitions"| DEFS
 
     subgraph PLAN["plan: one credential file"]
-        M{"mapped?"}
+        M{"mapped? (a bare n8n id, as an<br/>older database holds it, counts)"}
         L{"listCredentials<br/>succeeded?"}
         S{"mapped id<br/>still on n8n?"}
         D{"name or type differs,<br/>n8n updatedAt differs<br/>from the mapped one<br/>(only checked when the mapping<br/>has an updatedAt, as after a pull),<br/>or the file differs from<br/>the live doc (or none)?"}
@@ -364,8 +355,11 @@ flowchart TD
   saved). A reference only adds an unmapped credential, or supplies a name to an entry that has none
   (a legacy bare-string entry becomes `{ id, name }`). So the plan's "n8n `updatedAt` differs" check stays
   live after a pull and detects credentials edited in the n8n UI.
-- `apply` runs the credentials kind first and saves its mapping before workflows push, so
-  `workflow.beforePush` can bind a credential created in the same apply.
+- `apply` runs the credentials first and saves each credential's mapping as soon as n8n returns its id, before
+  workflows are sent, so a workflow can bind a credential created in the same apply.
+- A mapping in its oldest form, the bare n8n id, is planned as the update that apply makes, not as a create.
+- An overlay node patch can bind a node to another credential per environment (`nodes.<workflow>.<node>.credentials`):
+  the type picks the binding, the value is a credential `localId`, `null` removes it.
 
 **Source:** `src/engine/cred-map.ts` (`credIndex`, `credIdMap`, `resolveCredLocalId`, `normalizeMapping`), `src/entities/credential.ts` (`pullFromServer`, `pushToServer`), `src/engine/environment.ts` (`mapCredentialsFromWorkflows`), `src/engine/pull.ts` (`pullEntity`), `src/engine/state.ts` (credentials block of `computePlan`), `src/engine/validate.ts`, `src/engine/plan.ts` (`normalizeCredentials`), `src/entities/workflow.ts` (`beforePush`), `src/engine/transfer.ts` (`exportDocs`), `src/engine/materialize.ts` (`relinkCredentials`), `src/engine/apply-state.ts`.
 
@@ -389,6 +383,7 @@ classDiagram
         +dropVersion(kind, versionId, session)
         +putDefinitions(env, kind, mapping, session)
         +getDefinitions(env, kind)
+        +definitionEnvs() string[]
         +withTransaction(fn)
         +init()
         +backupDb() BackupDb
@@ -457,6 +452,11 @@ classDiagram
 | `backupDb()` (`db export` / `db import`) | adapter over the collections | throws | throws |
 | built by `createStore` | `database: "mongodb"` | `database: "sqlite"` (the default) | never (tests only) |
 
+- `definitionEnvs()` lists the environments that have definitions in this database. `assertDatabaseForEnv`
+  (called by `plan`, `apply` through `computePlan`, and `pull`) refuses a database that holds other
+  environments' definitions and none of this one, naming `SQLITE_PATH` or `MONGO_DB`, and warns once when
+  this environment already shares one: each environment needs a database of its own (prompt contents are
+  read by n8n from the database, and live docs and history belong to one environment).
 - Only `capabilities.promptContents` is read by the engine (through `ctx.promptContentsEnabled`);
   `db export` / `db import` call `backupDb()` directly and rely on it throwing.
 - MongoStore specifics: `putLive` and `upsertLive` store `liveStorageDoc` (promptContents bodies are
@@ -469,7 +469,7 @@ classDiagram
   `collections` (`resolveCollections`). The sqlite table names are fixed.
 - `quiet-warnings.ts` is imported before `node:sqlite` loads (and by `src/build/inline.ts` before its first `stripTypeScriptTypes` call), to silence exactly those two experimental warnings; every other warning passes through.
 
-**Source:** `src/store/store.ts`, `src/store/factory.ts` (`createStore`), `src/store/mongo.ts`, `src/store/sqlite.ts`, `src/quiet-warnings.ts`, `src/build/inline.ts`, `src/store/memory.ts`, `src/store/collections.ts` (`resolveCollections`, `collectionForKind`), `src/store/live-doc.ts` (`liveStorageDoc`), `src/store/version-docs.ts` (`selectVersionDocs`), `src/engine/cred-map.ts` (`mappingRows`, `normalizeMapping`), `src/engine/backup.ts` (`dumpBackup`, `restoreBackup`), `src/context.ts`.
+**Source:** `src/store/store.ts` (`assertDatabaseForEnv`), `src/store/factory.ts` (`createStore`), `src/store/mongo.ts`, `src/store/sqlite.ts`, `src/quiet-warnings.ts`, `src/build/inline.ts`, `src/store/memory.ts`, `src/store/collections.ts` (`resolveCollections`, `collectionForKind`), `src/store/live-doc.ts` (`liveStorageDoc`), `src/store/version-docs.ts` (`selectVersionDocs`), `src/engine/cred-map.ts` (`mappingRows`, `normalizeMapping`), `src/engine/backup.ts` (`dumpBackup`, `restoreBackup`), `src/context.ts`.
 
 ## 7. Workflow layouts
 
@@ -483,7 +483,7 @@ flowchart TD
     W1 --> RE
     W2 --> RE
     RE["readEntity(root, kind, localId,<br/>codeByNode): reads metadata.json"] --> Q{"workflows kind and<br/>a nodes/ folder?"}
-    Q -->|"no: flat"| FA["import the apply.ts default<br/>export: a value, or a function<br/>called and awaited"]
+    Q -->|"no: flat"| FA["import the apply.ts default<br/>export: a value, or a function<br/>called with { env, vars } and awaited"]
     FA --> FDESC{"body has no description<br/>but metadata.json has one?"}
     FDESC -->|"yes"| FCOPY["copy it into the body"]
     FDESC -->|"no"| FUNIT
@@ -512,6 +512,8 @@ flowchart TD
 - `codeByNode` (diagram 11) replaces a target node's `jsCode` in both layouts. `pull` and `restore` always write
   the flat one, so a unit must still apply there, or its edits would stop deploying after either.
 - In the exploded layout, a `credentials.ts` replaces the node's `metadata.json` credentials.
+- Every file in either layout (`apply.ts`, `code.ts`, `credentials.ts`, `prompt.ts`, `connection.ts`) is
+  called with `{ env, vars }` when its default export is a function (diagram 16).
 - A `connection.ts`, `credentials.ts` or `prompt.ts` that holds only comments counts as absent, so the
   stubs `n8c create node` writes change nothing until filled in. Outside a `"type": "module"` package,
   Node would load such a file as CommonJS and its default export would read as `{}`, wiping the
@@ -546,11 +548,14 @@ flowchart TD
     H -->|"restore and drop<br/>resolve refs here"| R1
     H --> D1
     subgraph RESTORE["n8c restore REF"]
-        R1["resolveGenerationRef: trim,<br/>drop a trailing colon, exact<br/>versionId, else a unique hash<br/>prefix (else an error)"] --> R2["each kind holding<br/>that versionId: exportVersion<br/>= getVersion + exportDocs<br/>(files rewritten)"]
+        R1["resolveGenerationRef: trim,<br/>drop a trailing colon, exact<br/>versionId, else a unique hash<br/>prefix (else an error)"] --> RW{"default environment,<br/>or --force?"}
+        RW -->|"no, and --apply"| RE0["error: add --force"]
+        RW -->|"no"| RN["nothing is written: what differs<br/>is listed, with the reason"]
+        RW -->|"yes"| R2["every kind holding that versionId:<br/>planVersion = getVersion + planExport<br/>(excluded folders left alone; files that<br/>read env or vars, that the overlay changes<br/>or that cannot be evaluated are kept and<br/>listed unless --force), then writeExport<br/>changes all kinds or none"]
         R2 --> RU["workflows: unitOverrides lists each<br/>restored node whose code differs<br/>from its src/ unit build, which<br/>plan and apply deploy instead,<br/>printed as a notice"]
         RU --> R3{"--apply?"}
         R3 -->|"no"| R4["files only: plan and<br/>apply next (active<br/>generation unchanged)"]
-        R3 -->|"yes"| R5["computePlan (no --destroy),<br/>writeState, applyFromState<br/>(message restore REF),<br/>refreshedServerFacts, writeState<br/>no drift gate, a change<br/>makes a new generation"]
+        R3 -->|"yes"| R5["computePlan (no --destroy),<br/>writeState, applyFromState with onProgress:<br/>the state is saved after every step<br/>(message restore REF),<br/>refreshedServerFacts, writeState<br/>no drift gate, a change<br/>makes a new generation;<br/>exit 1 when a row failed"]
     end
     subgraph DROP["n8c drop REF..."]
         D1["resolveGenerationRef<br/>for each ref"] --> D2{"a target<br/>is active?"}
@@ -564,8 +569,11 @@ flowchart TD
   copy (diagram 7). `restore` names each node where the two differ, and says to restore the unit's source
   too (e.g. with git). When a unit does not build, the notice is skipped and the files are still restored;
   `plan` reports the build error.
+- A restored version holds bodies from before references were resolved (tokens), or, in a release made by an
+  older n8c, raw ids. Both are read. Files the restore keeps are listed as not restored, and a
+  `restore --apply` then deploys the files as they are (`--force` restores those too).
 
-**Source:** `src/engine/apply-state.ts` (pass 2), `src/engine/pull.ts` (`isKindChanged`, `commitPullGeneration`), `src/version.ts` (`nextVersionId`), `src/cli.ts` (`readGenerations`, `groupByGeneration`, `resolveGenerationRef`, `renderGeneration`, `printUnitOverrides`; list, pull, restore and drop handlers), `src/engine/build.ts` (`buildSources`, `unitOverrides`), `src/engine/list.ts` (`listEntity`), `src/engine/transfer.ts` (`exportVersion`), `src/store/*` (`createSnapshot`, `markActive`, `listVersions`, `getVersion`, `dropVersion`).
+**Source:** `src/engine/apply-state.ts` (`writeRelease`), `src/engine/pull.ts` (`isKindChanged`, `commitPullGeneration`), `src/version.ts` (`nextVersionId`), `src/cli.ts` (`readGenerations`, `groupByGeneration`, `resolveGenerationRef`, `renderGeneration`, `printUnitOverrides`; list, pull, restore and drop handlers), `src/engine/build.ts` (`buildSources`, `unitOverrides`), `src/engine/list.ts` (`listEntity`), `src/engine/transfer.ts` (`planVersion`, `planExport`, `writeExport`), `src/store/*` (`createSnapshot`, `markActive`, `listVersions`, `getVersion`, `dropVersion`).
 
 ## 9. Drift gate
 
@@ -602,6 +610,7 @@ sequenceDiagram
 
     Op->>CLI: n8c apply
     CLI->>SF: readState
+    CLI->>CLI: planMisfit: another environment, n8n host or<br/>database, no target (older n8c), or already<br/>applied completely? throw
     CLI->>CLI: files changed since plan? throw
     opt n8n configured, no --no-verify, no --force
         CLI->>V: verifyBeforeApply(state)
@@ -622,19 +631,21 @@ sequenceDiagram
         Note over CLI: stop or block: print the reason,<br/>exit 1, apply nothing
     end
     CLI->>SF: writeState(state)
-    CLI->>CLI: applyFromState, may fail partially,<br/>skips rows already applied,<br/>refuses at once without an n8n client
+    CLI->>CLI: applyFromState, may fail partially,<br/>skips rows already applied,<br/>refuses at once without an n8n client,<br/>writeState after every step (onProgress)
     CLI->>V: refreshedServerFacts
     V->>N: listWorkflows, listCredentials
     V-->>CLI: fresh facts, or<br/>undefined on any error
     CLI->>SF: writeState with the fresh facts<br/>(serverListed false if the refresh failed)
 ```
 
-The baseline is refreshed after every apply, even a partial one, so a retry does not see this apply's
+What a stopped apply made is covered too: every n8n answer is recorded as the new baseline
+(`recordFact`), and ids that existed when the plan was made are kept in `state.known`, so what an unclear
+create made is told from what was there before (diagram 18). The baseline is refreshed after every apply, even a partial one, so a retry does not see this apply's
 own writes as drift. `apply --force` plans fresh and skips the gate. The retry skips the rows that
 attempt already applied (diagram 3), but the gate still compares their entities with the refreshed
 baseline.
 
-**Source:** `src/engine/state.ts` (`computePlan`), `src/engine/verify.ts` (`readServerFacts`, `verifyBeforeApply`, `touchedFromState`, `driftFor`, `refreshedServerFacts`), `src/cli.ts` (plan and apply handlers).
+**Source:** `src/engine/state.ts` (`computePlan`, `planMisfit`), `src/engine/verify.ts` (`readServerFacts`, `verifyBeforeApply`, `touchedFromState`, `driftFor`, `refreshedServerFacts`), `src/cli.ts` (plan and apply handlers).
 
 ## 10. MCP server
 
@@ -746,7 +757,7 @@ flowchart TD
         EX --> PID["localId reused by provenance:<br/>workflow, node, type, index<br/>(seeded from every version<br/>+ live), else a new UUID"]
         PID --> PLIVE[("prompts live docs<br/>content, type, source")]
         PLIVE -->|"pull export:<br/>writeEntity"| PFILE["n8c/prompts/{localId}/<br/>metadata.json + apply.ts"]
-        PFILE -->|"plan: buildDocs vs<br/>getLive checksums"| PACT["create, update or noop<br/>live doc without a file:<br/>orphan, or with<br/>--destroy a delete"]
+        PFILE -->|"plan: buildDocs, then resolvePromptDocs<br/>(references replaced, forbid checked), vs<br/>getLive checksums"| PACT["create, update or noop<br/>live doc without a file:<br/>orphan, or with<br/>--destroy a delete<br/>(an excluded one: no row)"]
         PACT -->|"apply: no n8n call,<br/>upsertLive or putLive"| PLIVE
         PFILE --> VK["validateAll: prompt keys<br/>unique across prompts/<br/>folders and node<br/>prompt.ts files"]
         NPT["nodes/{nodeId}/prompt.ts<br/>(exploded workflow)"] -->|"readEntity<br/>collects it"| VK
@@ -762,6 +773,12 @@ flowchart TD
 ```
 
 - Nothing writes prompt docs back into workflow nodes: a prompt file is versioned and diffed on its own.
+- A prompt's text may hold workflow references. The live doc, which n8n reads for a prompt content, gets
+  them resolved to this environment's ids (`resolved`); the version keeps the body as written. A prompt
+  that names a workflow created in the same apply is written after that workflow's shell (diagram 17).
+- A prompt's `source.workflow` only records where it came from. Pull compares it as a `localId`, whether
+  the file, the database or an older version holds a token, a bare `localId` or an n8n id, and writes it in
+  the form `workflowRefs` asks for. A source that names no workflow of this environment is left as written.
 - A node's `prompt.ts` is only validated. `workflow.collectExtra`, which would store it as a live prompt,
   is called only from `applyEntity` in `src/engine/apply.ts`, and no command calls `applyEntity`.
 
@@ -769,19 +786,23 @@ flowchart TD
 
 ## 13. Pull and export
 
-`n8c pull` makes the DB and the files mirror n8n: fetch every kind, commit one generation if anything
-changed, then rewrite the files.
+`n8c pull` makes the DB mirror n8n: fetch every kind, commit one generation if anything changed, then
+(in the default environment, or with `--force`) rewrite the files. In any other environment it updates that
+environment's ids and database and only reports where the files and its n8n differ, because every
+environment shares the files.
 
 ```mermaid
 flowchart TD
-    START["n8c pull"] --> Q1{"exporting, no -y, and the<br/>n8c root already holds<br/>entity folders?"}
+    START["n8c pull"] --> CHK["refForm (workflowRefs), readTree (an overlay or<br/>workflow-ids.json that cannot be read stops here),<br/>assertDatabaseForEnv"]
+    CHK --> WR{"writes = not --no-export, and<br/>the default environment or --force"}
+    WR --> Q1{"writes, no -y, and the<br/>n8c root already holds<br/>entity folders?"}
     Q1 -->|"no"| W
     Q1 -->|"yes, stdin<br/>is not a TTY"| E1["error: re-run with -y"]
     Q1 -->|"yes, TTY"| ASK{"Continue? y/N"}
     ASK -->|"anything but<br/>y or yes"| ABORT["pull aborted,<br/>nothing changed"]
     ASK -->|"y or yes"| W
     subgraph P1["Phase 1: fetch every kind, no version written yet"]
-        W["workflows: pullEntity<br/>workflow.pullFromServer<br/>(listWorkflows with descriptions,<br/>one GET per workflow, diagram 15)<br/>putDefinitions + putLive"]
+        W["workflows: pullEntity<br/>workflow.pullFromServer<br/>(listWorkflows with descriptions,<br/>one GET per workflow, diagram 15)<br/>putDefinitions + putLive<br/>(what the overlay excludes keeps<br/>its id and document)<br/>workflowRefs token: toTokens"]
         PR["prompts: pullPromptsFromNodes<br/>putLive (diagram 12)"]
         PC["prompt-contents, mongodb only:<br/>pullEntity, no server:<br/>getLive, then putLive"]
         CR["credentials: pullEntity<br/>credential.pullFromServer<br/>(listCredentials)<br/>putDefinitions + putLive"]
@@ -794,21 +815,36 @@ flowchart TD
     GEN --> EXP{"Phase 3:<br/>--no-export?"}
     SAME --> EXP
     EXP -->|"yes"| DBONLY["done, DB only"]
-    EXP -->|"no"| TYPES["writeTypesFile: creates the<br/>n8c root if missing, writes<br/>n8c/n8c.types.ts,<br/>tsconfig.json when missing<br/>(a failure is reported,<br/>pull goes on)"]
-    TYPES --> EACH["exportDocs for each kind<br/>that has docs (a failure is<br/>reported, other kinds go on)"]
-    EACH --> PRUNE["remove entity folders<br/>whose localId is not<br/>in the pulled set"]
-    PRUNE --> KIND{"kind"}
-    KIND -->|"workflows"| WFX["relink node credential ids<br/>to localIds (unmapped:<br/>export fails),<br/>scanWorkflowSecrets warnings,<br/>metadata.json (name, description)<br/>+ apply.ts (the rest,<br/>materializeWorkflowSource)<br/>+ environment.json"]
-    KIND -->|"credentials"| CFX["metadata.json + apply.ts<br/>with name, type and a<br/>commented data hint"]
-    KIND -->|"prompts,<br/>prompt-contents"| PFX["writeEntity:<br/>metadata.json + apply.ts"]
+    EXP -->|"no"| WQ{"writes?"}
+    WQ -->|"yes"| TYPES["writeTypesFile: creates the<br/>n8c root if missing, writes<br/>n8c/n8c.types.ts,<br/>tsconfig.json when missing<br/>(a failure is reported,<br/>pull goes on)"]
+    WQ -->|"no: another environment,<br/>no --force"| NOTE["says no file was changed,<br/>then the same comparison below,<br/>only reporting"]
+    TYPES --> EACH
+    NOTE --> EACH["planExport for each kind that has docs<br/>(a failure is reported, other kinds go on)"]
+    EACH --> EV{"for each pulled entity<br/>(excluded: skipped entirely)"}
+    EV -->|"its files give it already"| HOLD["left as they are, byte for byte"]
+    EV -->|"no folder"| NEWF["written (default environment or --force),<br/>else reported: on n8n, with no files"]
+    EV -->|"files differ"| GUARD{"its source reads env or vars,<br/>the overlay changes it, or it<br/>cannot be evaluated?"}
+    GUARD -->|"yes, and no --force"| KEEP["kept and reported with the<br/>differing fields and the reason"]
+    GUARD -->|"no, default environment,<br/>or --force"| INF{"outside the default environment:<br/>any id of this n8n left that<br/>cannot become a token?"}
+    INF -->|"yes"| KEEP2["not written: reported,<br/>the ids named"]
+    INF -->|"no"| WRITE["rendered: workflows to one apply.ts +<br/>metadata.json with tokens or raw ids<br/>(workflowRefs), credentials, prompts"]
+    EV -->|"folder not pulled"| PRUNE["removed in the default environment<br/>unless its source is guarded;<br/>never with another environment,<br/>never an excluded one"]
+    WRITE --> SWAP["writeExport: new folders written complete,<br/>swapped in by renames, all or none"]
+    PRUNE --> SWAP
+    SWAP --> IDL["default environment: n8c/workflow-ids.json<br/>written when it changed"]
 ```
 
 - A kind whose pulled set is empty is not exported, so its old folders are not pruned.
+- What the overlay excludes is never written, removed or reported, also with `--force`: its folder may be the
+  only copy of its source. Its definition and live doc are kept when n8n does not list it.
+- Which files "read `env` or `vars`" is found by evaluating them with a context that records access
+  (`readCurrent`), not by searching their text.
+- `--force` writes what pull otherwise keeps, with tokens outside the default environment, and deletes none.
 - Prompt-contents is skipped on sqlite (diagram 12).
 - Workflows always export to the flat layout, even when their folder was exploded before; a `src/{unit}`
   still applies to them (diagram 7).
 
-**Source:** `src/cli.ts` (pull handler, `dirHasEntities`, `writeTypesFile`, `printSecretWarnings`), `src/engine/pull.ts` (`pullEntity`, `isKindChanged`, `commitPullGeneration`), `src/engine/pull-prompts.ts`, `src/engine/environment.ts` (`mapCredentialsFromWorkflows`), `src/engine/transfer.ts` (`exportDocs`, `credentialSource`), `src/engine/credential-examples.ts` (`CREDENTIAL_DATA_EXAMPLE`, the data hint), `src/engine/materialize.ts` (`materializeWorkflowSource`), `src/engine/secret-scan.ts` (`scanWorkflowSecrets`), `src/layout.ts` (`writeEntity`), `src/engine/types-gen.ts`.
+**Source:** `src/cli.ts` (pull handler, `dirHasEntities`, `writeTypesFile`, `printSecretWarnings`, `printKept`), `src/engine/pull.ts` (`pullEntity`, `withExcluded`, `isKindChanged`, `commitPullGeneration`), `src/engine/pull-prompts.ts`, `src/engine/environment.ts` (`mapCredentialsFromWorkflows`), `src/engine/transfer.ts` (`planExport`, `exportDocs`, `readCurrent`, `writeExport`, `refForm`, `credentialSource`), `src/engine/refs.ts` (`toTokens`), `src/engine/credential-examples.ts` (`CREDENTIAL_DATA_EXAMPLE`, the data hint), `src/engine/materialize.ts` (`materializeWorkflowSource`), `src/engine/secret-scan.ts` (`scanWorkflowSecrets`), `src/layout.ts` (`writeEntity`), `src/engine/types-gen.ts`.
 
 ## 14. CLI commands and context
 
@@ -817,33 +853,36 @@ build first.
 
 ```mermaid
 flowchart TB
-    ENTRY["cli.ts entry point<br/>strips --pipe and --debug<br/>from argv, no command: help,<br/>errors: message + exit 1"] --> PROG["buildProgram<br/>(commander)"]
+    ENTRY["cli.ts entry point<br/>strips --pipe and --debug<br/>from argv, no command: help,<br/>errors: message + exit 1"] --> PROG["buildProgram<br/>(commander): -e, --allow-shell-env,<br/>--pipe, --debug"]
     PROG --> HOOK["preAction hook<br/>setStyle: TTY, no --pipe,<br/>no NO_COLOR<br/>setDebug: --debug"]
     HOOK --> CMD{"command"}
     CMD --> LOOP["plan, apply, list,<br/>pull, restore, drop<br/>(diagrams 1 to 13)"]
-    CMD --> TY["types: writeTypesFile,<br/>credential types from live<br/>docs + listCredentials,<br/>getCredentialSchema per type,<br/>jsonSchemaToTs,<br/>renderTypesFile,<br/>renderTsconfig"]
+    CMD --> TY["types: writeTypesFile,<br/>credential types from live<br/>docs + listCredentials,<br/>getCredentialSchema per type,<br/>jsonSchemaToTs,<br/>renderTypesFile (also exports<br/>FileContext, EnvOverlay),<br/>renderTsconfig"]
     CMD --> BK["db export, db import:<br/>store.backupDb, then<br/>dumpBackup or restoreBackup<br/>(mongodb only,<br/>other stores throw)"]
     CMD --> INIT["init"]
-    CMD --> CE["create: createEntity<br/>scaffolds a folder<br/>(no store, no n8n)"]
+    CMD --> CE["create: createEntity<br/>scaffolds a folder<br/>(no store, no n8n; reads only<br/>the root from the config)"]
+    CMD --> RC["refs convert: convertRefs<br/>(no n8n: the stored definitions<br/>and n8c/workflow-ids.json)"]
     CMD --> MCP["mcp: startMcpServer<br/>cliPath = argv[1]<br/>(diagram 10)"]
-    INIT -->|"unless --db-only"| IP["initProject: n8c.config.json,<br/>.env.example, .env, .gitignore,<br/>only what is missing"]
+    INIT -->|"unless --db-only"| IP["initProject: n8c.config.json<br/>(with workflowRefs token),<br/>.env.example, .env, .gitignore,<br/>only what is missing"]
     IP -->|"--agents"| AG["renderAgentSection +<br/>upsertAgentsMd: AGENTS.md<br/>section between n8c markers"]
-    INIT -->|"unless --project-only"| IDB["config + loadEnv,<br/>createStore, initDb:<br/>store.init (mongodb without<br/>MONGO_URI: skipped)"]
+    INIT -->|"unless --project-only"| IDB["readConfig + readEnv,<br/>createStore, initDb:<br/>store.init (mongodb without<br/>MONGO_URI: skipped)"]
     LOOP -->|"handler calls<br/>buildContext first"| CFG
     TY -->|"handler calls<br/>buildContext first"| CFG
     BK -->|"handler calls<br/>buildContext first"| CFG
+    RC -->|"handler calls<br/>buildContext first"| CFG
     subgraph CTX["buildContext(cwd, kind, --env)"]
-        CFG["read n8c.config.json<br/>env = --env, else defaultEnv,<br/>else default"] --> ENV["loadEnv: .env or .env.{env}<br/>copied into process.env,<br/>the shell wins"]
-        ENV --> CS["createStore: sqlite (default)<br/>or mongodb (diagram 6)"]
-        CFG --> VER["resolveN8nVersion(n8nVersion):<br/>runs unconditionally, even for<br/>DB-only commands"]
+        CFG["readConfig n8c.config.json:<br/>invalid JSON or not an object: error,<br/>a byte-order mark is skipped<br/>env = --env, else defaultEnv,<br/>else default"] --> ENV["readEnv: .env (env default) or .env.{env}<br/>no -e: the shell wins, a missing file is fine<br/>with -e: the file must exist and is the only source,<br/>a shell value that differs or a connection<br/>variable only the shell has is an error<br/>--allow-shell-env: the shell wins, the file may be missing"]
+        ENV --> PE["file values copied into process.env<br/>unless the shell set them;<br/>registerConnectionSecrets"]
+        PE --> CS["createStore: sqlite (default)<br/>or mongodb (diagram 6)"]
+        CFG --> VER["envSettings: n8nVersion and n8nProjectId,<br/>environments.{env} overrides; every entry<br/>is checked, whichever environment runs<br/>(runs unconditionally, even for DB-only commands)"]
         CS --> NC["createN8nClient(version, N8N_BASE,<br/>N8N_API_KEY, n8nProjectId),<br/>only when N8N_BASE is set<br/>(diagram 15)"]
         VER --> NC
-        NC --> EC["ctx: env, encrypted,<br/>encryptionKey, n8n,<br/>getDefinitions,<br/>promptContentsEnabled"]
+        NC --> EC["ctx: env, isDefaultEnv, encrypted,<br/>encryptionKey, n8n, n8nHost, databaseId,<br/>getDefinitions, promptContentsEnabled,<br/>files { env, vars }, shellOnly"]
     end
     NC -->|"each request"| DBG["debugRequest + debugResponse<br/>printed only with --debug,<br/>request bodies redacted,<br/>only error response bodies printed raw,<br/>success: status only"]
 ```
 
-**Source:** `src/cli.ts` (`buildProgram`, `isEntryPoint`, `writeTypesFile`, init / types / db / create / mcp handlers), `src/context.ts` (`buildContext`), `src/env.ts` (`loadEnv`), `src/store/factory.ts` (`createStore`), `src/engine/init.ts` (`initProject`, `initDb`), `src/engine/agent-context.ts` (`renderAgentSection`, `upsertAgentsMd`), `src/engine/types-gen.ts` (`fetchCredentialTypes`, `jsonSchemaToTs`, `renderTypesFile`, `renderTsconfig`), `src/engine/backup.ts` (`dumpBackup`, `restoreBackup`), `src/engine/generate.ts` (`createEntity`; a credential's `data` from `src/engine/credential-examples.ts`), `src/style.ts`, `src/debug.ts` (`redact`, `debugRequest`, `debugResponse`), `src/n8n/index.ts` (`resolveN8nVersion`, `createN8nClient`), `src/n8n/base.ts` (constructor, `req`).
+**Source:** `src/cli.ts` (`buildProgram`, `isEntryPoint`, `writeTypesFile`, init / types / db / create / refs / mcp handlers), `src/context.ts` (`buildContext`, `readConfig`, `envSettings`), `src/env.ts` (`readEnv`, `readEnvFile`), `src/vars.ts` (`createVars`), `src/engine/refs-convert.ts` (`convertRefs`), `src/store/factory.ts` (`createStore`), `src/engine/init.ts` (`initProject`, `initDb`), `src/engine/agent-context.ts` (`renderAgentSection`, `upsertAgentsMd`), `src/engine/types-gen.ts` (`fetchCredentialTypes`, `jsonSchemaToTs`, `renderTypesFile`, `renderTsconfig`), `src/engine/backup.ts` (`dumpBackup`, `restoreBackup`), `src/engine/generate.ts` (`createEntity`; a credential's `data` from `src/engine/credential-examples.ts`), `src/style.ts`, `src/debug.ts` (`redact`, `debugRequest`, `debugResponse`), `src/n8n/index.ts` (`resolveN8nVersion`, `createN8nClient`), `src/n8n/base.ts` (constructor, `req`).
 
 ## 15. n8n API clients (2.x / 3.x)
 
@@ -885,11 +924,11 @@ flowchart TD
     CW2 -->|"the workflow POST"| SW{"sendWorkflow: body has<br/>a description key?"}
     UW -->|"the PUT"| SW
     SW -->|"no"| SEND["send as is"]
-    SW -->|"yes, and this client saw<br/>it refused before"| SENDN["send without it"]
+    SW -->|"yes, and this client saw it<br/>refused before for this verb<br/>(create and update are tracked apart)"| SENDN["send without it"]
     SW -->|"yes"| SENDD["send with it"]
-    SENDD -->|"400 request/body must NOT<br/>have additional properties<br/>(n8n 2.0 to 2.15)"| SENDN
-    SENDN -->|"ok"| SWW["remember: later calls<br/>leave it out. Warn, naming<br/>the workflow, unless it was<br/>only the n8c-managed marker"]
-    SEND --> SWOUT(["n8n's answer goes back to the caller:<br/>create goes on to the move,<br/>update to its response check"])
+    SENDD -->|"400 request/body must NOT<br/>have additional properties<br/>(create: n8n before 2.16 and 2.17 to about 2.41,<br/>update: n8n before 2.16)"| SENDN
+    SENDN -->|"ok"| SWW["remember for this verb: later calls<br/>leave it out. Warn, naming<br/>the workflow, unless it was<br/>only the n8c-managed marker.<br/>A refused update: apply records<br/>the description (refusedDescriptions)"]
+    SEND --> SWOUT(["n8n's answer goes back to the caller:<br/>create goes on to the move,<br/>update to its response check.<br/>A create that gets no clear answer<br/>(no status, 408, 5xx) fails with<br/>unclear: true, so apply looks it up<br/>instead of sending it again (diagram 18)"])
     SENDD -->|"any other answer"| SWOUT
     SENDN -->|"fails too: some<br/>other key was refused"| SWOUT
     SWW --> SWOUT
@@ -913,13 +952,23 @@ flowchart TD
   deleted permanently (on those releases `DELETE` is a forced delete) and a warning line is printed; any other GET
   error is rethrown. A failing fallback `DELETE` is rethrown wrapped (with `cause`) and never as a 404, because apply
   reads a 404 as "already deleted" and the GET just proved the workflow exists.
-- n8n 2.0 to 2.15 have no workflow description: their schema refuses the key in any form (text, `""` or `null`) with
-  400 "request/body must NOT have additional properties" (live at 2.14.2). n8c sends one for every workflow built
-  from a `nodes/` folder (the `[n8c-managed]` marker), so `sendWorkflow` (V2's create, and the update V3 inherits)
-  sends such a body again without it and has the client leave it out of every later call. Dropping only the marker
-  is silent; a description with real text gets a warning naming the workflow, since `plan` keeps listing it as a
-  change there. If the retry fails as well, its error propagates. n8n 3.x and 2.33+, which `N8nClientV3`'s create
-  targets, all accept a description.
+- Workflow descriptions depend on the n8n version. n8n before 2.16 refuses the key in any form (text, `""` or
+  `null`) on create and on update, with 400 "request/body must NOT have additional properties" (live at
+  2.14.2); 2.16 takes it on both; 2.17 to about 2.41 refuse it when creating and take it when updating; later
+  ones take it on both. n8c sends one for every workflow built from a `nodes/` folder (the `[n8c-managed]`
+  marker). `sendWorkflow` (V2's create, and the update V3 inherits) sends such a body again without it and
+  has the client leave it out of every later call **of that verb**, so a refused create does not stop an
+  update from carrying it. The new workflow's shell has no description, and its content update carries it.
+  Dropping only the marker is silent; a description with real text gets a warning naming the workflow. When
+  an update was refused, apply records that exact description for that workflow and environment
+  (`refusedDescriptions` in the definitions), and plan leaves it out of the desired body until it is edited;
+  after an n8n upgrade it is still not sent until it is edited or something else in the workflow changes. If
+  the retry fails as well, its error propagates. n8n 3.x and 2.33+, which `N8nClientV3`'s create targets, all
+  accept a description.
+- A create that n8n may have carried out (no HTTP status, 408 or a 5xx) is marked `unclear` on the error, and a
+  failed move of a new item says with `removed` whether the item was deleted again; apply reads both
+  (`noClearAnswer`, diagram 18). With `n8nProjectId` set, `createsElsewhere` is true on V2: a new item is first
+  made in the key's own project, so `placeWorkflow` and `placeCredential` finish a move that stopped.
 - n8n's workflow list never includes `description` (live at 2.14.2, 2.48.6 and 3.3.0); `GET /workflows/{id}` does,
   as `null` when there is none. `listWorkflows({ descriptions: true })` completes the rows from that GET, 8 at a
   time; `readServerFacts` needs only `updatedAt` and `active`, so it lists without them.
@@ -941,4 +990,117 @@ flowchart TD
   example a key without `workflow:update`, where nothing was saved) passes through unchanged.
 - `listWorkflows` leaves a row untouched when it carries no `activeVersionId` field.
 
-**Source:** `src/n8n/index.ts` (`resolveN8nVersion`, `createN8nClient`), `src/n8n/base.ts` (`N8nClientBase`: `req`, `listWorkflows`, `fillDescriptions`, `getWorkflow`, `transferWorkflow`, `transferCredential`), `src/n8n/v2.ts` (`N8nClientV2`, `createThenMove`, `sendWorkflow`, `archiveWorkflow`), `src/n8n/v3.ts` (`N8nClientV3`), `src/context.ts` (`buildContext`), `src/engine/init.ts` (`DEFAULT_CONFIG`).
+**Source:** `src/n8n/index.ts` (`resolveN8nVersion`, `createN8nClient`), `src/n8n/base.ts` (`N8nClientBase`: `req`, `rawMessage`, `listWorkflows`, `fillDescriptions`, `getWorkflow`, `transferWorkflow`, `transferCredential`), `src/n8n/v2.ts` (`N8nClientV2`, `createThenMove`, `placeWorkflow`, `sendWorkflow`, `archiveWorkflow`), `src/n8n/v3.ts` (`N8nClientV3`), `src/context.ts` (`buildContext`), `src/engine/init.ts` (`DEFAULT_CONFIG`).
+
+## 16. From a file to what n8n receives
+
+For each environment, in this order. Steps 1 to 3 give the body that `buildDocs` returns and whose
+checksum is taken; steps 4 and 5 happen when a body is compared with n8n and when it is pushed, because
+they depend on the environment's ids.
+
+```mermaid
+flowchart TD
+    F["files of one entity: apply.ts, code.ts,<br/>credentials.ts, prompt.ts, connection.ts"] --> EX{"overlay exclude<br/>lists its localId?"}
+    EX -->|"yes"| OUT(["left out of the tree: not read, compared,<br/>pushed, written or deleted by n8c"])
+    EX -->|"no"| EV["1. evaluate: readEntity imports each file and, for a<br/>function, calls it with { env, vars }.<br/>vars read the environment's env file;<br/>a missing variable stops the plan here"]
+    UN["src/{unit}: buildSources"] -->|"2. codeByNode replaces the<br/>target node's jsCode"| UC["2. put in the built unit code"]
+    EV --> UC
+    UC --> AO["3. applyOverlay: node patches (parameters merged,<br/>credentials bound by type), settings merged,<br/>active, credential name and data, then replace.<br/>Fields whose value is undefined are dropped"]
+    OV["n8c.overlay.{env}.ts: loadOverlay<br/>shape checked, evaluated with { env, vars }"] --> AO
+    AO --> BD["buildDocs: the body and its checksum<br/>(unchanged when n8n assigns an id)"]
+    BD --> CK["validateAll: checkOverlay (patches that point at nothing,<br/>replace keys that matched nothing, exclude and localIds)<br/>and checkTriggers (signIn, inactive, open),<br/>every problem listed at once"]
+    BD --> RR["4. resolveRefs, by prepareWorkflow for a workflow,<br/>resolvePromptDocs for a prompt: tokens and listed ids<br/>become this environment's ids; a reference with no id<br/>here, a malformed token, an unlisted id or an id left<br/>behind is a problem"]
+    IDS["n8c/workflow-ids.json<br/>and the environment's<br/>own definitions"] --> RR
+    RR --> FB{"5. findForbidden: overlay forbid in the<br/>body (keys and values, escapes undone),<br/>and in the host of N8N_BASE"}
+    FB -->|"a hit"| FAIL(["plan fails: every hit with its path;<br/>for the host before any request to it"])
+    FB -->|"none"| CMP["6. plan: compared with n8n (diagram 2)<br/>apply: sent (diagram 17)"]
+    CK --> CMP
+```
+
+- The overlay's own values and every value read through `vars` are registered as secrets, so a message that
+  names a key or a path hides what a variable gave.
+- A prompt or prompt content has no n8n side: its references are resolved and `forbid` is checked before the
+  live doc is written, and the plan compares the resolved body with the stored live doc. Versions keep the
+  unresolved body.
+- `desiredBundleChecksum`, which `apply` compares with the plan's, counts what the overlay excludes, so an
+  entity that becomes excluded makes a saved plan stale. `forbid` is not part of any body, so a change to
+  it does not.
+
+**Source:** `src/engine/apply.ts` (`readTree`, `buildDocs`, `refOptionsFor`, `refLines`, `forbiddenLines`, `hostLines`), `src/layout.ts` (`readEntity`), `src/vars.ts` (`createVars`), `src/overlay.ts` (`loadOverlay`, `applyOverlay`, `checkOverlay`, `checkTriggers`, `findForbidden`), `src/engine/refs.ts` (`resolveRefs`), `src/entities/workflow.ts` (`prepareWorkflow`, `preparePush`), `src/engine/state.ts` (`resolvePromptDocs`, `desiredBundleChecksum`), `src/engine/validate.ts` (`validateAll`, `overlayProblems`), `src/engine/build.ts` (`buildSources`).
+
+## 17. Apply: the order of work
+
+n8n has rules the order must respect: a workflow it publishes may only call workflows that are published, an
+update re-publishes a published workflow, and an error workflow must be published before another workflow
+may name it. So `carryOut` sends in this order.
+
+```mermaid
+flowchart TD
+    C1["1. credentials: create or update<br/>(sendCredential; a new one through ApplyRun.create)<br/>its id is saved as soon as n8n returns it"] --> P1
+    P1["2. prompts and prompt contents that name no<br/>workflow created in this apply: upsertLive,<br/>or removed; their deletes too"] --> SH
+    SH["3. createShells: each new workflow is made as an<br/>unpublished shell: name, no nodes, its staticData.<br/>No description: n8n 2.17 to about 2.41 refuse one here.<br/>Its id is saved at once"] --> P2
+    P2["4. prompts that name a workflow created in this apply:<br/>resolved with the new ids, then written"] --> S1
+    S1["5. send every workflow n8n does not run: its content,<br/>with an errorWorkflow held back until that workflow is<br/>published, and the call that closes a circle disabled"] --> S2
+    S2["6. in publish order, called workflows first<br/>(publishOrder): a workflow n8n runs is updated,<br/>a new one is activated (published) if it has an<br/>enabled trigger other than the manual one"] --> CMP
+    CMP["complete(): a workflow sent in part is sent again<br/>as soon as everything it waited for is published:<br/>the disabled call of a circle, the held back errorWorkflow.<br/>Run after every workflow of step 6"] --> S3
+    S3["7. workflows that are to be inactive: deactivate<br/>(unpublish), then send their content"] --> D1
+    D1["8. workflow deletes: unpublish, then archive<br/>(n8n 2.15 and later) or delete for good"] --> D2
+    D2["9. credential deletes"] --> REL
+    REL["10. one release: every kind snapshotted under one<br/>versionId, written once, at the end"]
+    S2 -.->|"a workflow whose own update failed,<br/>or whatever it refers to"| NP["not published, because workflow X failed:<br/>it is neither published nor updated while live.<br/>Unrelated workflows go on. The row fails, exit code 1"]
+    S2 -.->|"stopped between the two versions<br/>of a circle's workflow"| FIN["the next apply finishes it: it is live with a call<br/>disabled, and the message says so"]
+    S2 -.->|"n8n 2.49 and 3.x publish in the background:<br/>an errorWorkflow set at once<br/>is refused for a moment"| PAT["repeated a few times with pauses<br/>(ApplyRun.patiently) before it counts as failed"]
+    D1 -.->|"a delete is refused for a moment<br/>after an unpublish"| PAT
+```
+
+- A new workflow is never published as a shell. A workflow that calls itself is no circle (n8n allows it), but
+  still needs its own id, so it goes through the shell too.
+- A circle of new workflows is sent with its closing call disabled, published, and sent again with the final
+  content once every member of the circle is published. A workflow n8n already runs never needs this.
+- `staticData` is sent only for a workflow this plan created and that never ran; n8n's runtime state of a live
+  workflow is never sent back.
+- Which references block publishing comes from the plan: `refs.blocksPublish` of each row records the
+  workflows an enabled Execute Workflow node calls by fixed id; `refs.errorWorkflow` the one
+  `settings.errorWorkflow` names. No body or value is stored.
+- A workflow whose update failed, and that is live, is still named by what it calls: n8c does not unpublish or
+  delete a workflow such a workflow still uses (`stillNamedBy`).
+
+**Source:** `src/engine/apply-state.ts` (`carryOut`, `sendCredential`), `src/engine/apply-workflows.ts` (`readWorkflows`, `createShells`, `sendWorkflows`, `orderOf`, `deleteWorkflows`, `markDescription`), `src/engine/apply-run.ts` (`ApplyRun`: `create`, `call`, `change`, `patiently`, `done`, `removed`), `src/engine/publish-order.ts` (`publishOrder`), `src/entities/workflow.ts` (`preparePush`), `src/engine/state.ts` (`resolvePromptDocs`), `src/engine/plan.ts` (`refsOf`).
+
+## 18. Resuming an apply
+
+Progress is saved so that an apply that stops anywhere can be run again on the same plan without making
+anything twice. The state file is replaced in one step (a temporary file, renamed), and `onProgress` is
+called before every call that changes n8n and after every row.
+
+```mermaid
+flowchart TD
+    A["n8c apply again, same saved plan"] --> M{"planMisfit"}
+    M -->|"another environment, n8n host, database,<br/>no target, or applied completely"| X1(["refused: run n8c plan again"])
+    M -->|"a plan that stopped halfway fits"| R["applyFromState: rows with appliedAt are skipped;<br/>a release with a versionId is finished first,<br/>under that id, skipping kinds that have it"]
+    R --> ROW["each pending row"]
+    ROW --> ST{"row.startedAt set?<br/>(a call went out, and its<br/>answer did not say what n8n did)"}
+    ST -->|"no"| SEND["ApplyRun.call: set startedAt,<br/>save the state, send"]
+    ST -->|"yes: a create"| LK["lookUp: list n8n and keep what has this name<br/>(and, for a credential, type), is not in<br/>state.known, belongs to no mapping and, for a<br/>workflow, is not published or archived"]
+    LK --> ONE{"how many?"}
+    ONE -->|"exactly one"| USE["keep it: its id is saved, no second create"]
+    ONE -->|"none"| SEND
+    ONE -->|"several, or any when the plan has<br/>no known list"| STOP["the row fails: look at them on n8n,<br/>delete what does not belong, apply again"]
+    LK -->|"n8n cannot be asked"| NOASK["the row fails; startedAt stays,<br/>so the next apply looks again"]
+    SEND --> ANS{"answer"}
+    ANS -->|"clear (ok, or a refusal)"| CLR["startedAt cleared, id saved at once,<br/>row done: appliedAt stamped, state saved"]
+    ANS -->|"no clear answer: no status,<br/>408 or 5xx"| LK2["look it up in the same run"]
+    LK2 -->|"found"| USE
+    LK2 -->|"none listed"| MSG["fails: look for it on n8n, then run n8c apply again"]
+    LK2 -->|"the lookup failed too"| MSG2["fails: n8n may have made it already:<br/>the next n8c apply looks for it first"]
+    NEWP["n8c plan again after a stop"] -.->|"unanswered(): the new plan's create rows<br/>take startedAt over, and state.known keeps<br/>the ids that were there before"| ST
+```
+
+- A recorded n8n id that n8n no longer has is made again (a credential's update answering 404 for a `create`
+  row; a workflow's GET answering 404): nothing may name the old id any more.
+- A progress callback that throws stops the apply with `apply stopped, because its progress could not be
+  saved`: without a saved state, a create that n8n carried out could not be recognised.
+- Rows that failed are reported with masked text in `state.applied.failed`; the next run redoes only them
+  and what was never reached.
+
+**Source:** `src/engine/apply-run.ts` (`ApplyRun`: `create`, `lookUp`, `call`, `save`, `saveId`), `src/engine/apply-state.ts` (`applyFromState`, `writeRelease`), `src/engine/state.ts` (`planMisfit`, `writeState`, `unanswered`, `State.known`, `Resource.startedAt`), `src/n8n/v2.ts` (`unclear`, `createThenMove`).

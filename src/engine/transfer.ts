@@ -1,14 +1,20 @@
-import type { Store } from '../store/store.ts';
+import type { Store, Doc } from '../store/store.ts';
 import type { EntityDescriptor, EntityContext } from '../entities/types.ts';
-import { checksum } from '../checksum.ts';
+import { canonicalize, checksum } from '../checksum.ts';
 import { nextVersionId } from '../version.ts';
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
-import { writeEntity, entityDir, listEntityIds } from '../layout.ts';
-import { materializeWorkflowSource } from './materialize.ts';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { readEntity, writeEntity, entityDir, listEntityIds, stripManagedMarker } from '../layout.ts';
+import { applyOverlay, isExcluded, overlayPath, type EnvOverlay } from '../overlay.ts';
+import { registerSecret } from '../mask.ts';
+import { materializeWorkflowSource, relinkCredentials } from './materialize.ts';
 import { decryptCredentialData } from '../entities/credential.ts';
-import { buildDocs } from './apply.ts';
+import { prepareWorkflow, UNSET_SETTINGS } from '../entities/workflow.ts';
+import { buildDocs, filesOf, readTree, refOptionsFor, type RefLookups } from './apply.ts';
 import { credIndex } from './cred-map.ts';
+import { planDiff } from './plan.ts';
+import { resolveRefs, toTokens } from './refs.ts';
+import { resolvePromptDocs } from './state.ts';
 import { scanWorkflowSecrets } from './secret-scan.ts';
 import { CREDENTIAL_DATA_EXAMPLE } from './credential-examples.ts';
 
@@ -30,84 +36,423 @@ function credentialSource(body: any): string {
     + `  name: ${JSON.stringify(body.name)},\n  type: ${JSON.stringify(body.type)},\n${hint}\n});\n`;
 }
 
-// Export a stored VERSION to files (used by restore / list-then-export). Looks up
-// the version's docs, then renders them. Throws if the version has no docs.
-export async function exportVersion(store: Store, desc: EntityDescriptor, root: string, versionId: string, ctx?: EntityContext): Promise<string[]> {
-  const docs = await store.getVersion(desc.kind, versionId);
-  if (!docs.length) throw new Error(`version ${versionId} not found for ${desc.kind}`);
-  return exportDocs(desc, root, docs, ctx);
+const isRecord = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+const same = (a: unknown, b: unknown): boolean => canonicalize(a) === canonicalize(b);
+const asJson = (v: unknown): unknown => JSON.parse(JSON.stringify(v));
+
+// ---- how references are written --------------------------------------------------
+
+// How files name another workflow: by its n8n ID, or by {{n8c:workflow:<localId>}}.
+export type RefForm = 'id' | 'token';
+
+// What n8c.config.json's workflowRefs asks for. A raw ID in a file is the default
+// environment's, so what comes from any other n8n is written with tokens whatever
+// the config says.
+export function refForm(ctx: EntityContext, config: Record<string, unknown> | undefined): RefForm {
+  const form = config?.workflowRefs ?? 'id';
+  if (form !== 'id' && form !== 'token') throw new Error(`n8c.config.json: workflowRefs must be "token" or "id", not ${JSON.stringify(form)}`);
+  return ctx.isDefaultEnv === false ? 'token' : form;
 }
 
-// Render a set of entity docs to files. Each entity's own folder is WIPED first
-// so a re-export is clean. A workflow becomes a single readable `apply.ts` +
-// `metadata.json`; credentials/prompts export as a leaf apply.ts. Empty input is
-// a no-op (nothing to write) — callers that require a version use exportVersion.
-export async function exportDocs(desc: EntityDescriptor, root: string, docs: import('../store/store.ts').Doc[], ctx?: EntityContext): Promise<string[]> {
-  const warnings: string[] = []; // hardcoded-secret findings (n8c/ is committed)
-  // Mirror the exported set: remove any entity dir whose localId isn't in `docs`.
-  // Every caller passes the FULL set for the kind (a pull, or a full version), so
-  // a dir that's no longer present is an orphan. Without this, dirs left by an
-  // earlier pull (e.g. a prompt whose localId changed) linger and read as phantom
-  // "create" in `plan` forever.
-  const keep = new Set(docs.map((d) => d.localId));
-  for (const id of listEntityIds(root, desc.kind)) {
-    if (!keep.has(id)) rmSync(entityDir(root, desc.kind, id), { recursive: true, force: true });
+const TOKEN = /^\{\{n8c:workflow:([^\s{}]+)\}\}$/;
+const TOKENABLE = /^[^\s{}]+$/; // a folder name with a space or brace cannot be read back from a token
+export const tokenOf = (localId: string): string | undefined => (TOKENABLE.test(localId) ? `{{n8c:workflow:${localId}}}` : undefined);
+
+// The localId of the workflow a prompt's source.workflow names, however it is
+// written: a token, this environment's n8n ID, the default environment's, or
+// already the localId. What names nothing known is returned as it is.
+export function sourceWorkflow(written: unknown, lookups: RefLookups): string {
+  const text = String(written);
+  return TOKEN.exec(text)?.[1] ?? lookups.localIdOf(text) ?? (Object.hasOwn(lookups.listedIds, text) ? lookups.listedIds[text] : text);
+}
+
+// ---- what a folder gives now -----------------------------------------------------
+
+// The built src/ units, by node ID, or why they do not build.
+export interface Units { codeByNode: Record<string, string>; error?: string; }
+const NO_UNITS: Units = { codeByNode: {} };
+
+// One entity as its files give it in this environment. `raw`: before the units and
+// the overlay. `error`: why its files cannot be evaluated; it has no bodies then.
+export interface Current {
+  localId: string; name?: string; raw?: any; body?: any;
+  reads: string[];   // which of env and vars its source read
+  touched: boolean;  // the overlay changes it
+  error?: string;
+}
+
+// A src/ unit replaces its target node's code, as it does for a plan.
+function withUnits(body: any, codeByNode: Record<string, string>): any {
+  if (!Array.isArray(body.nodes)) return body;
+  return { ...body, nodes: body.nodes.map((n: any) => (Object.hasOwn(codeByNode, n.id) ? { ...n, parameters: { ...n.parameters, jsCode: codeByNode[n.id] } } : n)) };
+}
+
+// Whether a source depends on the environment is seen by evaluating it: its text may
+// name vars in a comment only, or pass its context on to a helper without naming it.
+export async function readCurrent(root: string, kind: string, localId: string, ctx: EntityContext, overlay: EnvOverlay | undefined, units: Units = NO_UNITS): Promise<Current> {
+  const files = filesOf(ctx);
+  const read = new Set<string>();
+  const watched = { get env() { read.add('env'); return files.env; }, get vars() { read.add('vars'); return files.vars; } };
+  try {
+    const { metadata, body: raw } = await readEntity(root, kind, localId, {}, watched);
+    if (!isRecord(raw)) throw new Error('its export is not an object');
+    if (kind === 'workflows' && !Array.isArray(raw.nodes ?? [])) throw new Error('its nodes are not a list');
+    const built = kind === 'workflows' ? withUnits(raw, units.codeByNode) : raw;
+    if (kind === 'credentials') registerSecret(built.data);
+    const { body, touched } = applyOverlay(kind, localId, built, overlay);
+    if (kind === 'credentials') registerSecret((body as any).data);
+    // As readTree gives it, so its checksum is the one a plan computes.
+    const defined = Object.fromEntries(Object.entries(body as any).filter(([, v]) => v !== undefined));
+    return { localId, name: metadata.name, raw, body: defined, reads: [...read].sort(), touched };
+  } catch (e) {
+    return { localId, reads: [...read].sort(), touched: false, error: messageOf(e).split('\n')[0] };
   }
-  // For workflows, build n8nCredId → credentialLocalId so exported files
-  // reference credentials by env-neutral localId, not the sticky n8n id.
+}
+
+// A folder with no source holds nothing that could be lost: a metadata.json alone,
+// or an empty folder.
+const hasSource = (root: string, kind: string, localId: string): boolean =>
+  ['apply.ts', 'nodes'].some((name) => existsSync(join(entityDir(root, kind, localId), name)));
+
+// ---- how a folder differs from what is exported ----------------------------------
+
+// What the n8n editor stores next to a workflow's ID for its own display.
+export function withoutCaches(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(withoutCaches);
+  if (!isRecord(v)) return v;
+  return Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'cachedResultName' && k !== 'cachedResultUrl').map(([k, x]) => [k, withoutCaches(x)]));
+}
+
+// Settings n8n adds by itself, or that mean the same as no setting.
+const N8N_SETTINGS: Readonly<Record<string, unknown>> = { callerPolicy: 'workflowsFromSameOwner', availableInMCP: false, executionOrder: 'v1', ...UNSET_SETTINGS };
+
+// `pushed`: what a push of `mine` would change on an n8n holding `theirs`, by field,
+// node name or `active`, compared as a plan does. `unset`: what `theirs` has and
+// `mine` does not name, so a push would leave it.
+async function workflowParts(ctx: EntityContext, localId: string, mine: any, theirs: any, credDefs: Record<string, unknown>): Promise<{ pushed: string[]; unset: string[] }> {
+  const sent = async (b: any) => ({ ...(await prepareWorkflow(ctx, localId, b, credDefs, { plan: true })).body, active: b.active });
+  const [a, b] = [await sent(mine), await sent(theirs)];
+  const d = planDiff(a, b);
+  const pushed = [...(d.fields ?? []), ...d.nodes.filter((n) => n.status !== 'identical').map((n) => n.name), ...(d.setActive === undefined ? [] : ['active'])];
+  const unset = Object.keys(b.settings).filter((k) => a.settings[k] === undefined && b.settings[k] !== N8N_SETTINGS[k]).map((k) => `settings.${k}`);
+  if (a.description === undefined && stripManagedMarker(b.description) !== '') unset.push('description');
+  if (a.nodeGroups === undefined && b.nodeGroups !== undefined) unset.push('nodeGroups');
+  return { pushed, unset };
+}
+
+// The differing top-level fields of a credential or prompt. A credential's data can
+// never be read back from n8n, so it says nothing; a prompt's references are
+// compared as this environment resolves them.
+async function leafParts(ctx: EntityContext, kind: string, mine: any, theirs: any, lookups: RefLookups): Promise<string[]> {
+  if (kind === 'credentials') return ['name', 'type'].filter((k) => !same(mine[k], theirs[k]));
+  const { docs } = await resolvePromptDocs(ctx, kind, [mine, theirs].map((body) => ({ localId: '', name: '', body: asJson(body), checksum: '' })));
+  const [a, b] = docs.map((d): any => {
+    const body: any = d.resolved ?? d.body;
+    return isRecord(body.source) ? { ...body, source: { ...body.source, workflow: sourceWorkflow(body.source.workflow, lookups) } } : body;
+  });
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => !same(a[k], b[k]));
+}
+
+// Are these two bodies the same prompt here, whatever form their references have?
+export const samePrompt = async (ctx: EntityContext, mine: unknown, theirs: unknown, lookups: RefLookups): Promise<boolean> =>
+  !(await leafParts(ctx, 'prompts', mine, theirs, lookups)).length;
+
+// Did pull or restore write this workflow's files, with no change by hand since?
+// Rendering what they give then results in the same text. Such files are kept equal
+// to everything n8n has, editor data included: nobody's work is in them.
+function isGenerated(root: string, c: Current): boolean {
+  const dir = entityDir(root, 'workflows', c.localId);
+  if (readdirSync(dir).some((name) => !['metadata.json', 'apply.ts', 'environment.json'].includes(name))) return false;
+  const { description: _description, ...body } = c.raw;
+  const unix = (text: string) => text.replace(/\r\n/g, '\n');
+  return unix(readFileSync(join(dir, 'apply.ts'), 'utf8')) === unix(materializeWorkflowSource(body));
+}
+
+// ---- the plan --------------------------------------------------------------------
+
+export interface ExportOptions {
+  form?: RefForm;             // refForm's answer (default: raw IDs, and tokens outside the default environment)
+  force?: boolean;            // write what is otherwise kept and reported
+  units?: Units;
+  from?: 'n8n' | 'release';   // what the docs are (default: n8n)
+  idList?: boolean;           // also write workflow-ids.json
+}
+
+// An entity whose folder stays as it is although it differs. `why` is absent outside
+// the default environment, where one reason holds for all of them.
+export interface Kept { kind: string; localId: string; name: string; what: string; why?: string; }
+
+// The changes one export makes to the files, worked out before any of them is made.
+// `write` puts an entity's new files under the folder it is given, in the same place
+// they have under the n8c root.
+export interface ExportPlan {
+  kind: string;
+  writes: { localId: string; write: (root: string) => void }[];
+  removes: string[];
+  idList?: string;    // workflow-ids.json's new text
+  holds: string[];    // the localIds whose files give what was exported, once written
+  kept: Kept[];
+  warnings: string[]; // hardcoded-secret findings (n8c/ is committed)
+}
+
+// Render a set of entity docs to files, and say what stayed as it was. A workflow
+// becomes a single readable `apply.ts` + `metadata.json`; credentials and prompts
+// export as a leaf apply.ts.
+export async function exportDocs(desc: EntityDescriptor, root: string, docs: Doc[], ctx?: EntityContext, opts?: ExportOptions): Promise<ExportPlan> {
+  const plan = await planExport(desc, root, docs, ctx, opts);
+  writeExport(root, [plan]);
+  return plan;
+}
+
+// The same for a stored VERSION.
+export async function exportVersion(store: Store, desc: EntityDescriptor, root: string, versionId: string, ctx?: EntityContext, opts?: ExportOptions): Promise<ExportPlan> {
+  const plan = await planVersion(store, desc, root, versionId, ctx, opts);
+  writeExport(root, [plan]);
+  return plan;
+}
+
+// Throws if the version has no docs.
+export async function planVersion(store: Store, desc: EntityDescriptor, root: string, versionId: string, ctx?: EntityContext, opts?: ExportOptions): Promise<ExportPlan> {
+  const docs = await store.getVersion(desc.kind, versionId);
+  if (!docs.length) throw new Error(`version ${versionId} not found for ${desc.kind}`);
+  return planExport(desc, root, docs, ctx, { ...opts, from: 'release' });
+}
+
+// A caller with no environment (tests, a one-off export): the default one, no IDs.
+const BARE: EntityContext = { env: 'default', encrypted: false, getDefinitions: async () => ({}) };
+
+// What exporting `docs` changes, with nothing changed yet: an error here leaves the
+// files as they are. `docs` is the FULL set for the kind (a pull, or a full version),
+// so a folder that is not in it is an orphan and goes: left behind, it would read as
+// a phantom "create" in every plan.
+//
+// Every environment shares the files, so some are only reported on unless `force` is
+// given: all of them, outside the default environment; and in it, a folder whose
+// source reads env or vars, that the overlay changes, or that cannot be evaluated.
+// Files that already give what is exported stay as they are, to the byte. What the
+// overlay excludes is neither written, removed nor reported, `force` or not: its
+// folder may be the only copy of the source.
+export async function planExport(desc: EntityDescriptor, root: string, docs: Doc[], ctx: EntityContext = BARE, opts: ExportOptions = {}): Promise<ExportPlan> {
+  const { kind } = desc;
+  const { overlay } = await readTree(root, ctx, {}, []);
+  const { units = NO_UNITS, force = false, from = 'n8n' } = opts;
+  const isDefault = ctx.isDefaultEnv !== false;
+  const form = opts.form ?? (isDefault ? 'id' : 'token');
+  const lookups = await refOptionsFor(ctx);
+  const ownIds = byN8nId(await ctx.getDefinitions('workflows'));
+  const credDefs = kind === 'workflows' ? await ctx.getDefinitions('credentials') : {};
+  const folders = listEntityIds(root, kind).filter((id) => !isExcluded(overlay, id));
+  const source = from === 'release' ? 'the release' : kind === 'promptContents' ? 'the database' : 'n8n';
+  const plan: ExportPlan = { kind, writes: [], removes: [], holds: [], kept: [], warnings: [] };
+
+  // A prompt pulled from an excluded workflow is excluded with it.
+  const isOut = (body: any): boolean => kind === 'prompts' && isRecord(body?.source) && isExcluded(overlay, sourceWorkflow(body.source.workflow, lookups));
+  const guardOf = (c: Current): string | undefined =>
+    c.error ? `its files cannot be evaluated (${c.error})`
+      : c.touched ? `${basename(overlayPath('', ctx.env))} changes it`
+      : c.reads.length ? `its source reads ${c.reads.join(' and ')}` : undefined;
+  const keep = (localId: string, name: string | undefined, what: string, why?: string): void => { plan.kept.push({ kind, localId, name: name ?? localId, what, why }); };
+
+  for (const d of docs) {
+    if (isExcluded(overlay, d.localId) || isOut(d.body)) continue;
+    const warn = (): void => { if (kind === 'workflows') for (const f of scanWorkflowSecrets(d.body)) plan.warnings.push(`${d.name} (${d.localId}) → ${f}`); };
+    const current = folders.includes(d.localId) && hasSource(root, kind, d.localId) ? await readCurrent(root, kind, d.localId, ctx, overlay, units) : undefined;
+    const verdict = current ? await compare(current, d) : isDefault || force ? 'write' : { what: `on ${source}, with no files` };
+    if (verdict === 'same') { plan.holds.push(d.localId); if (isDefault) warn(); continue; }
+    if (verdict !== 'write') { keep(d.localId, current?.name ?? d.name, verdict.what, verdict.why); continue; }
+    const { body, stays } = inForm(d.body);
+    if (stays.length) { keep(d.localId, current?.name ?? d.name, `not written, because IDs of this environment's n8n would go into the shared files: ${stays.join('; ')}`); continue; }
+    warn();
+    plan.holds.push(d.localId);
+    plan.writes.push({ localId: d.localId, write: renderEntity(kind, { ...d, body }, ctx, credDefs) });
+  }
+
+  const exported = new Set(docs.map((d) => d.localId));
+  for (const localId of folders.filter((id) => !exported.has(id))) {
+    const orphan = hasSource(root, kind, localId) ? await readCurrent(root, kind, localId, ctx, overlay, units) : undefined;
+    if (isOut(orphan?.body)) continue;
+    const why = orphan && guardOf(orphan);
+    if (isDefault && !why) plan.removes.push(localId);
+    else keep(localId, orphan?.name, `not ${source === 'n8n' ? 'on' : 'in'} ${source}`, isDefault ? why : undefined);
+  }
+  if (opts.idList && isDefault) plan.idList = changedIdList(root, ownIds);
+  return plan;
+
+  // 'same': the files give it already. 'write': replace them. Otherwise what differs,
+  // and why they stay.
+  async function compare(c: Current, d: Doc): Promise<'same' | 'write' | { what: string; why?: string }> {
+    const guard = guardOf(c);
+    if (c.error) return force ? 'write' : { what: '', why: guard };
+    const stay = (parts: string[], why?: string) => ({ what: `differs from ${source} in ${parts.join(', ')}`, why: isDefault ? why : undefined });
+    if (kind !== 'workflows') {
+      const parts = await leafParts(ctx, kind, c.body, d.body, lookups);
+      if (!parts.length) return 'same';
+      return force || (isDefault && !guard) ? 'write' : stay(parts, guard);
+    }
+    if (isDefault && !guard && isGenerated(root, c)) return sameGenerated(c, d) ? 'same' : 'write';
+    const now = await workflowParts(ctx, d.localId, c.body, d.body, credDefs);
+    const pins = isDefault && !same(c.body.pinData ?? {}, (d.body as any).pinData ?? {}) ? ['pinData'] : [];
+    const parts = [...now.pushed, ...now.unset, ...pins];
+    if (!parts.length) return 'same';
+    if (force) return 'write';
+    if (!isDefault || guard) return stay(parts, guard);
+    // Written by hand. It is replaced for a difference its own files make: not for the
+    // code of a src/ unit nor, on a pull, for what n8n has and the files never set.
+    const own = (await workflowParts(ctx, d.localId, c.body, withUnits(d.body, units.codeByNode), credDefs)).pushed;
+    if (from === 'release') own.push(...now.unset);
+    if (!own.length) return stay(parts, 'its files do not set that');
+    return units.error && from === 'n8n' ? stay(parts, `src/ does not build (${units.error})`) : 'write';
+  }
+
+  // Compares all a generated file holds, n8n's own keys included. What the editor
+  // cached next to an ID counts only where files keep it: not beside a token.
+  function sameGenerated(c: Current, d: Doc): boolean {
+    const tokens = form === 'token' || JSON.stringify(c.raw).includes('{{n8c:workflow:');
+    const toLocal = Object.fromEntries(credIndex(credDefs));
+    const all = (body: any): unknown => {
+      const b = resolveRefs(asJson(body) as any, lookups).body;
+      const linked = { ...b, nodes: relinkCredentials(b.nodes ?? [], toLocal) };
+      return tokens ? withoutCaches(linked) : linked;
+    };
+    return c.name === d.name && same(all(c.raw), all(d.body));
+  }
+
+  // A body as the files are to hold it. Outside the default environment nothing that
+  // names a workflow of this n8n may reach them: `stays` lists what could not be
+  // turned into a token.
+  function inForm(body: any): { body: any; stays: string[] } {
+    if (form === 'id' || kind === 'credentials') return { body, stays: [] };
+    const notWorkflow = kind !== 'workflows';
+    const stays: string[] = [];
+    const listedIds = { ...lookups.listedIds, ...ownIds };
+    const known = new Set([...listEntityIds(root, 'workflows'), ...Object.values(listedIds)]);
+    let out: any;
+    if (isDefault) out = toTokens(body, lookups.localIdOf, { notWorkflow });
+    else {
+      // The walk that resolves references, told that no workflow has an ID: it leaves
+      // a token for each workflow it knows, and reports every other ID.
+      const r = resolveRefs(body, { isDefaultEnv: false, notWorkflow, listedIds, idOf: () => undefined, willExist: (id) => known.has(id) && TOKENABLE.test(id) });
+      out = r.body;
+      for (const p of [...r.problems, ...r.notices]) stays.push(`"${p.ref}" in ${p.node === undefined ? p.path : `node "${p.node}" (${p.path})`}`);
+    }
+    if (kind === 'prompts' && isRecord(body.source)) {
+      // A workflow that is gone may have left its raw ID here.
+      const from = sourceWorkflow(body.source.workflow, lookups);
+      if (known.has(from)) out = { ...out, source: { ...out.source, workflow: tokenOf(from) ?? from } };
+      else if (!isDefault) stays.push(`"${from}" in source.workflow`);
+    }
+    return { body: out, stays };
+  }
+}
+
+// ---- workflow-ids.json -----------------------------------------------------------
+
+const ID_LIST = 'workflow-ids.json';
+
+// A workflow mapping the other way round: n8n ID → localId.
+const byN8nId = (defs: Record<string, unknown>): Record<string, string> => Object.fromEntries(Object.entries(defs).map(([localId, id]) => [String(id), localId]));
+
+// The default environment's n8n workflow ID → localId, so every other one can read
+// the raw IDs in the files. Undefined when the file says so already.
+function changedIdList(root: string, ids: Record<string, string>): string | undefined {
+  const text = json(Object.fromEntries(Object.entries(ids).sort(([a], [b]) => (a < b ? -1 : 1))));
+  const file = join(root, ID_LIST);
+  // Line endings aside: a Windows checkout may hold the file with CRLF.
+  return existsSync(file) && readFileSync(file, 'utf8').replace(/\r\n/g, '\n') === text ? undefined : text;
+}
+
+// ---- writing ---------------------------------------------------------------------
+
+// An entity's new files. They are rendered here, so whatever cannot be rendered
+// fails before any file changes; the function returned only writes them.
+function renderEntity(kind: string, d: Doc, ctx: EntityContext, credDefs: Record<string, unknown>): (root: string) => void {
+  if (kind === 'workflows') return writesFiles(kind, d.localId, renderWorkflow(d, credDefs));
+  if (kind === 'credentials') {
+    // decrypt (keeps env: markers) so the file shows markers, not a blob.
+    const body = decryptCredentialData(ctx, d.body as any);
+    return writesFiles(kind, d.localId, { 'metadata.json': json({ name: d.name }), 'apply.ts': credentialSource(body) });
+  }
+  return (root) => writeEntity(root, kind, d.localId, { name: d.name }, d.body);
+}
+
+const json = (value: unknown): string => JSON.stringify(value, null, 2) + '\n';
+
+const writesFiles = (kind: string, localId: string, files: Record<string, string>) => (root: string): void => {
+  const dir = entityDir(root, kind, localId);
+  mkdirSync(dir, { recursive: true });
+  for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
+};
+
+function renderWorkflow(d: Doc, credDefs: Record<string, unknown>): Record<string, string> {
   // n8nCredId → credentialLocalId (UUID-preferring), so exported files reference
   // credentials by env-neutral localId — never the sticky n8n id.
-  let n8nIdToLocal: Record<string, string> = {};
-  let knownLocalIds = new Set<string>();
-  if (desc.kind === 'workflows' && ctx) {
-    const credDefs = await ctx.getDefinitions('credentials');
-    for (const [n8nId, localId] of credIndex(credDefs)) n8nIdToLocal[n8nId] = localId;
-    knownLocalIds = new Set(Object.keys(credDefs)); // refs already relinked to a localId
-  }
-  for (const d of docs) {
-    const dir = entityDir(root, desc.kind, d.localId);
-    if (desc.kind === 'workflows') {
-      // Validate credential refs FIRST — no silent fallback to raw n8n id.
-      const used: Record<string, unknown> = {};
-      for (const node of (d.body as any)?.nodes ?? []) {
-        for (const ref of Object.values<any>(node?.credentials ?? {})) {
-          if (!ref?.id) continue;
-          // relink an n8n id → localId, OR keep a ref that's ALREADY a localId
-          // (idempotent — a re-export of an applied workflow shouldn't throw).
-          const localId = n8nIdToLocal[String(ref.id)] ?? (knownLocalIds.has(String(ref.id)) ? String(ref.id) : undefined);
-          if (!localId) throw new Error(`workflow "${d.name ?? d.localId}": credential ${ref.id}${ref.name ? ` (${ref.name})` : ''} has no localId mapping. ` +
-            `A pull maps every credential referenced by a workflow node, so this usually means the credential is not reachable by your API key — ` +
-            `e.g. it lives in a different n8n project (set \`n8nProjectId\` in n8c.config.json) or the key lacks access to it.`);
-          used[localId] = { name: ref.name };
-        }
-      }
-      for (const f of scanWorkflowSecrets(d.body)) warnings.push(`${d.name} (${d.localId}) → ${f}`);
-      rmSync(dir, { recursive: true, force: true }); // clean before writing
-      mkdirSync(dir, { recursive: true });
-      // The description goes to metadata.json, as in the nodes/ layout: the flat reader
-      // passes it through to the body, and it stays editable there. In apply.ts it would
-      // win over metadata.json, so an edit made in metadata.json would silently do nothing.
-      const { description, ...body } = d.body as any;
-      const meta: any = { name: d.name };
-      if (typeof description === 'string' && description !== '') meta.description = description;
-      writeFileSync(join(dir, 'metadata.json'), JSON.stringify(meta, null, 2) + '\n');
-      writeFileSync(join(dir, 'apply.ts'), materializeWorkflowSource(body, n8nIdToLocal));
-      // environment.json: the credentials this workflow uses, by env-neutral
-      // localId + name — a committed record of the credentials this workflow uses.
-      if (Object.keys(used).length) writeFileSync(join(dir, 'environment.json'), JSON.stringify({ credentials: used }, null, 2) + '\n');
-    } else if (desc.kind === 'credentials') {
-      rmSync(dir, { recursive: true, force: true }); // clean before writing
-      // decrypt (keeps env: markers) so the file shows markers, not a blob.
-      const body = ctx ? decryptCredentialData(ctx, d.body as any) : (d.body as any);
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, 'metadata.json'), JSON.stringify({ name: d.name }, null, 2) + '\n');
-      writeFileSync(join(dir, 'apply.ts'), credentialSource(body));
-    } else {
-      rmSync(dir, { recursive: true, force: true }); // clean before writing
-      writeEntity(root, desc.kind, d.localId, { name: d.name }, d.body);
+  const n8nIdToLocal = Object.fromEntries(credIndex(credDefs));
+  // Validate credential refs FIRST — no silent fallback to raw n8n id.
+  const used: Record<string, unknown> = {};
+  for (const node of (d.body as any)?.nodes ?? []) {
+    for (const ref of Object.values<any>(node?.credentials ?? {})) {
+      if (!ref?.id) continue;
+      // relink an n8n id → localId, OR keep a ref that's ALREADY a localId
+      // (idempotent — a re-export of an applied workflow shouldn't throw).
+      const localId = n8nIdToLocal[String(ref.id)] ?? (Object.hasOwn(credDefs, String(ref.id)) ? String(ref.id) : undefined);
+      if (!localId) throw new Error(`workflow "${d.name ?? d.localId}": credential ${ref.id}${ref.name ? ` (${ref.name})` : ''} has no localId mapping. ` +
+        `A pull maps every credential referenced by a workflow node, so this usually means the credential is not reachable by your API key — ` +
+        `e.g. it lives in a different n8n project (set \`n8nProjectId\` in n8c.config.json) or the key lacks access to it.`);
+      used[localId] = { name: ref.name };
     }
   }
-  return warnings;
+  // The description goes to metadata.json, as in the nodes/ layout: the flat reader
+  // passes it through to the body, and it stays editable there. In apply.ts it would
+  // win over metadata.json, so an edit made in metadata.json would silently do nothing.
+  const { description, ...body } = d.body as any;
+  const meta: any = { name: d.name };
+  if (typeof description === 'string' && description !== '') meta.description = description;
+  const files: Record<string, string> = { 'metadata.json': json(meta), 'apply.ts': materializeWorkflowSource(body, n8nIdToLocal) };
+  // environment.json: the credentials this workflow uses, by env-neutral
+  // localId + name — a committed record of the credentials this workflow uses.
+  if (Object.keys(used).length) files['environment.json'] = json({ credentials: used });
+  return files;
+}
+
+// Make every planned change, or none. The new folders are written complete in a
+// working folder next to the old ones first (a full disk stops there), then swapped
+// in by renames, the old ones moved aside; if one fails, every move is undone. The
+// old folders are deleted last, once everything is in place.
+export function writeExport(root: string, plans: ExportPlan[]): void {
+  if (!plans.some((p) => p.writes.length || p.removes.length || p.idList !== undefined)) return;
+  mkdirSync(root, { recursive: true });
+  const work = mkdtempSync(join(root, '.n8c-export-'));
+  const undo: (() => void)[] = [];
+  const move = (from: string, to: string): void => {
+    mkdirSync(dirname(to), { recursive: true });
+    renameSync(from, to);
+    undo.unshift(() => renameSync(to, from));
+  };
+  // `at`: where a folder or file is below the root, and below new/ and old/.
+  const swap = (at: string, isNew: boolean): void => {
+    if (existsSync(join(root, at))) move(join(root, at), join(work, 'old', at));
+    if (isNew) move(join(work, 'new', at), join(root, at));
+  };
+  try {
+    mkdirSync(join(work, 'new'));
+    for (const p of plans) {
+      for (const w of p.writes) w.write(join(work, 'new'));
+      if (p.idList !== undefined) writeFileSync(join(work, 'new', ID_LIST), p.idList);
+    }
+    for (const p of plans) {
+      for (const w of p.writes) swap(entityDir('', p.kind, w.localId), true);
+      for (const localId of p.removes) swap(entityDir('', p.kind, localId), false);
+      if (p.idList !== undefined) swap(ID_LIST, true);
+    }
+  } catch (e) {
+    try { for (const back of undo) back(); } catch {
+      throw new Error(`${messageOf(e)}; the files it had moved aside could not be put back, and are in ${join(basename(root), basename(work))}: move them back by hand`);
+    }
+    rmSync(work, { recursive: true, force: true });
+    throw e;
+  }
+  rmSync(work, { recursive: true, force: true });
 }
 
 export async function importDir(store: Store, desc: EntityDescriptor, root: string, ctx: EntityContext): Promise<{ versionId: string }> {

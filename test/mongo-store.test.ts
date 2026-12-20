@@ -2,93 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { MongoStore } from '../src/store/mongo.ts';
 import { resolveCollections } from '../src/store/collections.ts';
-
-// ---- Minimal in-memory fake of the slice of the MongoDB driver MongoStore uses.
-// Filters are shallow equality on plain fields (all MongoStore ever queries with);
-// projections are `{f: 0}` (exclude) or `{f: 1}` (include) as MongoStore uses them.
-function matches(doc: any, filter: Record<string, unknown>): boolean {
-  return Object.entries(filter).every(([k, v]) => doc[k] === v);
-}
-function project(doc: any, proj?: Record<string, 0 | 1>): any {
-  if (!proj) return { ...doc };
-  const keys = Object.keys(proj);
-  if (keys.every((k) => proj[k] === 0)) {
-    const out = { ...doc };
-    for (const k of keys) delete out[k];
-    return out;
-  }
-  const out: any = {};
-  for (const k of keys) if (k in doc) out[k] = doc[k];
-  return out;
-}
-
-class FakeCollection {
-  docs: any[] = [];
-  created: { key: unknown; options: unknown }[] = [];
-  indexList: any[] | Error = [{ name: '_id_', key: { _id: 1 } }];
-  dropError?: Error;
-  dropped = false;
-  find(filter: Record<string, unknown> = {}, opts?: { projection?: Record<string, 0 | 1> }) {
-    let rows = this.docs.filter((d) => matches(d, filter)).map((d) => project(d, opts?.projection));
-    const cursor = {
-      sort: (spec: Record<string, 1 | -1>) => {
-        const [[k, dir]] = Object.entries(spec);
-        rows = [...rows].sort((a, b) => (a[k] < b[k] ? -dir : a[k] > b[k] ? dir : 0));
-        return cursor;
-      },
-      toArray: async () => rows,
-    };
-    return cursor;
-  }
-  async findOne(filter: Record<string, unknown>, opts?: { projection?: Record<string, 0 | 1> }) {
-    const d = this.docs.find((x) => matches(x, filter));
-    return d ? project(d, opts?.projection) : null;
-  }
-  async insertOne(doc: any) { this.docs.push({ ...doc }); }
-  async insertMany(docs: any[]) { for (const d of docs) this.docs.push({ ...d }); }
-  async updateOne(filter: Record<string, unknown>, update: { $set: any }, opts?: { upsert?: boolean }) {
-    const d = this.docs.find((x) => matches(x, filter));
-    if (d) Object.assign(d, update.$set);
-    else if (opts?.upsert) this.docs.push({ ...filter, ...update.$set });
-  }
-  async updateMany(filter: Record<string, unknown>, update: { $set: any }) {
-    for (const d of this.docs.filter((x) => matches(x, filter))) Object.assign(d, update.$set);
-  }
-  async deleteOne(filter: Record<string, unknown>) {
-    const i = this.docs.findIndex((x) => matches(x, filter));
-    if (i >= 0) this.docs.splice(i, 1);
-  }
-  async deleteMany(filter: Record<string, unknown>) { this.docs = this.docs.filter((x) => !matches(x, filter)); }
-  async createIndex(key: unknown, options: unknown) { this.created.push({ key, options }); }
-  async indexes() { if (this.indexList instanceof Error) throw this.indexList; return this.indexList; }
-  async drop() { if (this.dropError) throw this.dropError; this.dropped = true; this.docs = []; }
-}
-
-class FakeClient {
-  cols = new Map<string, FakeCollection>();
-  connected = false;
-  closed = false;
-  endSessionCalls = 0;
-  hello: any = { setName: 'rs0' };
-  sessionId: any = { toString: () => 'sess-1' };
-  col(name: string) { if (!this.cols.has(name)) this.cols.set(name, new FakeCollection()); return this.cols.get(name)!; }
-  async connect() { this.connected = true; }
-  async close() { this.closed = true; }
-  db(_name: string) {
-    return {
-      collection: (n: string) => this.col(n),
-      admin: () => ({ command: async () => { if (this.hello instanceof Error) throw this.hello; return this.hello; } }),
-    };
-  }
-  startSession() {
-    const self = this;
-    return {
-      get id() { return self.sessionId; },
-      withTransaction: async (fn: () => Promise<void>) => { await fn(); },
-      endSession: async () => { self.endSessionCalls++; },
-    };
-  }
-}
+import { FakeClient } from './helpers/fake-mongo.ts';
 
 const cols = resolveCollections();
 function make() {
@@ -323,4 +237,28 @@ test('backupDb: names, find, listIndexes, recreate, insert, createIndex', async 
     { key: { q: 1 }, options: { name: 'n1', unique: true } },
     { key: { q: -1 }, options: { name: 'n2' } },
   ]);
+});
+
+test('definitionEnvs: every environment with n8n IDs in the database, sorted, legacy single docs included', async () => {
+  const { client, store } = make();
+  assert.deepEqual(await store.definitionEnvs(), []);
+  await tx(store, (s) => store.putDefinitions('staging', 'workflows', { a: 'W1' }, s));
+  await tx(store, (s) => store.putDefinitions('staging', 'credentials', { c: { id: 'C1', name: 'C' } }, s));
+  client.col(cols.definitions).docs.push({ env: 'default', kind: 'workflows', mapping: { b: 'W2' } });
+  assert.deepEqual(await store.definitionEnvs(), ['default', 'staging']);
+});
+
+test('a live doc keeps its resolved body, which a prompt content shows at the top level; versions keep the body', async () => {
+  const { client, store } = make();
+  const doc = { localId: 'k', name: 'K', body: { key: 'k', content: '{{n8c:workflow:main}}' }, checksum: 'c', resolved: { key: 'k', content: 'W1' } };
+  await tx(store, (s) => store.upsertLive('promptContents', [doc], s));
+  const row = client.col(cols.promptContents).docs.find((d) => d.mode === 'live');
+  assert.equal(row.content, 'W1', 'what n8n reads');
+  assert.deepEqual(await store.getLive('promptContents'), [doc]);
+  const live = await store.getLive('promptContents');
+  await tx(store, (s) => store.createSnapshot('promptContents', 'v1', live, 'b', s));
+  assert.deepEqual(await store.getVersion('promptContents', 'v1'), [{ localId: 'k', name: 'K', body: doc.body, checksum: 'c' }]);
+  // Written again without one: the old resolved body does not linger.
+  await tx(store, (s) => store.upsertLive('promptContents', [{ localId: 'k', name: 'K', body: { key: 'k', content: 'x' }, checksum: 'd' }], s));
+  assert.deepEqual(await store.getLive('promptContents'), [{ localId: 'k', name: 'K', body: { key: 'k', content: 'x' }, checksum: 'd' }]);
 });

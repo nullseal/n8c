@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { planDiff, normalizeCredentials, planAgainstServer } from '../src/engine/plan.ts';
+import { planDiff, normalizeCredentials, planAgainstServer, splitChanges } from '../src/engine/plan.ts';
 import { MemoryStore } from '../src/store/memory.ts';
 
 const wf = (nodes: any[]) => ({ name: 'W', nodes, connections: {} });
@@ -269,4 +269,90 @@ test('planAgainstServer: a server-only row from a source that reports no serverI
     const rows = await planAgainstServer(new MemoryStore(), desc, root, ctx);
     assert.deepEqual(rows, [{ localId: 'ghost', name: 'Ghost', status: 'removed', checksum: '', archived: false, serverId: undefined }]);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// --- the exact comparison: what a push sends against what n8n has ----------------
+const hook = (extra: any = {}) => ({ name: 'Hook', type: 'n8n-nodes-base.webhook', typeVersion: 2, position: [0, 0], parameters: { path: 'p' }, ...extra });
+
+test('planDiff: the id and webhookId n8n gives a node that has none are not changes', () => {
+  for (const type of ['n8n-nodes-base.webhook', 'n8n-nodes-base.formTrigger', '@n8n/n8n-nodes-langchain.chatTrigger', '@n8n/n8n-nodes-langchain.mcpTrigger', 'n8n-nodes-base.wait']) {
+    const r = planDiff(named('W', { nodes: [hook({ type })] }), named('W', { nodes: [hook({ type, id: 'srv-1', webhookId: 'hook-uuid' })] }));
+    assert.equal(r.status, 'identical', type);
+  }
+});
+
+test('planDiff: a webhookId or node id the files name is compared', () => {
+  assert.equal(planDiff(named('W', { nodes: [hook({ webhookId: 'a' })] }), named('W', { nodes: [hook({ webhookId: 'b' })] })).status, 'changed');
+  const r = planDiff(named('W', { nodes: [hook({ id: 'n1' })] }), named('W', { nodes: [hook({ id: 'other' })] }));
+  assert.equal(r.status, 'changed', 'matched by name, and the id differs');
+});
+
+test('planDiff: cachedResultName and cachedResultUrl are not compared, at any depth', () => {
+  const locator = (cache: any) => ({ __rl: true, value: 'abc', mode: 'list', ...cache });
+  const desired = named('W', { nodes: [{ id: 'n1', name: 'A', parameters: { sheet: locator({}), deep: [{ doc: locator({}) }] } }] });
+  const server = named('W', { nodes: [{ id: 'n1', name: 'A', parameters: { sheet: locator({ cachedResultName: 'Sheet 1', cachedResultUrl: 'https://example.com/s' }), deep: [{ doc: locator({ cachedResultName: 'D' }) }] } }] });
+  assert.equal(planDiff(desired, server).status, 'identical');
+});
+
+test('planDiff: a key named id inside parameters is compared (checksum would drop it)', () => {
+  const r = planDiff(named('W', { nodes: [{ id: 'n1', name: 'A', parameters: { options: { id: 'x' } } }] }), named('W', { nodes: [{ id: 'n1', name: 'A', parameters: { options: { id: 'y' } } }] }));
+  assert.equal(r.status, 'changed');
+  assert.deepEqual(r.nodes.map((n: any) => [n.name, n.status]), [['A', 'changed']]);
+});
+
+test('planDiff: only the writable node keys are compared', () => {
+  const r = planDiff(named('W'), named('W', { nodes: [{ id: 'n1', name: 'A', parameters: { x: 1 }, createdAt: 'T', extendsCredential: 'x' }] }));
+  assert.equal(r.status, 'identical');
+});
+
+test('planDiff: a node with no id is matched by name', () => {
+  const r = planDiff(named('W', { nodes: [{ name: 'A', parameters: { x: 1 } }] }), named('W', { nodes: [{ id: 'srv', name: 'A', parameters: { x: 1 } }, { id: 'srv2', name: 'B', parameters: {} }] }));
+  assert.deepEqual(r.nodes.map((n: any) => [n.name, n.status]), [['A', 'identical'], ['B', 'removed']]);
+});
+
+test('planDiff: an empty nodeGroups n8n returns is not a change; nodeGroups the push sends are compared', () => {
+  assert.equal(planDiff(named('W'), named('W', { nodeGroups: [] })).status, 'identical');
+  assert.equal(planDiff(named('W'), named('W', { nodeGroups: [{ id: 'g', nodeIds: ['n1'] }] })).status, 'identical', 'not sent, so n8n keeps them');
+  const r = planDiff(named('W', { nodeGroups: [{ id: 'g', nodeIds: ['n1'] }] }), named('W', { nodeGroups: [] }));
+  assert.deepEqual(r.fields, ['nodeGroups']);
+  assert.equal(planDiff(named('W', { nodeGroups: [{ id: 'g' }] }), named('W')).status, 'changed', 'a 2.x answer has no nodeGroups');
+});
+
+test('planDiff: a setting sent at a value n8n does not store reads back as no setting', () => {
+  const sent = named('W', { settings: { errorWorkflow: 'DEFAULT', timezone: 'DEFAULT', saveManualExecutions: 'DEFAULT', executionTimeout: -1 } });
+  assert.equal(planDiff(sent, named('W', { settings: {} })).status, 'identical');
+  const r = planDiff(sent, named('W', { settings: { errorWorkflow: 'EW', timezone: 'Europe/Berlin', saveManualExecutions: true, executionTimeout: 300 } }));
+  assert.deepEqual(r.fields, ['settings.saveManualExecutions', 'settings.executionTimeout', 'settings.errorWorkflow', 'settings.timezone']);
+});
+
+test('splitChanges: each difference goes to the side that moved away from the last applied version', () => {
+  const body = (name: string, tz: string, x: number, y: number, connections: any, active: boolean) => ({
+    name, active, connections, settings: { timezone: tz },
+    nodes: [{ id: 'n1', name: 'A', parameters: { x } }, { id: 'n2', name: 'B', parameters: { y } }],
+  });
+  const last = body('W', 'Europe/Berlin', 1, 1, {}, false);
+  const sent = body('W2', 'Asia/Ho_Chi_Minh', 2, 1, {}, true);
+  const server = body('W3', 'Europe/Berlin', 1, 9, { A: { main: [[{ node: 'B', type: 'main', index: 0 }]] } }, false);
+  const diff = planDiff(sent, server);
+  assert.deepEqual(splitChanges(sent, server, last, diff), {
+    baseline: true,
+    files: ['name', 'settings.timezone', 'A', 'active'],
+    n8n: ['name', 'connections', 'B'],
+  });
+});
+
+test('splitChanges: a node added or removed on either side, and the server\'s own ids, against the last version', () => {
+  const node = (name: string, extra: any = {}) => ({ name, parameters: {}, ...extra });
+  const last = named('W', { nodes: [node('Keep'), node('Gone on n8n'), node('Dropped')] });
+  const sent = named('W', { nodes: [node('Keep'), node('Gone on n8n'), node('New')] });
+  const server = named('W', { nodes: [node('Keep', { id: 's1' }), node('Added on n8n', { id: 's2' }), node('Dropped', { id: 's3' })] });
+  const diff = planDiff(sent, server);
+  assert.deepEqual(splitChanges(sent, server, last, diff), {
+    baseline: true, files: ['New', 'Dropped'], n8n: ['Gone on n8n', 'Added on n8n'],
+  });
+});
+
+test('splitChanges: with no version applied to this environment, one group', () => {
+  const sent = named('New'); const server = named('Old');
+  assert.deepEqual(splitChanges(sent, server, undefined, planDiff(sent, server)), { baseline: false, changes: ['name'] });
 });

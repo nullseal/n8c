@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readServerFacts, refreshedServerFacts, driftFor, touchedFromState, verifyBeforeApply } from '../src/engine/verify.ts';
+import { readServerFacts, refreshedServerFacts, driftFor, touchedFromState, recordFact, verifyBeforeApply } from '../src/engine/verify.ts';
 
 const ctx = (workflows: any[], credentials: any[]) => ({
   n8n: { listWorkflows: async () => workflows, listCredentials: async () => credentials },
@@ -222,6 +222,29 @@ test('Fix 1: a failed post-apply refresh degrades serverListed, so the next appl
   } as any;
   const outcome = await verifyBeforeApply(ctx, state);
   assert.equal(outcome.decision, 'stop', 'a degraded post-apply baseline must force a re-plan, never a silent overwrite');
+});
+
+// A run that stopped while a call was out cannot know whether n8n carried it out: the
+// change it sees there is its own, or the row is done again either way.
+test('a row whose call was out when apply stopped is not drift; once it is done it is checked again', async () => {
+  const ctx = {
+    n8n: { listWorkflows: async () => [{ id: 'W1', updatedAt: 'T2', active: true }], listCredentials: async () => [] },
+    getDefinitions: async (kind: string) => (kind === 'workflows' ? { wLocal: 'W1' } : {}),
+  } as any;
+  const state = (row: any) => ({ serverFacts: { workflows: { W1: 'T1|true' }, credentials: {} }, resources: [{ kind: 'workflows', localId: 'wLocal', name: 'Main', action: 'update', ...row }] });
+  assert.equal((await verifyBeforeApply(ctx, state({}))).decision, 'block');
+  assert.equal((await verifyBeforeApply(ctx, state({ startedAt: 'T' }))).decision, 'proceed');
+  assert.equal((await verifyBeforeApply(ctx, state({ startedAt: 'T', appliedAt: 'T' }))).decision, 'block');
+});
+
+test('recordFact: n8n\'s own answer is the new baseline of what apply wrote; an answer without a date drops it', () => {
+  const facts = { workflows: { W1: 'T1|false', W2: 'T1|false', W3: 'T1|true' }, credentials: { C1: 'T1|a|t' } };
+  recordFact(facts, 'workflows', 'W1', { id: 'W1', updatedAt: 'T2', activeVersionId: 'v', active: false });
+  recordFact(facts, 'workflows', 'W2', undefined);
+  recordFact(facts, 'workflows', 'W3', { id: 'W3', updatedAt: 'T3', active: false });
+  recordFact(facts, 'credentials', 'C1', { id: 'C1', updatedAt: 'T2', name: 'b', type: 't' });
+  assert.deepEqual(facts, { workflows: { W1: 'T2|true', W3: 'T3|false' }, credentials: { C1: 'T2|b|t' } });
+  recordFact(undefined, 'workflows', 'W1', { updatedAt: 'T' }); // no baseline: nothing to keep
 });
 
 test('touchedFromState tolerates a state without a resources list', () => {

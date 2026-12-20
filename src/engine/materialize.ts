@@ -31,7 +31,7 @@ function tmpl(code: string): string {
 
 // Rewrite node credential ids n8n-id → credential localId (env-neutral) using a
 // reverse mapping { n8nId: localId }. Unknown ids are left as-is.
-function relinkCredentials(nodes: any[], n8nIdToLocal: Record<string, string>): any[] {
+export function relinkCredentials(nodes: any[], n8nIdToLocal: Record<string, string>): any[] {
   return nodes.map((node) => {
     if (!node?.credentials) return node;
     const creds: any = {};
