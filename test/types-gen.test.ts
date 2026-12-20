@@ -142,3 +142,37 @@ export const files: Same<GenFiles, FileContext> = true;
     assert.deepEqual(mine.map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n')), []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('jsonSchemaToTs: properties plus a top-level allOf if/then/else keep their fields (n8n 2.22 httpHeaderAuth)', () => {
+  // n8n 2.22.5 adds the allowedDomains rule as a conditional allOf next to the
+  // properties; the fields must come out the same as without it. The conditional
+  // requirement itself stays unexpressed.
+  const props = {
+    name: { type: 'string' },
+    value: { type: 'string' },
+    useCustomAuth: { type: 'notice' },
+    allowedHttpRequestDomains: { type: 'string', enum: ['all', 'domains', 'none'] },
+    allowedDomains: { type: 'string' },
+  };
+  const plain = { additionalProperties: false, type: 'object', properties: props, required: [] };
+  const withAllOf = {
+    ...plain,
+    allOf: [{
+      if: { properties: { allowedHttpRequestDomains: { enum: ['domains'] } } },
+      then: { allOf: [{ required: ['allowedDomains'] }] },
+      else: { allOf: [{ not: { required: ['allowedDomains'] } }] },
+    }],
+  };
+  const out = jsonSchemaToTs(withAllOf);
+  assert.equal(out, jsonSchemaToTs(plain));
+  assert.match(out, /name\?: string;/);
+  assert.match(out, /value\?: string;/);
+  assert.match(out, /allowedHttpRequestDomains\?: "all" \| "domains" \| "none";/);
+});
+
+test('jsonSchemaToTs: own properties intersect with the allOf parts that do describe a type', () => {
+  assert.equal(
+    jsonSchemaToTs({ type: 'object', properties: { a: { type: 'string' } }, allOf: [{ type: 'object', properties: { b: { type: 'number' } } }] }),
+    '{\n    a?: string;\n  } & {\n      b?: number;\n    }',
+  );
+});
