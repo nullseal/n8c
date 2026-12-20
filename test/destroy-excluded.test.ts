@@ -79,10 +79,15 @@ for (const version of ['2.14', '3.3'] as FakeN8nVersion[]) {
     const out = await w.cli('-e', 'prod', 'plan', '--destroy');
     assert.equal(destroys(out), 0, out);
     assert.deepEqual(deletes(out), [], out);
-    const said = notices(out, /excluded workflow "report"/);
+    const said = notices(out, /workflow "report" is excluded/);
     assert.equal(said.length, 1, out);
     assert.match(said[0], /could not be read/);
     assert.match(said[0], /REPORT_NAME/);
+    // A body with no name is no name to go by either.
+    workflowFile(w, 'report', 'Report', "export default { nodes: [], connections: {} };\n");
+    const again = await w.cli('-e', 'prod', 'plan', '--destroy');
+    assert.equal(destroys(again), 0, again);
+    assert.match(notices(again, /workflow "report" is excluded/).join('\n'), /gives no name/);
   });
 
   test(`n8n ${version}: with nothing excluded, or in the default environment, a workflow on n8n with no file is planned for deletion as before`, async (t) => {
