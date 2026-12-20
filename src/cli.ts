@@ -9,7 +9,7 @@ import { entityByKind } from './entities/index.ts';
 import { listEntity } from './engine/list.ts';
 import { pullEntity, isKindChanged, commitPullGeneration, assertIdListFor } from './engine/pull.ts';
 import { exportDocs, planVersion, refForm, writeExport, type ExportPlan, type Kept, type Units } from './engine/transfer.ts';
-import { readTree } from './engine/apply.ts';
+import { hostLines, readTree } from './engine/apply.ts';
 import { assertDatabaseForEnv } from './store/store.ts';
 import { buildSources, unitOverrides } from './engine/build.ts';
 import { createEntity } from './engine/generate.ts';
@@ -427,6 +427,12 @@ export function buildProgram(): Command {
           state = readState(process.cwd(), ctx.env);
           const misfit = planMisfit(state, ctx);
           if (misfit) throw new Error(misfit);
+          // forbid is not part of the files' checksum, so a plan made before it changed is
+          // not stale. Every request carries the API key: the host is checked against the
+          // overlay as it is now before n8n is asked anything, as plan does.
+          const { overlay } = await readTree(root, ctx, {}, []);
+          const host = hostLines(ctx, overlay?.forbid ?? []);
+          if (host.length) throw new Error(`this plan cannot be applied (${host.length}), and nothing was changed — correct it and run \`n8c plan\` again:\n` + host.map((p) => `  • ${p}`).join('\n'));
           if (await desiredBundleChecksum(root, ctx) !== state.desiredChecksum) throw new Error('files changed since plan; re-run `n8c plan` (or `n8c apply --force`)');
         }
         printPlanSummary(state); // show what will be applied (with ids) — for a saved plan too, not only --force
