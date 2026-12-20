@@ -54,3 +54,21 @@ for (const helper of ['secrets.ts', 'deeper.ts']) {
     assert.match(out, /\[second\] {2}Second: not in the release; kept, because its source reads process\.env/);
   });
 }
+
+// pull and restore evaluate a file with the helpers plan and apply share, so state one
+// file puts in a helper is there for the next, as it is when they are deployed.
+test('pull leaves a hand-written workflow that gives what n8n has, when a helper it reads is filled by another file', async (t) => {
+  const w = await workspace(t);
+  w.write('n8c/lib/registry.ts', 'export const names: Record<string, string> = {};\n');
+  w.write('n8c/credentials/api/metadata.json', '{ "name": "Api" }\n');
+  w.write('n8c/credentials/api/apply.ts', "import { names } from '../../lib/registry.ts';\nnames.api = 'From the registry';\nexport default { name: 'Api', type: 'httpHeaderAuth', data: { name: 'a', value: 'b' } };\n");
+  w.write('n8c/workflows/main/metadata.json', '{ "name": "Main" }\n');
+  w.write('n8c/workflows/main/apply.ts', "import { names } from '../../lib/registry.ts';\nexport default { name: 'Main', nodes: [{ id: 'id-Set', name: 'Set', type: 'n8n-nodes-base.set', typeVersion: 3, position: [0, 0], parameters: { label: names.api ?? 'none' } }], connections: {} };\n");
+  await w.cli('plan');
+  await w.cli('apply');
+  const deployed = [...w.n8n.default.workflows.values()].find((wf: any) => wf.name === 'Main') as any;
+  assert.equal(deployed.nodes[0].parameters.label, 'From the registry');
+  const before = w.read('n8c/workflows/main/apply.ts');
+  const out = await w.cli('pull', '-y');
+  assert.equal(w.read('n8c/workflows/main/apply.ts'), before, out);
+});

@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import nodeModule, { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { readCurrent } from '../src/engine/transfer.ts';
 import { readEntity } from '../src/layout.ts';
 import type { EntityContext } from '../src/entities/types.ts';
@@ -115,24 +116,73 @@ test('readCurrent records a read that a helper makes when it loads, for every fi
     }
     const together = await Promise.all(Object.keys(USING).map((id) => readCurrent(root, 'credentials', id, ctx, undefined)));
     assert.deepEqual(Object.fromEntries(together.map((c) => [c.localId, c.error ?? c.reads])), expected, 'at the same time');
-    // A helper two modules of one file import is one module for that file.
+    // A helper two modules of one file import is one module for that file, and the
+    // body comes from the shared one, loaded by now.
+    const loads = (globalThis as any).n8cTestLoads;
     const diamond = await readCurrent(root, 'credentials', 'diamond', ctx, undefined);
-    assert.equal(diamond.body.name, 'PurePure' + (globalThis as any).n8cTestLoads);
+    assert.equal((globalThis as any).n8cTestLoads, loads + 1, 'its own pure.ts, once for both modules that import it');
+    assert.equal(diamond.body.name, 'PurePure' + loads);
   } finally { rmSync(root, { recursive: true, force: true }); delete (globalThis as any).n8cTestLoads; }
 });
 
-test('outside readCurrent, a helper loads once, as before', async () => {
+test('readCurrent evaluates a file with the helpers plan and apply share, then with its own to record their reads', async () => {
   const root = project();
   delete (globalThis as any).n8cTestLoads;
+  const loads = () => (globalThis as any).n8cTestLoads;
   try {
     await readCurrent(root, 'credentials', 'pure', ctx, undefined);
-    const loads = (globalThis as any).n8cTestLoads;
+    assert.equal(loads(), 2, 'the shared one, loaded on first use, and its own');
     for (let i = 0; i < 2; i++) await readEntity(root, 'credentials', 'pure');
-    assert.equal((globalThis as any).n8cTestLoads, loads + 1, 'loaded once for both reads');
+    assert.equal(loads(), 2, 'plan and apply use the shared one');
     await readCurrent(root, 'credentials', 'pure', ctx, undefined);
-    await readEntity(root, 'credentials', 'pure');
-    assert.equal((globalThis as any).n8cTestLoads, loads + 2, 'readCurrent loads its own, and leaves the shared one alone');
+    assert.equal(loads(), 3, 'only its own loads again');
   } finally { rmSync(root, { recursive: true, force: true }); delete (globalThis as any).n8cTestLoads; }
+});
+
+test('readCurrent gives the body plan and apply compute, with state another file put in a shared helper', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'n8c-read-current-'));
+  try {
+    mkdirSync(join(root, 'lib'));
+    writeFileSync(join(root, 'lib', 'registry.ts'), 'export const names: Record<string, string> = {};\n');
+    const sources: Record<string, string> = {
+      fills: "import { names } from '../../lib/registry.ts';\nnames.api = 'example';\nexport default { name: 'Fills', type: 'httpHeaderAuth' };\n",
+      soft: "import { names } from '../../lib/registry.ts';\nexport default { name: names.api ?? 'none', type: 'httpHeaderAuth' };\n",
+      // Evaluated with a helper of its own, it throws: what it reads then is not known.
+      hard: "import { names } from '../../lib/registry.ts';\nexport default { name: names.api.toUpperCase(), type: 'httpHeaderAuth' };\n",
+    };
+    for (const [id, source] of Object.entries(sources)) {
+      mkdirSync(join(root, 'credentials', id), { recursive: true });
+      writeFileSync(join(root, 'credentials', id, 'metadata.json'), `{ "name": "${id}" }\n`);
+      writeFileSync(join(root, 'credentials', id, 'apply.ts'), source);
+    }
+    const read = [];
+    for (const id of Object.keys(sources)) read.push(await readCurrent(root, 'credentials', id, ctx, undefined));
+    assert.deepEqual(Object.fromEntries(read.map((c) => [c.localId, [c.body?.name, c.reads, c.error]])), {
+      fills: ['Fills', [], undefined], soft: ['example', [], undefined], hard: ['EXAMPLE', ['process.env'], undefined],
+    });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a module kept from an earlier readCurrent that imports a helper later loads it afresh for the read it runs in', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'n8c-read-current-'));
+  try {
+    mkdirSync(join(root, 'lib'));
+    writeFileSync(join(root, 'lib', 'lazy.ts'), 'export const token = process.env.N8C_TEST_TOKEN;\n');
+    writeFileSync(join(root, 'lib', 'keep.ts'), "(globalThis as any).n8cTestLater = () => import('./lazy.ts');\nexport const name = 'Keeps';\n");
+    const sources: Record<string, string> = {
+      keeps: "import { name } from '../../lib/keep.ts';\nexport default { name, type: 'httpHeaderAuth' };\n",
+      calls: "export default async () => ({ name: 'Calls', type: 'httpHeaderAuth', data: { token: (await (globalThis as any).n8cTestLater()).token } });\n",
+    };
+    for (const [id, source] of Object.entries(sources)) {
+      mkdirSync(join(root, 'credentials', id), { recursive: true });
+      writeFileSync(join(root, 'credentials', id, 'metadata.json'), `{ "name": "${id}" }\n`);
+      writeFileSync(join(root, 'credentials', id, 'apply.ts'), source);
+    }
+    await import(pathToFileURL(join(root, 'lib', 'lazy.ts')).href); // loaded already, as by a plan
+    const read = [];
+    for (const id of Object.keys(sources)) read.push(await readCurrent(root, 'credentials', id, ctx, undefined));
+    assert.deepEqual(Object.fromEntries(read.map((c) => [c.localId, c.error ?? c.reads])), { keeps: [], calls: ['process.env'] });
+  } finally { rmSync(root, { recursive: true, force: true }); delete (globalThis as any).n8cTestLater; }
 });
 
 test('without module hooks, readCurrent cannot tell what a helper reads, and counts every file as reading process.env', async (t) => {
