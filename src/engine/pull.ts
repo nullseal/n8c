@@ -48,7 +48,7 @@ export async function assertIdListFor(root: string, ctx: EntityContext): Promise
     }
   }
   if (found.length) {
-    throw new Error(`${join(basename(root), 'workflow-ids.json')} is missing, and the files name workflows by the default environment's n8n IDs, which only that list maps to folders: run \`n8c pull\` in the default environment first: it writes the list. Nothing was changed. The IDs:\n` + found.map((f) => `  • ${f}`).join('\n'));
+    throw new Error(`${join(basename(root), 'workflow-ids.json')} is missing, and the files name workflows by the default environment's n8n IDs, which only that list maps to folders — run \`n8c pull\` in the default environment first, which writes it. Nothing was changed. Where the files hold them:\n` + found.map((f) => `  • ${f}`).join('\n'));
   }
 }
 

@@ -159,7 +159,7 @@ test('without n8c/workflow-ids.json, a pull from prod refuses files that hold ra
         assert.match(out, /n8c\/workflow-ids\.json is missing, and the files name workflows by the default environment's n8n IDs/);
         assert.match(out, /prompts\/[^:]+: source\.workflow "DefMain000000000"/);
         assert.match(out, /workflows\/main: .*"DefSub0000000000"/);
-        assert.match(out, /run `n8c pull` in the default environment first: it writes the list/);
+        assert.match(out, /— run `n8c pull` in the default environment first, which writes it\. Nothing was changed\. Where the files hold them:\n/);
         assert.deepEqual(w.files('n8c'), before);
         assert.deepEqual(await w.store('prod', async (s) => [await s.getLive('workflows'), await s.getLive('prompts')]), [[], []], 'nothing was written to the database');
       }
