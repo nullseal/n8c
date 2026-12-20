@@ -730,6 +730,7 @@ export function buildProgram(): Command {
           console.log(`    ${f.file}: ${f.edits.length} ID${f.edits.length > 1 ? 's' : ''}`);
           if (opts.dryRun) for (const e of f.edits) console.log(dim(`        line ${e.line}: ${e.from} → ${e.to}`));
         }
+        section('skipped, because their source workflow is excluded in this environment', r.skipped);
         section('put back as it was', r.putBack);
         section('not converted, because the files cannot be evaluated', r.unread);
         section('raw IDs that are left: write the token there by hand', r.left);

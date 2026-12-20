@@ -187,6 +187,28 @@ test('what this environment\'s overlay excludes is left alone', async (t) => {
   assert.match(out, /workflowRefs is now "token"/);
 });
 
+test('a prompt whose source workflow is excluded is left alone and reported as skipped, as pull and restore leave it', async (t) => {
+  const HIDDEN = 'DefHidden0000000';
+  const prompt = (workflow: string) => `export default { content: 'Ask ${SUB}.', type: 'system', source: { workflow: '${workflow}', nodeName: 'A', nodeType: 'x', index: 0 } };\n`;
+  const w = await project(t, {
+    'workflows/main/apply.ts': flow(''), 'workflows/hidden/metadata.json': '{"name":"Hidden"}\n', 'workflows/hidden/apply.ts': flow(''),
+    'prompts/raw/metadata.json': '{"name":"Raw"}\n', 'prompts/raw/apply.ts': prompt(HIDDEN),
+    'prompts/token/metadata.json': '{"name":"Token"}\n', 'prompts/token/apply.ts': prompt('{{n8c:workflow:hidden}}'),
+    'prompts/kept/metadata.json': '{"name":"Kept"}\n', 'prompts/kept/apply.ts': prompt(MAIN),
+  });
+  w.write('n8c/workflow-ids.json', JSON.stringify({ ...IDS, [HIDDEN]: 'hidden' }));
+  w.write('n8c.overlay.default.ts', "export default { exclude: ['hidden'] };\n");
+  for (const dry of [['--dry-run'], []]) {
+    const out = await w.cli('refs', 'convert', ...dry);
+    assert.equal(w.read('n8c/prompts/raw/apply.ts'), prompt(HIDDEN));
+    assert.equal(w.read('n8c/prompts/token/apply.ts'), prompt('{{n8c:workflow:hidden}}'));
+    assert.match(out, /skipped, because their source workflow is excluded in this environment:\n {4}n8c\/prompts\/raw: workflow "hidden", which n8c\.overlay\.default\.ts excludes\n {4}n8c\/prompts\/token: workflow "hidden", which n8c\.overlay\.default\.ts excludes\n/);
+    assert.doesNotMatch(out, /prompts\/(raw|token)\/apply\.ts/);
+  }
+  assert.equal(w.read('n8c/prompts/kept/apply.ts'), prompt('{{n8c:workflow:main}}').replace(SUB, T));
+  assert.equal(JSON.parse(w.read('n8c.config.json')).workflowRefs, 'token');
+});
+
 test('n8c.config.json keeps its content and layout: the key is added or its value replaced', async (t) => {
   const texts: [string, string][] = [
     ['{\n    "database": "sqlite",\n\n    "n8nVersion": "3"\n}', '{\n    "workflowRefs": "token",\n    "database": "sqlite",\n\n    "n8nVersion": "3"\n}'],
