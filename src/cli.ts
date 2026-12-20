@@ -10,6 +10,8 @@ import { listEntity } from './engine/list.ts';
 import { pullEntity, isKindChanged, commitPullGeneration } from './engine/pull.ts';
 import { exportDocs, planVersion, refForm, writeExport, type ExportPlan, type Kept, type Units } from './engine/transfer.ts';
 import { readTree } from './engine/apply.ts';
+import type { State } from './engine/state.ts';
+import type { EntityContext } from './entities/types.ts';
 import { assertDatabaseForEnv } from './store/store.ts';
 import { buildSources, unitOverrides } from './engine/build.ts';
 import { createEntity } from './engine/generate.ts';
@@ -144,6 +146,17 @@ function printApplied(state: { resources: any[]; applied: { ok: string[]; failed
   }
   console.log(`Apply complete: ${a.ok.length} applied, ${a.failed.length} failed.`);
   if (a.failed.length) process.exitCode = 1;
+}
+
+// The end of an apply, by `apply` and `restore --apply`. The baseline is refreshed
+// to "now" before it is saved — otherwise a retry after a partial failure could see
+// this apply's OWN writes as drift. When n8n cannot be read, what it answered to each
+// write, which the state already has, has to do.
+async function finishApply(ctx: EntityContext, done: State): Promise<void> {
+  const { writeState } = await import('./engine/state.ts');
+  done.serverFacts = await refreshedServerFacts(ctx) ?? done.serverFacts;
+  writeState(process.cwd(), ctx.env, done);
+  printApplied(done);
 }
 
 
@@ -468,12 +481,7 @@ export function buildProgram(): Command {
         const done = await applyFromState(store, root, ctx, state, {
           message: opts.message, onProgress: (s) => { writeState(process.cwd(), ctx.env, s); },
         });
-        // Refresh the baseline to "now" before persisting — otherwise a retry after a
-        // partial failure could see this apply's OWN writes as drift. When n8n cannot be
-        // read, what it answered to each write, which the state already has, has to do.
-        done.serverFacts = await refreshedServerFacts(ctx) ?? done.serverFacts;
-        writeState(process.cwd(), ctx.env, done);
-        printApplied(done);
+        await finishApply(ctx, done);
       } finally { await store.close(); }
     });
 
@@ -656,6 +664,7 @@ export function buildProgram(): Command {
     .action(async (ref: string, opts) => {
       const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
+        await assertDatabaseForEnv(store, ctx.env);
         // An apply writes ALL kinds under one shared generation, so resolving the
         // ref (short hash or full versionId) gives one versionId to restore across
         // every kind that generation covers.
@@ -691,6 +700,13 @@ export function buildProgram(): Command {
         printKept(kept, 'not restored:', !!opts.force);
         console.log(`generation ${hash(ref)} (${vid}) restored${kept.length ? ', except what is listed above' : ''}.`);
         if (!opts.apply) { console.log('Run `n8c plan` to preview, `n8c apply` to deploy.'); return; }
+        // What restore left alone still holds its current version: applying now would
+        // deploy that, not the release's, under the name of a rollback.
+        if (kept.length && !opts.force) {
+          console.error(danger("! restore --apply stopped before it planned or applied anything: applying now would deploy the current files of what is listed above, not the release's."));
+          console.error(`  The files restore wrote stay written. Run \`n8c restore ${ref} --apply --force\`, or edit those files by hand, then run \`n8c plan\` and \`n8c apply\`.`);
+          process.exitCode = 1; return;
+        }
         const { computePlan, writeState } = await import('./engine/state.ts');
         const { applyFromState } = await import('./engine/apply-state.ts');
         const state = await computePlan(store, root, ctx, { destroy: false, version: pkgVersion() });
@@ -700,13 +716,7 @@ export function buildProgram(): Command {
         const done = await applyFromState(store, root, ctx, state, {
           message: `restore ${ref}`, onProgress: (s) => { writeState(process.cwd(), ctx.env, s); },
         });
-        // Same reasoning as `apply`: persist a post-apply baseline, not the pre-apply one.
-        const facts = await refreshedServerFacts(ctx);
-        done.serverFacts = facts;
-        done.serverListed = facts !== undefined && done.serverListed;
-        if (facts === undefined) console.log(notice('! could not refresh the post-apply baseline — the next apply will ask for a fresh `n8c plan`'));
-        writeState(process.cwd(), ctx.env, done);
-        printApplied(done);
+        await finishApply(ctx, done);
       } finally { await store.close(); }
     });
 

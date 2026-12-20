@@ -204,3 +204,59 @@ test('a prompt of a workflow that is gone: its raw ID is never turned into a tok
   assert.deepEqual(list(w, 'prompts'), ['p1']);
   assert.match(out, /prompt {2}p2: not written, because IDs of this environment's n8n would go into the shared files: "ProdGone00000000" in source\.workflow/);
 });
+
+// --apply deploys the files as they are after the restore: one it left alone would
+// deploy the current version of that entity, not the release's.
+test('restore --apply stops before it plans when restore left files alone, and says what to do; --force restores and applies them', async (t) => {
+  const w = await workspace(t);
+  await deployed(w, 'default');
+  await w.cli('pull', '-y');
+  w.variable('default', 'NAME', 'Main');
+  w.write('n8c/workflows/main/apply.ts', "export default ({ vars }) => ({ name: vars.require('NAME'), nodes: [], connections: {} });\n");
+  w.write('n8c/workflows/sub/apply.ts', "export default { name: 'Sub now', nodes: [], connections: {} };\n");
+  overlay(w, 'default', { active: { sub: false } });
+  await release(w, 'default', 'r1', { workflows: { main: { ...mainBody(SUB), name: 'Main as it was' }, sub: subBody }, prompts: { p1: promptBody(MAIN, SUB) } });
+  const sent = () => w.n8n.default.calls.filter((c) => c.method !== 'GET');
+  w.n8n.default.calls.length = 0;
+
+  const out = await w.cli('restore', 'r1', '--apply');
+  assert.equal(process.exitCode, 1);
+  assert.deepEqual(sent(), [], 'nothing is sent to n8n');
+  assert.doesNotMatch(out, /Plan:|Apply complete/);
+  assert.match(out, /! not restored:\n {4}workflow {2}\[main\] {2}Main: [^\n]*its source reads vars\n {4}workflow {2}\[sub\] {2}Sub: [^\n]*n8c\.overlay\.default\.ts changes it/);
+  assert.match(out, /restore --apply stopped before it planned or applied anything: applying now would deploy the current files of what is listed above, not the release's\.\n {2}The files restore wrote stay written\. Run `n8c restore r1 --apply --force`, or edit those files by hand, then run `n8c plan` and `n8c apply`\./);
+  assert.match(w.read('n8c/prompts/p1/apply.ts'), /Hand over to/, 'what restore wrote stays written');
+  assert.equal(w.n8n.default.workflows.get(MAIN).name, 'Main');
+
+  process.exitCode = undefined;
+  const forced = await w.cli('restore', 'r1', '--apply', '--force');
+  assert.doesNotMatch(forced, /stopped before/);
+  assert.match(forced, /Apply complete: \d+ applied, 0 failed\./, forced);
+  assert.equal(process.exitCode, undefined);
+  assert.equal(w.n8n.default.workflows.get(MAIN).name, 'Main as it was');
+  assert.equal(w.n8n.default.workflows.get(SUB).name, 'Sub');
+});
+
+test('restore refuses a database that holds only another environment\'s IDs, before it writes a file', async (t) => {
+  const w = await workspace(t);
+  await deployed(w, 'default');
+  await w.cli('pull', '-y');
+  await release(w, 'default', 'r1', { workflows: { main: { ...mainBody(SUB), name: 'Main as it was' }, sub: subBody } });
+  w.variable('prod', 'SQLITE_PATH', 'default.sqlite');
+  const before = w.files();
+  assert.match(await w.fails('-e', 'prod', 'restore', 'r1', '--force'), /this database holds the n8n IDs of "default" and none of "prod"/);
+  assert.deepEqual(w.files(), before);
+});
+
+test('restore --apply from an environment that shares its database warns once', async (t) => {
+  const w = await workspace(t);
+  await deployed(w, 'default');
+  const { mainId, subId } = await deployed(w, 'prod');
+  w.variable('prod', 'SQLITE_PATH', 'default.sqlite');
+  await w.store('default', (s) => s.withTransaction((x) => s.putDefinitions('prod', 'workflows', { main: mainId, sub: subId }, x)));
+  await release(w, 'default', 'r1', { workflows: { main: { ...mainBody('{{n8c:workflow:sub}}'), name: 'Main as it was' }, sub: subBody } });
+  const out = await w.cli('-e', 'prod', 'restore', 'r1', '--force', '--apply');
+  assert.equal(out.match(/environment "prod" shares this database with "default"/g)?.length, 1, out);
+  assert.equal(w.n8n.prod.workflows.get(mainId).name, 'Main as it was');
+  assert.match(await w.cli('-e', 'prod', 'restore', 'r1'), /shares this database with "default"/, 'plain restore warns too');
+});
