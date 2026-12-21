@@ -197,11 +197,11 @@ test('refreshedServerFacts + a re-check: an immediate retry does not see the app
   assert.deepEqual(outcome.drift, []);
 });
 
-// Fix 1, path 2: the post-apply refresh (cli.ts, apply + restore --apply) can itself
-// fail and return undefined. cli.ts must then degrade serverListed alongside
-// serverFacts — persisting facts=undefined with listed=true left over from plan
-// time would make the NEXT apply misread this as a legacy pre-verification file
-// and proceed unverified instead of stopping.
+// Fix 1, path 2: the post-apply refresh can itself fail and return undefined. A state
+// that drops its facts must then drop serverListed with them — facts=undefined with
+// listed=true left over from plan time would make the NEXT apply misread this as a
+// legacy pre-verification file and proceed unverified instead of stopping. (cli.ts
+// itself keeps the facts the apply recorded instead: see finishApply.)
 test('Fix 1: a failed post-apply refresh degrades serverListed, so the next apply stops', async () => {
   const state: any = {
     serverFacts: { workflows: { W1: 'T1|true' }, credentials: {} },
@@ -210,7 +210,6 @@ test('Fix 1: a failed post-apply refresh degrades serverListed, so the next appl
   };
   const failingRefreshCtx = { n8n: { listWorkflows: async () => { throw new Error('network blip'); }, listCredentials: async () => [] } } as any;
 
-  // Mirrors cli.ts's apply/restore handlers.
   const facts = await refreshedServerFacts(failingRefreshCtx);
   state.serverFacts = facts;
   state.serverListed = facts !== undefined && state.serverListed;

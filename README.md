@@ -205,7 +205,7 @@ Code-node units under `src/<unit>` are inlined into their target nodes *before* 
   (see [n8n versions](#n8n-versions)).
 - **Credentials reconcile in place** via `PATCH`, using the server's `updatedAt` as a change token —
   no duplicates; missing-on-server is recreated.
-- **`plan --destroy`** plans deletes for everything that has no file, not just workflows. Read the plan before you apply it (see [Limits in 0.6.0](#limits-in-060)). `apply`
+- **`plan --destroy`** plans deletes for everything that has no file, not just workflows. Read the plan before you apply it (see [Limits in 0.7.0](#limits-in-070)). `apply`
   **archives** a live workflow (soft, recoverable; on n8n 2.0 to 2.14, which have no archive endpoint, it is
   deleted permanently instead) but hard-deletes one that's already archived (see
   [Archived workflows](#archived-workflows)), **permanently deletes credentials** from n8n, and
@@ -349,7 +349,7 @@ When it does write:
   "create" entries in `plan`. The exceptions: a kind that pulls **nothing** keeps its directories
   (if you emptied a kind on purpose, delete its folder yourself); folders that the environment's
   overlay excludes are never written or removed; and a file that already gives what n8n has stays
-  as it is, byte for byte, as do files that read `env` or `vars` or that the overlay changes
+  as it is, byte for byte, as do files that read `env`, `vars` or `process.env`, or that the overlay changes
   (those are reported, and `--force` writes them).
 - For node-extracted **prompts** (DB-only, `plan` diffs them against the DB), the pulled set is also
   adopted as the live baseline — otherwise `plan` right after `pull` would show every extracted
@@ -697,12 +697,11 @@ Give each environment its own database: `SQLITE_PATH` in its env file, or `MONGO
 - The mapping from `localId` to n8n ID is stored per environment name, but a database
   that holds other environments' IDs invites mistakes.
 
-`plan`, `apply` and `pull` check this. A database that holds the n8n IDs of other
+`plan`, `apply`, `pull` and `restore` check this. A database that holds the n8n IDs of other
 environments and none of this one is refused, naming `SQLITE_PATH` or `MONGO_DB`. One this
 environment already shares with another gets a warning and the command goes on.
-(`restore` itself does not make this check, though `restore --apply` makes it in the plan it
-computes, and `init -e` does not make it either: a missing database setting there falls back
-to the default SQLite file.)
+(`init -e` does not make it: a missing database setting there falls back to the default SQLite
+file.)
 
 ### Files that depend on the environment: `{ env, vars }`
 
@@ -864,24 +863,38 @@ In the **default environment**:
   (not with `--no-export`).
 - A file that already gives what n8n has stays as it is, byte for byte, so hand-written code
   in step with n8n survives. Pulling twice without a change in between changes no file.
-- A folder whose files read `env` or `vars`, whose entity the overlay changes, or that cannot
+- A folder whose files read `env`, `vars` or `process.env`, whose entity the overlay changes, or that cannot
   be evaluated, is **kept and reported**, with the fields that differ, so that you edit its
   source. `--force` writes them anyway. n8c finds out what a file reads by evaluating it with
-  a context that records access, not by searching its text.
+  a context that records access, not by searching its text (see below).
 - A folder the overlay excludes is neither written nor deleted nor reported, also with
   `--force`.
 
 In **any other environment**:
 
 - `pull` updates that environment's IDs and database, and reports where the files and its n8n
-  differ. It writes **no file**: not `n8c/workflow-ids.json`, not entity folders.
+  differ. It writes **no file**: not `n8c/workflow-ids.json`, not entity folders. If
+  `n8c/workflow-ids.json` is missing and the files name workflows by raw IDs, it stops before it
+  changes anything: run `n8c pull` in the default environment first, which writes the list.
 - `pull --force` writes the files, always with tokens, and deletes none. An entity that exists
   only in this environment is reported, never deleted.
 - `restore` writes no file without `--force`, and says so. `restore --apply` needs `--force`
   too, because what it deploys would otherwise not be the release.
 
 `restore` says which parts it did not restore, and why. When a release holds raw IDs (made
-by an older n8c) or tokens, both are read.
+by an older n8c) or tokens, both are read. `restore --apply` stops, with exit code 1, when
+restore left files alone; add `--force`, or edit those files and run `plan` and `apply`.
+
+`pull` and `restore` leave a file alone when its source depends on the environment: it reads
+`env`, `vars` or `process.env`, itself or through a helper. They find this out by evaluating
+the file twice. The first time is as `plan` and `apply` do, with the helpers every file shares;
+this gives what is compared with n8n or the release. The second time, each of the project's own
+helpers (any module outside `node_modules`) is loaded afresh for that file, only to record what
+it reads as it loads. A file that loads a CommonJS module or calls `require()` counts as
+reading `process.env`, because such a module cannot be loaded afresh. So a file's default-export
+function runs twice, and a helper's top-level code runs once more for every file that imports
+it. Keep them free of side effects. The fresh copies stay in memory until the command ends: 1000
+files importing a few small helpers took about 30 MB of heap (up to 100 MB of process memory).
 
 ### Resuming an apply
 
@@ -996,7 +1009,7 @@ its folder in the files.
 7. Run `n8c -e prod plan` and read it. Change the overlay until it shows only what you want,
    then `n8c -e prod apply`.
 
-### Limits in 0.6.0
+### Limits in 0.7.0
 
 These are known, and wait for a later release.
 
@@ -1005,25 +1018,34 @@ These are known, and wait for a later release.
   another project) and that stands inside text, such as a Code node or a prompt, is written
   into the shared files as it is. IDs in ID fields are recognised. Check the files that
   these commands wrote for such IDs.
-- **`restore --apply`:** the files it keeps (because they read `env` or `vars`, or the overlay
-  changes them) are listed as not restored, and the apply then deploys the files as they are.
-  Use `--force` to restore those too, or edit them by hand before applying.
-- **`--destroy` and excluded workflows:** an excluded workflow that is on n8n but has no
-  recorded ID in this environment cannot be recognised, so `plan --destroy` lists it for
-  deletion (n8n 2.14 and earlier delete for good; later versions archive). Read the plan
-  before you apply with `--destroy`.
-- **`-e <env> pull --force` when `n8c/workflow-ids.json` is missing** and prompts hold raw IDs
-  can write a second folder for a prompt. Pull from the default environment first.
-- **A credential renamed on n8n:** `pull` writes its `apply.ts` again without a hand-written
-  `data: process.env.X` line.
-- **`refs convert`** also converts prompt folders whose source workflow is excluded.
-- **`forbid` added after a plan was made:** `apply` reads from n8n before it refuses. Make a
-  new plan after you change `forbid`.
+- **`--destroy` and excluded workflows:** an excluded workflow that is on n8n with no
+  recorded ID in this environment is recognised by its name only. If it was renamed on n8n,
+  `plan --destroy` lists it for deletion (n8n 2.14 and earlier delete for good; later versions
+  archive). If an excluded workflow's file cannot be evaluated in this environment,
+  `plan --destroy` deletes no workflow that has no file and no recorded ID, and says so.
 - **A missing variable stops the plan by itself,** before the other problems are listed.
-- **`restore`** does not make the one-database-per-environment check that `plan` and `pull`
-  make. (`restore --apply` makes it when it plans.)
 - **A tree file that reads a variable straight from the process** (`process.env.X`) can still
   pick up a value set only in the shell, also with `-e`. Use `vars`.
+- **A package in `node_modules` that reads `process.env` as it loads**
+  (`export const token = process.env.API_TOKEN` in an installed package) is loaded once per
+  process. Only the first file that imports it counts as reading the environment, and `pull` or
+  `restore` may rewrite or delete the others. Read the variable in the file itself, or through a
+  helper in the project.
+- **An error in a file can show the start of a secret.** If a file fails on a secret's value (for
+  example `JSON.parse` of a variable that is not JSON), Node quotes the first characters of that
+  value in the error, and n8c masks only whole values. Check such an error before you share the
+  output.
+- **`restore --force` and a credential that reads `process.env`:** `--force` writes the release's
+  version of the file, without the hand-written `data: process.env.X` line. The live credential
+  keeps its secret: `apply` sends no data for it. Put the line back by hand, from git. The MCP
+  tool `n8c_restore` cannot pass `--force`, so with `apply` it stops when restore left files
+  alone; edit those files, or use the CLI.
+- **A source that hands all of `process.env` to Node's own code** (`new URLSearchParams(process.env)`,
+  `querystring.stringify(process.env)`, `util.inspect(process.env)`) is not seen as reading it, and
+  `pull` or `restore` can rewrite it. Read the variables you need by name.
+- **A file whose second evaluation fails** (`pull` and `restore` evaluate it twice, see
+  [above](#pull-and-restore-outside-the-default-environment)) is kept and reported as reading
+  `process.env`, even when it does not.
 - **Keys an older n8n refuses** (`nodeGroups` with content, the settings `redactionPolicy` and
   `customTelemetryTags`) are still sent, so a tree pulled from n8n 2.49 that uses them fails
   on 2.22.

@@ -7,9 +7,11 @@ import { buildContext, readConfig, registerConnectionSecrets } from './context.t
 import { checksum } from './checksum.ts';
 import { entityByKind } from './entities/index.ts';
 import { listEntity } from './engine/list.ts';
-import { pullEntity, isKindChanged, commitPullGeneration } from './engine/pull.ts';
+import { pullEntity, isKindChanged, commitPullGeneration, assertIdListFor } from './engine/pull.ts';
 import { exportDocs, planVersion, refForm, writeExport, type ExportPlan, type Kept, type Units } from './engine/transfer.ts';
-import { readTree } from './engine/apply.ts';
+import { hostLines, readTree } from './engine/apply.ts';
+import type { State } from './engine/state.ts';
+import type { EntityContext } from './entities/types.ts';
 import { assertDatabaseForEnv } from './store/store.ts';
 import { buildSources, unitOverrides } from './engine/build.ts';
 import { createEntity } from './engine/generate.ts';
@@ -144,6 +146,17 @@ function printApplied(state: { resources: any[]; applied: { ok: string[]; failed
   }
   console.log(`Apply complete: ${a.ok.length} applied, ${a.failed.length} failed.`);
   if (a.failed.length) process.exitCode = 1;
+}
+
+// The end of an apply, by `apply` and `restore --apply`. The baseline is refreshed
+// to "now" before it is saved — otherwise a retry after a partial failure could see
+// this apply's OWN writes as drift. When n8n cannot be read, what it answered to each
+// write, which the state already has, has to do.
+async function finishApply(ctx: EntityContext, done: State): Promise<void> {
+  const { writeState } = await import('./engine/state.ts');
+  done.serverFacts = await refreshedServerFacts(ctx) ?? done.serverFacts;
+  writeState(process.cwd(), ctx.env, done);
+  printApplied(done);
 }
 
 
@@ -427,6 +440,12 @@ export function buildProgram(): Command {
           state = readState(process.cwd(), ctx.env);
           const misfit = planMisfit(state, ctx);
           if (misfit) throw new Error(misfit);
+          // forbid is not part of the files' checksum, so a plan made before it changed is
+          // not stale. Every request carries the API key: the host is checked against the
+          // overlay as it is now before n8n is asked anything, as plan does.
+          const { overlay } = await readTree(root, ctx, {}, []);
+          const host = hostLines(ctx, overlay?.forbid ?? []);
+          if (host.length) throw new Error(`this plan cannot be applied (${host.length}), and nothing was changed — correct it and run \`n8c plan\` again:\n` + host.map((p) => `  • ${p}`).join('\n'));
           if (await desiredBundleChecksum(root, ctx) !== state.desiredChecksum) throw new Error('files changed since plan; re-run `n8c plan` (or `n8c apply --force`)');
         }
         printPlanSummary(state); // show what will be applied (with ids) — for a saved plan too, not only --force
@@ -468,12 +487,7 @@ export function buildProgram(): Command {
         const done = await applyFromState(store, root, ctx, state, {
           message: opts.message, onProgress: (s) => { writeState(process.cwd(), ctx.env, s); },
         });
-        // Refresh the baseline to "now" before persisting — otherwise a retry after a
-        // partial failure could see this apply's OWN writes as drift. When n8n cannot be
-        // read, what it answered to each write, which the state already has, has to do.
-        done.serverFacts = await refreshedServerFacts(ctx) ?? done.serverFacts;
-        writeState(process.cwd(), ctx.env, done);
-        printApplied(done);
+        await finishApply(ctx, done);
       } finally { await store.close(); }
     });
 
@@ -502,6 +516,7 @@ export function buildProgram(): Command {
       try {
         const form = refForm(ctx, readConfig(process.cwd()));
         await readTree(root, ctx, {}, []); // an overlay or ID list that cannot be read stops it here
+        await assertIdListFor(root, ctx);
         await assertDatabaseForEnv(store, ctx.env);
         // Every environment shares the files: from another one, none is written
         // without --force, and there is nothing to confirm.
@@ -656,6 +671,7 @@ export function buildProgram(): Command {
     .action(async (ref: string, opts) => {
       const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
       try {
+        await assertDatabaseForEnv(store, ctx.env);
         // An apply writes ALL kinds under one shared generation, so resolving the
         // ref (short hash or full versionId) gives one versionId to restore across
         // every kind that generation covers.
@@ -691,6 +707,13 @@ export function buildProgram(): Command {
         printKept(kept, 'not restored:', !!opts.force);
         console.log(`generation ${hash(ref)} (${vid}) restored${kept.length ? ', except what is listed above' : ''}.`);
         if (!opts.apply) { console.log('Run `n8c plan` to preview, `n8c apply` to deploy.'); return; }
+        // What restore left alone still holds its current version: applying now would
+        // deploy that, not the release's, under the name of a rollback.
+        if (kept.length && !opts.force) {
+          console.error(danger("! restore --apply stopped before it planned or applied anything: applying now would deploy the current files of what is listed above, not the release's."));
+          console.error(`  The files restore wrote stay written. Run \`n8c restore ${ref} --apply --force\`, or edit those files by hand, then run \`n8c plan\` and \`n8c apply\`.`);
+          process.exitCode = 1; return;
+        }
         const { computePlan, writeState } = await import('./engine/state.ts');
         const { applyFromState } = await import('./engine/apply-state.ts');
         const state = await computePlan(store, root, ctx, { destroy: false, version: pkgVersion() });
@@ -700,13 +723,7 @@ export function buildProgram(): Command {
         const done = await applyFromState(store, root, ctx, state, {
           message: `restore ${ref}`, onProgress: (s) => { writeState(process.cwd(), ctx.env, s); },
         });
-        // Same reasoning as `apply`: persist a post-apply baseline, not the pre-apply one.
-        const facts = await refreshedServerFacts(ctx);
-        done.serverFacts = facts;
-        done.serverListed = facts !== undefined && done.serverListed;
-        if (facts === undefined) console.log(notice('! could not refresh the post-apply baseline — the next apply will ask for a fresh `n8c plan`'));
-        writeState(process.cwd(), ctx.env, done);
-        printApplied(done);
+        await finishApply(ctx, done);
       } finally { await store.close(); }
     });
 
@@ -717,7 +734,9 @@ export function buildProgram(): Command {
     .description('replace raw n8n workflow IDs in the files with {{n8c:workflow:<localId>}}, then set workflowRefs to "token"; asks no n8n')
     .option('--dry-run', 'change nothing; print what would change in each file')
     .action(async (opts) => {
-      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), envOpts());
+      // It reads only the stored n8n IDs, so it makes no database where there is none.
+      const missingDatabase = `no database yet: refs convert reads the n8n IDs stored there — run \`n8c${envOf() === undefined ? '' : ` -e ${envOf()}`} pull\` first`;
+      const { ctx, store, root } = await buildContext(process.cwd(), 'workflows', envOf(), { ...envOpts(), missingDatabase });
       try {
         const { convertRefs, withTokenRefs } = await import('./engine/refs-convert.ts');
         refForm(ctx, readConfig(process.cwd())); // a workflowRefs that is neither value is an error here too
@@ -729,6 +748,7 @@ export function buildProgram(): Command {
           console.log(`    ${f.file}: ${f.edits.length} ID${f.edits.length > 1 ? 's' : ''}`);
           if (opts.dryRun) for (const e of f.edits) console.log(dim(`        line ${e.line}: ${e.from} → ${e.to}`));
         }
+        section('skipped, because their source workflow is excluded in this environment', r.skipped);
         section('put back as it was', r.putBack);
         section('not converted, because the files cannot be evaluated', r.unread);
         section('raw IDs that are left: write the token there by hand', r.left);

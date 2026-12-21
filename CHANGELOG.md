@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.7.0
+
+### Upgrading from 0.6.0: what you will notice
+
+- **`restore --apply` stops, with exit code 1,** when restore left files alone (they read `env`, `vars` or
+  `process.env`, or the overlay changes them). It used to deploy their current files. Add `--force`, or edit
+  those files and run `plan` and `apply`.
+- **`-e <env> pull` refuses** when `n8c/workflow-ids.json` is missing and the files name workflows by raw
+  IDs. Run `n8c pull` in the default environment first.
+- **`restore` refuses an environment's database** where `plan` and `pull` refuse it: an environment with no
+  IDs in a database that holds other environments' IDs.
+- **`pull` and `restore` keep more files.** A file that reads `process.env`, itself or through a helper of
+  the project, is kept and reported like one that reads `env` or `vars`; so is a file that loads a CommonJS
+  module or calls `require()`. `--force` writes them.
+- **`pull` and `restore` are slower.** They evaluate each file twice, and a helper's top-level code runs once
+  per file that imports it. Keep helpers free of side effects.
+- **`refs convert` refuses with no database yet** (SQLite), and says to run `n8c pull` first.
+- **`plan --destroy` leaves alone** a workflow on n8n that has no file and no ID recorded in this
+  environment, when its name is that of an excluded workflow.
+
+### Fixed
+
+- `restore --apply` no longer deploys the current files of what restore left alone. It stops before it
+  plans, with exit code 1, lists them and says what to do. The files it did write stay written. `--force`
+  restores and applies them.
+- `restore --apply` keeps the baseline that the apply recorded when n8n cannot be read afterwards, as `apply`
+  does, instead of dropping it and asking for a new plan.
+- `restore` makes the one-database-per-environment check that `plan` and `pull` make. The warning about a
+  shared database is printed once, also with `--apply`.
+- `plan --destroy` and `apply --force --destroy` no longer delete or archive a workflow that the overlay
+  excludes when this environment's database has no ID for it: a workflow on n8n with no file, no recorded
+  ID and the name of an excluded workflow is left alone, with a notice. When the name of an excluded
+  workflow cannot be read in this environment, no workflow that has no file and no recorded ID is deleted
+  (secrets in that notice are masked).
+- `-e <env> pull` with no `n8c/workflow-ids.json`, in a project whose files name workflows by raw IDs, stops
+  before it changes anything and says to run `n8c pull` in the default environment first. It no longer
+  writes a second folder for a prompt.
+- `pull` and `restore` no longer rewrite or delete a file whose value comes from `process.env`, such as a
+  credential's `data: process.env.X`. This holds whether the file reads it itself or through a helper module
+  of the project, also one that reads it as it loads and that other files import too. Such a file is kept and
+  reported like one that reads `env` or `vars`; `--force` writes it. Before, a credential renamed on n8n lost
+  its `data: process.env.X` line, and of several files that import such a helper only the first was kept.
+- `refs convert` leaves prompt folders whose source workflow is excluded in this environment alone, as
+  `pull` and `restore` do, and lists them as skipped.
+- `refs convert` with no database yet says to run `n8c pull` first (`n8c -e <env> pull` with `-e`), and no
+  longer leaves an empty SQLite file behind.
+- `apply` checks `N8N_BASE` against the overlay's current `forbid` before it sends any request to n8n, also
+  when `forbid` changed after the plan was made.
+- `n8c types` keeps a credential type's fields when n8n's schema also has a top-level `allOf` rule (n8n
+  2.22: `httpHeaderAuth` was written as `Record<string, unknown>`). The rule "`allowedDomains` is required
+  when ..." is not expressed in the type.
+
+### Changed
+
+- The error for a malformed `n8c/workflow-ids.json` also says that deleting it and running `n8c pull` in the
+  default environment writes it again.
+- `npm publish` runs the build only (`prepublishOnly`), not the tests: run `npm run test:cov` on the commit
+  before publishing it.
+
+### Known limits
+
+The README lists them under "Limits in 0.7.0".
+
+- A package in `node_modules` that reads `process.env` as it loads is loaded once per process, so only the
+  first file that imports it counts as reading the environment, and `pull` or `restore` may rewrite or
+  delete the others.
+- An error in a file can show the start of a secret: Node quotes the first characters of a value that a file
+  fails on, and n8c masks only whole values.
+- `restore --force` writes a credential that reads `process.env` without its `data: process.env.X` line; the
+  live credential keeps its secret. The MCP tool `n8c_restore` cannot pass `--force`.
+- A source that hands all of `process.env` to Node's own code (`new URLSearchParams(process.env)`) is not seen
+  as reading it.
+- A file whose second evaluation fails is kept and reported as reading `process.env`, even when it does not.
+
 ## 0.6.0
 
 ### Upgrading from 0.5.0: what you will notice

@@ -23,6 +23,7 @@ function quoteKey(k: string): string {
 // schemas are usually a flat object of string fields, but some use oneOf/allOf
 // alternatives (e.g. mongoDb: connectionString OR host+user+password+port).
 // Anything we can't model faithfully degrades to `Record<string, unknown>`.
+const OPEN_RECORD = 'Record<string, unknown>';
 export function jsonSchemaToTs(schema: any, depth = 0): string {
   if (!schema || typeof schema !== 'object') return 'unknown';
   if (depth > 4) return 'Record<string, unknown>';
@@ -36,7 +37,15 @@ export function jsonSchemaToTs(schema: any, depth = 0): string {
     }
   }
   if (Array.isArray(schema.allOf) && schema.allOf.length) {
-    return schema.allOf.map((s: any) => jsonSchemaToTs(s, depth + 1)).join(' & ');
+    const parts = schema.allOf.map((s: any) => jsonSchemaToTs(s, depth + 1));
+    // A schema with its own fields plus an allOf of rules only (n8n 2.22 adds an
+    // if/then/else "allowedDomains is required when ..." next to the properties):
+    // the rules have no shape to model, so the own fields stay and the rules drop out.
+    if (schema.properties && typeof schema.properties === 'object') {
+      const own = jsonSchemaToTs({ ...schema, allOf: undefined }, depth);
+      return [own, ...parts.filter((p: string) => p !== OPEN_RECORD)].join(' & ');
+    }
+    return parts.join(' & ');
   }
 
   const t = schema.type;

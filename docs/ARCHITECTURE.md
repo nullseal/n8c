@@ -72,7 +72,7 @@ flowchart TB
     LIVE -->|"prompts, prompt-contents,<br/>credential checksums"| CP
     DEFS --> CP
     CP -->|"writeState (target: environment,<br/>n8n host, database)"| STATE[".states/n8c.state.{env}.json"]
-    STATE -->|"readState, planMisfit, then the<br/>files-unchanged check"| GATE["verifyBeforeApply<br/>(drift gate)"]
+    STATE -->|"readState, planMisfit, the forbid<br/>check, then the files-unchanged check"| GATE["verifyBeforeApply<br/>(drift gate)"]
     N8N -->|"fresh facts"| GATE
     GATE -->|"block or stop"| HALT(["exit 1, nothing applied"])
     GATE -->|"proceed"| AFS["applyFromState<br/>(diagrams 3, 17, 18)"]
@@ -84,7 +84,7 @@ flowchart TB
     AFS -->|"createSnapshot +<br/>markActive"| VERS
     AFS -->|"onProgress: writeState<br/>after every step"| STATE
     AFS -->|"state.applied"| CLI["CLI (cli.ts apply handler)"]
-    CLI -->|"refreshed baseline +<br/>writeState"| STATE
+    CLI -->|"finishApply: refreshed baseline +<br/>writeState"| STATE
     N8N -->|"listWorkflows,<br/>listCredentials"| PULL["n8c pull"]
     PULL -->|"putLive"| LIVE
     PULL -->|"putDefinitions"| DEFS
@@ -134,11 +134,19 @@ flowchart TD
     IDN --> ROW
     REM --> ROW
     ROW -->|"removed,<br/>no --destroy"| ORPH["orphan: reported,<br/>labelled when<br/>already archived"]
-    ROW -->|"removed,<br/>--destroy"| DEL["delete with archived<br/>+ serverId (diagram 3)"]
+    ROW -->|"removed,<br/>--destroy"| LK{"excludedLookalikes: no id recorded<br/>here and the name of an excluded<br/>workflow, or an excluded name<br/>cannot be read?"}
+    LK -->|"yes"| LKEEP["no row: left alone,<br/>with a notice"]
+    LK -->|"no"| DEL["delete with archived<br/>+ serverId (diagram 3)"]
     ROW -->|"archived<br/>on n8n"| IGN["noop: n8n rejects<br/>updates, listed as<br/>ignored when changed"]
     ROW -->|"otherwise"| ACTN["new: create<br/>changed: update<br/>identical: noop"]
 ```
 
+- `plan --destroy` leaves alone a `removed` workflow that has no id recorded in this environment and the
+  name of an excluded workflow (`excludedLookalikes` in `state.ts`). A workflow whose id the database has is
+  known to `planAgainstServer` and gets no row. The excluded files are read only for their names, through
+  `readEntity` and the overlay, and only when such a row exists: `readTree` skips them, and they may not
+  evaluate in this environment. When one does not, its name is unknown, so no workflow with no file and no
+  recorded id is deleted; the notice names the file and its error, with secrets masked.
 - `checksum()` sorts keys and drops `id`, `createdAt`, `updatedAt` and `versionId` at every depth, so a
   binding compared under `id` would vanish. That is why `normalizeCredentials` emits `credentialId`.
 - `diffNodes` compares the normalized bodies; `diffPushedFields` compares the raw ones.
@@ -177,7 +185,9 @@ without an n8n client the whole apply is refused before it writes anything. The 
 flowchart TD
     IN["apply, restore --apply, apply --force"] --> MIS{"planMisfit (not --force):<br/>a state file without target,<br/>another environment, n8n host or<br/>database, or already applied completely?"}
     MIS -->|"yes"| REF0(["refused, with the next step:<br/>run n8c plan again"])
-    MIS -->|"no"| STALE{"files changed<br/>since plan?"}
+    MIS -->|"no"| FORB{"saved plan, not --force:<br/>N8N_BASE against the overlay's<br/>current forbid (hostLines)?"}
+    FORB -->|"a problem"| REF0
+    FORB -->|"ok"| STALE{"files changed<br/>since plan?"}
     STALE -->|"yes"| REF0
     STALE -->|"no"| GATE["verifyBeforeApply<br/>(drift gate, diagram 9)"]
     GATE -->|"stop or block"| REF1(["exit 1, nothing applied"])
@@ -193,7 +203,7 @@ flowchart TD
     CO --> ANY{"something changed?<br/>(state.release)"}
     ANY -->|"yes"| WR["writeRelease: every kind with live docs<br/>createSnapshot(generation) + markActive"]
     ANY -->|"no"| RF
-    WR --> RF["CLI: refreshedServerFacts, then writeState:<br/>applied result + fresh baseline<br/>(none if the read failed)"]
+    WR --> RF["CLI finishApply: refreshedServerFacts, then writeState:<br/>applied result + fresh baseline<br/>(the state's own answers if the read failed)"]
     RF --> EX["printApplied: exit 1<br/>when any row failed"]
     subgraph DEL["A delete row"]
         direction TB
@@ -214,14 +224,18 @@ flowchart TD
   (recoverable); n8n keeps listing it, so the next `plan --destroy` plans it again with
   `archived: true`, and round 2 deletes it permanently. A workflow made in the n8n UI has no mapping,
   so its id is the `serverId` the plan recorded. An excluded workflow (the overlay) is never planned for
-  deletion when n8c has its id recorded in this environment; one that is on n8n without a recorded id
-  cannot be recognised, so `plan --destroy` lists it (see the limits in the README).
+  deletion when n8c has its id recorded in this environment. One that is on n8n without a recorded id
+  is recognised by its name only (diagram 2; see the limits in the README).
 - "Already gone" means the error's HTTP status is 404 (`err.status`), never the message text, which also
   carries the request path and response body. On n8n 2.0 to 2.14 `archiveWorkflow` has no endpoint to call,
   so the V2 client deletes the workflow permanently in round 1 (diagram 15).
 - Credentials are deleted permanently in one round; prompts and prompt-contents only leave the DB.
-- The refresh and `writeState` steps belong to the CLI (`apply`, and `restore --apply`); `apply` exits 1
-  when any row failed, also through `restore --apply`.
+- The refresh and `writeState` steps belong to the CLI: `finishApply` in `cli.ts`, shared by `apply` and
+  `restore --apply`. When n8n cannot be read afterwards, the answers the state already holds stay as the
+  baseline. `apply` exits 1 when any row failed, also through `restore --apply`.
+- The forbid check of a saved plan: `forbid` is not part of the files' checksum, so a plan made before it
+  changed is not stale. Before it asks n8n anything, `apply` reads the tree and checks `N8N_BASE` against the
+  overlay as it is now (`hostLines`), because every request carries the API key.
 - Without an n8n client (for example `N8N_BASE` unset when applying a plan saved with it) `applyFromState`
   throws before any write, naming the number of workflow and credential changes it could not deploy.
   Prompts, noop rows and rows an earlier attempt applied do not need a client, so they do not block.
@@ -237,7 +251,7 @@ flowchart TD
 - `restore --apply` saves its progress after every step the same way, and is refused outside the default
   environment without `--force` (diagram 8).
 
-**Source:** `src/engine/apply-state.ts` (`applyFromState`, `readWork`, `carryOut`, `writeRelease`, the no-client guard), `src/engine/apply-run.ts` (`ApplyRun`), `src/engine/apply-workflows.ts` (`deleteWorkflows`, `stillNamedBy`), `src/engine/state.ts` (`planMisfit`, `writeState`, `activeKinds`, `Resource.appliedAt`), `src/entities/workflow.ts` and `src/entities/credential.ts` (`pushToServer`, `pushCredential`), `src/n8n/base.ts` (`archiveWorkflow`, `deleteWorkflow`, `deleteCredential`), `src/n8n/v2.ts` (`archiveWorkflow` fallback, and `activateWorkflow` / `deactivateWorkflow` as /activate and /deactivate) and `src/n8n/v3.ts` (the same two verbs as /publish and /unpublish), `src/engine/verify.ts` (`refreshedServerFacts`), `src/cli.ts` (apply and restore handlers).
+**Source:** `src/engine/apply-state.ts` (`applyFromState`, `readWork`, `carryOut`, `writeRelease`, the no-client guard), `src/engine/apply-run.ts` (`ApplyRun`), `src/engine/apply-workflows.ts` (`deleteWorkflows`, `stillNamedBy`), `src/engine/state.ts` (`planMisfit`, `writeState`, `activeKinds`, `Resource.appliedAt`), `src/entities/workflow.ts` and `src/entities/credential.ts` (`pushToServer`, `pushCredential`), `src/n8n/base.ts` (`archiveWorkflow`, `deleteWorkflow`, `deleteCredential`), `src/n8n/v2.ts` (`archiveWorkflow` fallback, and `activateWorkflow` / `deactivateWorkflow` as /activate and /deactivate) and `src/n8n/v3.ts` (the same two verbs as /publish and /unpublish), `src/engine/verify.ts` (`refreshedServerFacts`), `src/cli.ts` (apply and restore handlers, `finishApply`).
 
 ## 4. Credential secrets
 
@@ -453,10 +467,12 @@ classDiagram
 | built by `createStore` | `database: "mongodb"` | `database: "sqlite"` (the default) | never (tests only) |
 
 - `definitionEnvs()` lists the environments that have definitions in this database. `assertDatabaseForEnv`
-  (called by `plan`, `apply` through `computePlan`, and `pull`) refuses a database that holds other
+  (called by `plan`, `apply` through `computePlan`, `pull` and `restore`) refuses a database that holds other
   environments' definitions and none of this one, naming `SQLITE_PATH` or `MONGO_DB`, and warns once when
   this environment already shares one: each environment needs a database of its own (prompt contents are
   read by n8n from the database, and live docs and history belong to one environment).
+- `createStore` takes a `missing` option, which only `refs convert` uses (diagram 14): SQLite throws that
+  message instead of creating a file when the file holds no n8c database.
 - Only `capabilities.promptContents` is read by the engine (through `ctx.promptContentsEnabled`);
   `db export` / `db import` call `backupDb()` directly and rely on it throwing.
 - MongoStore specifics: `putLive` and `upsertLive` store `liveStorageDoc` (promptContents bodies are
@@ -548,14 +564,16 @@ flowchart TD
     H -->|"restore and drop<br/>resolve refs here"| R1
     H --> D1
     subgraph RESTORE["n8c restore REF"]
-        R1["resolveGenerationRef: trim,<br/>drop a trailing colon, exact<br/>versionId, else a unique hash<br/>prefix (else an error)"] --> RW{"default environment,<br/>or --force?"}
+        R1["assertDatabaseForEnv, then<br/>resolveGenerationRef: trim,<br/>drop a trailing colon, exact<br/>versionId, else a unique hash<br/>prefix (else an error)"] --> RW{"default environment,<br/>or --force?"}
         RW -->|"no, and --apply"| RE0["error: add --force"]
         RW -->|"no"| RN["nothing is written: what differs<br/>is listed, with the reason"]
-        RW -->|"yes"| R2["every kind holding that versionId:<br/>planVersion = getVersion + planExport<br/>(excluded folders left alone; files that<br/>read env or vars, that the overlay changes<br/>or that cannot be evaluated are kept and<br/>listed unless --force), then writeExport<br/>changes all kinds or none"]
+        RW -->|"yes"| R2["every kind holding that versionId:<br/>planVersion = getVersion + planExport<br/>(excluded folders left alone; files that<br/>read env, vars or process.env, that the overlay<br/>changes or that cannot be evaluated are kept<br/>and listed unless --force), then writeExport<br/>changes all kinds or none"]
         R2 --> RU["workflows: unitOverrides lists each<br/>restored node whose code differs<br/>from its src/ unit build, which<br/>plan and apply deploy instead,<br/>printed as a notice"]
         RU --> R3{"--apply?"}
         R3 -->|"no"| R4["files only: plan and<br/>apply next (active<br/>generation unchanged)"]
-        R3 -->|"yes"| R5["computePlan (no --destroy),<br/>writeState, applyFromState with onProgress:<br/>the state is saved after every step<br/>(message restore REF),<br/>refreshedServerFacts, writeState<br/>no drift gate, a change<br/>makes a new generation;<br/>exit 1 when a row failed"]
+        R3 -->|"yes"| KP{"files kept<br/>and no --force?"}
+        KP -->|"yes"| R6["stops before it plans, exit 1:<br/>the files written stay written"]
+        KP -->|"no"| R5["computePlan (no --destroy),<br/>writeState, applyFromState with onProgress:<br/>the state is saved after every step<br/>(message restore REF),<br/>finishApply: refreshedServerFacts, writeState<br/>no drift gate, a change<br/>makes a new generation;<br/>exit 1 when a row failed"]
     end
     subgraph DROP["n8c drop REF..."]
         D1["resolveGenerationRef<br/>for each ref"] --> D2{"a target<br/>is active?"}
@@ -571,9 +589,9 @@ flowchart TD
   `plan` reports the build error.
 - A restored version holds bodies from before references were resolved (tokens), or, in a release made by an
   older n8c, raw ids. Both are read. Files the restore keeps are listed as not restored, and a
-  `restore --apply` then deploys the files as they are (`--force` restores those too).
+  `restore --apply` then stops before it plans, exit 1 (`--force` restores those too).
 
-**Source:** `src/engine/apply-state.ts` (`writeRelease`), `src/engine/pull.ts` (`isKindChanged`, `commitPullGeneration`), `src/version.ts` (`nextVersionId`), `src/cli.ts` (`readGenerations`, `groupByGeneration`, `resolveGenerationRef`, `renderGeneration`, `printUnitOverrides`; list, pull, restore and drop handlers), `src/engine/build.ts` (`buildSources`, `unitOverrides`), `src/engine/list.ts` (`listEntity`), `src/engine/transfer.ts` (`planVersion`, `planExport`, `writeExport`), `src/store/*` (`createSnapshot`, `markActive`, `listVersions`, `getVersion`, `dropVersion`).
+**Source:** `src/engine/apply-state.ts` (`writeRelease`), `src/engine/pull.ts` (`isKindChanged`, `commitPullGeneration`), `src/version.ts` (`nextVersionId`), `src/cli.ts` (`finishApply`, `readGenerations`, `groupByGeneration`, `resolveGenerationRef`, `renderGeneration`, `printUnitOverrides`; list, pull, restore and drop handlers), `src/engine/build.ts` (`buildSources`, `unitOverrides`), `src/engine/list.ts` (`listEntity`), `src/engine/transfer.ts` (`planVersion`, `planExport`, `writeExport`), `src/store/*` (`createSnapshot`, `markActive`, `listVersions`, `getVersion`, `dropVersion`).
 
 ## 9. Drift gate
 
@@ -793,7 +811,7 @@ environment shares the files.
 
 ```mermaid
 flowchart TD
-    START["n8c pull"] --> CHK["refForm (workflowRefs), readTree (an overlay or<br/>workflow-ids.json that cannot be read stops here),<br/>assertDatabaseForEnv"]
+    START["n8c pull"] --> CHK["refForm (workflowRefs), readTree (an overlay or<br/>workflow-ids.json that cannot be read stops here),<br/>assertIdListFor, assertDatabaseForEnv"]
     CHK --> WR{"writes = not --no-export, and<br/>the default environment or --force"}
     WR --> Q1{"writes, no -y, and the<br/>n8c root already holds<br/>entity folders?"}
     Q1 -->|"no"| W
@@ -823,7 +841,7 @@ flowchart TD
     EACH --> EV{"for each pulled entity<br/>(excluded: skipped entirely)"}
     EV -->|"its files give it already"| HOLD["left as they are, byte for byte"]
     EV -->|"no folder"| NEWF["written (default environment or --force),<br/>else reported: on n8n, with no files"]
-    EV -->|"files differ"| GUARD{"its source reads env or vars,<br/>the overlay changes it, or it<br/>cannot be evaluated?"}
+    EV -->|"files differ"| GUARD{"its source reads env, vars or<br/>process.env, the overlay changes it, or it<br/>cannot be evaluated?"}
     GUARD -->|"yes, and no --force"| KEEP["kept and reported with the<br/>differing fields and the reason"]
     GUARD -->|"no, default environment,<br/>or --force"| INF{"outside the default environment:<br/>any id of this n8n left that<br/>cannot become a token?"}
     INF -->|"yes"| KEEP2["not written: reported,<br/>the ids named"]
@@ -837,14 +855,32 @@ flowchart TD
 - A kind whose pulled set is empty is not exported, so its old folders are not pruned.
 - What the overlay excludes is never written, removed or reported, also with `--force`: its folder may be the
   only copy of its source. Its definition and live doc are kept when n8n does not list it.
-- Which files "read `env` or `vars`" is found by evaluating them with a context that records access
-  (`readCurrent`), not by searching their text.
+- `assertIdListFor` (`pull.ts`) runs before anything is written. Outside the default environment, with no
+  `n8c/workflow-ids.json`, it reads the workflows and prompts that are not excluded; where they name a
+  workflow by a raw n8n id (an id field, or a prompt's `source.workflow`), the pull stops and says to run
+  `n8c pull` in the default environment first. A project whose files hold tokens only does not need the list.
+- Which files "read `env`, `vars` or `process.env`" is found by evaluating them (`readCurrent`), not by
+  searching their text. `readCurrent` records reads of `env` and `vars` through getters and of `process.env`
+  through a stand-in that only code run within a read sees (`AsyncLocalStorage`). It evaluates in two
+  passes. The body pass loads the entity's own file fresh (`?t=`) and its helpers shared, exactly as plan and
+  apply do; name, body, overlay and error come from it. In the detection pass, a synchronous
+  `module.registerHooks` resolve hook, registered while any read runs, gives every project module (a `file:`
+  URL with no `node_modules` segment) the query `n8c-read=<N>` of the pass, and passes it on to what that
+  module imports. Each file therefore gets its own instance of every helper, so a read a helper makes at load
+  is recorded for every file at any depth, while one file's imports of a helper stay one module. A module's
+  tag counts only while its pass lasts. The body pass runs first, so the body sees shared state as a plan
+  does. `reads` is the union of both passes. The file counts as reading `process.env`, and is kept, when the
+  detection pass throws, when a module loads as CommonJS or through `require()` (cached by path, so it cannot
+  be loaded afresh), or when Node has no `module.registerHooks`. Costs: every file is evaluated twice,
+  helper top-level code runs per file, and fresh module instances are not freed until the process exits. A
+  package in `node_modules` is not loaded afresh, so its load-time reads count only for the first file that
+  imports it (known limit).
 - `--force` writes what pull otherwise keeps, with tokens outside the default environment, and deletes none.
 - Prompt-contents is skipped on sqlite (diagram 12).
 - Workflows always export to the flat layout, even when their folder was exploded before; a `src/{unit}`
   still applies to them (diagram 7).
 
-**Source:** `src/cli.ts` (pull handler, `dirHasEntities`, `writeTypesFile`, `printSecretWarnings`, `printKept`), `src/engine/pull.ts` (`pullEntity`, `withExcluded`, `isKindChanged`, `commitPullGeneration`), `src/engine/pull-prompts.ts`, `src/engine/environment.ts` (`mapCredentialsFromWorkflows`), `src/engine/transfer.ts` (`planExport`, `exportDocs`, `readCurrent`, `writeExport`, `refForm`, `credentialSource`), `src/engine/refs.ts` (`toTokens`), `src/engine/credential-examples.ts` (`CREDENTIAL_DATA_EXAMPLE`, the data hint), `src/engine/materialize.ts` (`materializeWorkflowSource`), `src/engine/secret-scan.ts` (`scanWorkflowSecrets`), `src/layout.ts` (`writeEntity`), `src/engine/types-gen.ts`.
+**Source:** `src/cli.ts` (pull handler, `dirHasEntities`, `writeTypesFile`, `printSecretWarnings`, `printKept`), `src/engine/pull.ts` (`pullEntity`, `withExcluded`, `assertIdListFor`, `isKindChanged`, `commitPullGeneration`), `src/engine/pull-prompts.ts`, `src/engine/environment.ts` (`mapCredentialsFromWorkflows`), `src/engine/transfer.ts` (`planExport`, `exportDocs`, `readCurrent`, `writeExport`, `refForm`, `credentialSource`), `src/engine/refs.ts` (`toTokens`), `src/engine/credential-examples.ts` (`CREDENTIAL_DATA_EXAMPLE`, the data hint), `src/engine/materialize.ts` (`materializeWorkflowSource`), `src/engine/secret-scan.ts` (`scanWorkflowSecrets`), `src/layout.ts` (`writeEntity`), `src/engine/types-gen.ts`.
 
 ## 14. CLI commands and context
 
@@ -861,7 +897,7 @@ flowchart TB
     CMD --> BK["db export, db import:<br/>store.backupDb, then<br/>dumpBackup or restoreBackup<br/>(mongodb only,<br/>other stores throw)"]
     CMD --> INIT["init"]
     CMD --> CE["create: createEntity<br/>scaffolds a folder<br/>(no store, no n8n; reads only<br/>the root from the config)"]
-    CMD --> RC["refs convert: convertRefs<br/>(no n8n: the stored definitions<br/>and n8c/workflow-ids.json)"]
+    CMD --> RC["refs convert: convertRefs<br/>(no n8n: the stored definitions<br/>and n8c/workflow-ids.json;<br/>no database yet: stops)"]
     CMD --> MCP["mcp: startMcpServer<br/>cliPath = argv[1]<br/>(diagram 10)"]
     INIT -->|"unless --db-only"| IP["initProject: n8c.config.json<br/>(with workflowRefs token),<br/>.env.example, .env, .gitignore,<br/>only what is missing"]
     IP -->|"--agents"| AG["renderAgentSection +<br/>upsertAgentsMd: AGENTS.md<br/>section between n8c markers"]
@@ -881,6 +917,14 @@ flowchart TB
     end
     NC -->|"each request"| DBG["debugRequest + debugResponse<br/>printed only with --debug,<br/>request bodies redacted,<br/>only error response bodies printed raw,<br/>success: status only"]
 ```
+
+- `refs convert` only reads the stored n8n ids, so `buildContext` gives `createStore` the `missing` option:
+  an SQLite file that holds no n8c database is an error that names `n8c pull` (`n8c -e <env> pull` with
+  `-e`), and no empty file is made. No other command passes it. `convertRefs` skips a prompt folder whose
+  source workflow the overlay excludes, as `pull` and `restore` do, and lists it as skipped.
+- `jsonSchemaToTs` (`n8c types`): a schema with its own `properties` and a top-level `allOf` keeps its
+  fields and joins the `allOf` members that have a shape to them. The rules n8n 2.22 adds (an if/then/else
+  "`allowedDomains` is required when ...") are not expressed in the type.
 
 **Source:** `src/cli.ts` (`buildProgram`, `isEntryPoint`, `writeTypesFile`, init / types / db / create / refs / mcp handlers), `src/context.ts` (`buildContext`, `readConfig`, `envSettings`), `src/env.ts` (`readEnv`, `readEnvFile`), `src/vars.ts` (`createVars`), `src/engine/refs-convert.ts` (`convertRefs`), `src/store/factory.ts` (`createStore`), `src/engine/init.ts` (`initProject`, `initDb`), `src/engine/agent-context.ts` (`renderAgentSection`, `upsertAgentsMd`), `src/engine/types-gen.ts` (`fetchCredentialTypes`, `jsonSchemaToTs`, `renderTypesFile`, `renderTsconfig`), `src/engine/backup.ts` (`dumpBackup`, `restoreBackup`), `src/engine/generate.ts` (`createEntity`; a credential's `data` from `src/engine/credential-examples.ts`), `src/style.ts`, `src/debug.ts` (`redact`, `debugRequest`, `debugResponse`), `src/n8n/index.ts` (`resolveN8nVersion`, `createN8nClient`), `src/n8n/base.ts` (constructor, `req`).
 
@@ -1024,7 +1068,7 @@ flowchart TD
   unresolved body.
 - `desiredBundleChecksum`, which `apply` compares with the plan's, counts what the overlay excludes, so an
   entity that becomes excluded makes a saved plan stale. `forbid` is not part of any body, so a change to
-  it does not.
+  it does not; `apply` checks the host against the current `forbid` itself (diagram 3).
 
 **Source:** `src/engine/apply.ts` (`readTree`, `buildDocs`, `refOptionsFor`, `refLines`, `forbiddenLines`, `hostLines`), `src/layout.ts` (`readEntity`), `src/vars.ts` (`createVars`), `src/overlay.ts` (`loadOverlay`, `applyOverlay`, `checkOverlay`, `checkTriggers`, `findForbidden`), `src/engine/refs.ts` (`resolveRefs`), `src/entities/workflow.ts` (`prepareWorkflow`, `preparePush`), `src/engine/state.ts` (`resolvePromptDocs`, `desiredBundleChecksum`), `src/engine/validate.ts` (`validateAll`, `overlayProblems`), `src/engine/build.ts` (`buildSources`).
 

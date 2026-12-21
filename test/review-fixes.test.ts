@@ -23,6 +23,19 @@ test('a plan whose N8N_BASE names a forbidden host asks that host nothing before
   } finally { p.done(); }
 });
 
+test('apply checks N8N_BASE against the forbid of the overlay as it is now, before any request: forbid is not part of the plan\'s checksum', async (t) => {
+  const w = await workspace(t);
+  w.write('n8c/workflows/main/metadata.json', '{ "name": "Main" }\n');
+  w.write('n8c/workflows/main/apply.ts', "export default { name: 'Main', nodes: [], connections: {} };\n");
+  await w.cli('plan');
+  w.write('n8c.overlay.default.ts', "export default { forbid: ['def.example.com'] };\n");
+  const from = w.n8n.default.calls.length;
+  for (const args of [[], ['--no-verify']]) {
+    assert.match(await w.fails('apply', ...args), /N8N_BASE: its host holds "def\.example\.com", which n8c\.overlay\.default\.ts forbids/);
+  }
+  assert.deepEqual(w.n8n.default.calls.slice(from).map((c) => `${c.method} ${c.path}`), [], 'not even a read: it carries the API key');
+});
+
 test('a credential mapped in the oldest form, a bare n8n ID, is planned as what apply does with it, and never made twice', async () => {
   const p = project();
   try {

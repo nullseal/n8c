@@ -2,6 +2,8 @@ import type { Store, Doc } from '../store/store.ts';
 import type { EntityDescriptor, EntityContext } from '../entities/types.ts';
 import { canonicalize, checksum } from '../checksum.ts';
 import { nextVersionId } from '../version.ts';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import nodeModule from 'node:module';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readEntity, writeEntity, entityDir, listEntityIds, stripManagedMarker } from '../layout.ts';
@@ -77,7 +79,7 @@ const NO_UNITS: Units = { codeByNode: {} };
 // the overlay. `error`: why its files cannot be evaluated; it has no bodies then.
 export interface Current {
   localId: string; name?: string; raw?: any; body?: any;
-  reads: string[];   // which of env and vars its source read
+  reads: string[];   // which of env, process.env and vars its source read
   touched: boolean;  // the overlay changes it
   error?: string;
 }
@@ -88,14 +90,114 @@ function withUnits(body: any, codeByNode: Record<string, string>): any {
   return { ...body, nodes: body.nodes.map((n: any) => (Object.hasOwn(codeByNode, n.id) ? { ...n, parameters: { ...n.parameters, jsCode: codeByNode[n.id] } } : n)) };
 }
 
+// A source that reads a variable straight from the process (a credential's
+// `data: process.env.X`, as `n8c create credential` writes it) depends on the
+// environment as much as one that reads env or vars. Its reads are recorded through
+// a stand-in for process.env that only code run for a readCurrent gets, each call
+// with its own record, so reads made at the same time do not mix. Node's module
+// loader reads process.env too; those reads are not the source's.
+interface Reading { read: Set<string>; tag?: string }
+const reading = new AsyncLocalStorage<Reading>();
+let watchers = 0;
+let restore: (() => void) | undefined;
+let hooked = false; // whether helpers can load afresh: Node has module hooks
+
+// Whether the code that read process.env is Node's own: the first frame outside this module.
+const byNode = (): boolean => /^\s*at (?:.*\()?node:/.test(new Error().stack?.split('\n').slice(1).find((frame) => !frame.includes(import.meta.url)) ?? '');
+
+// A module is loaded once per process, so a helper that reads process.env when it
+// loads would record the read for the first file that imports it only, and every
+// later one would read as independent of the environment. During a readCurrent's
+// second pass, the project's own modules (any file not in node_modules) are loaded
+// afresh for it: each gets the pass's tag in its URL, and passes it on to what it
+// imports, so a helper's read is recorded for every file that imports it, at any
+// depth, while one file's imports of the same helper stay one module. A module Node
+// loads as CommonJS is cached by its path whatever its URL, and one without hooks
+// cannot be told apart: those count as reading process.env, so a file is kept
+// rather than lost.
+const TAG = 'n8c-read';
+const tagged = new Map<string, Set<string>>();
+let tags = 0;
+const tagOf = (url: string | undefined): string | undefined => (url?.startsWith('file:') ? new URL(url).searchParams.get(TAG) ?? undefined : undefined);
+const ownModule = (url: string): boolean => url.startsWith('file:') && !new URL(url).pathname.split('/').includes('node_modules');
+
+// Installed and removed with the stand-in; undefined where Node has no module hooks.
+function loadingAfresh(): { deregister(): void } | undefined {
+  if (typeof nodeModule.registerHooks !== 'function') return undefined;
+  return nodeModule.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const resolved = nextResolve(specifier, context);
+      // The importer's tag, while its read lasts: a module kept from an earlier read,
+      // through globalThis say, that imports later loads afresh for the current one.
+      const tag = [tagOf(context.parentURL), reading.getStore()?.tag].find((t) => t !== undefined && tagged.has(t));
+      const read = tagged.get(tag!);
+      if (!read || !ownModule(resolved.url)) return resolved;
+      // A list, or on some Node 22 releases a Set, for a require().
+      if ([...context.conditions].includes('require')) { read.add('process.env'); return resolved; }
+      const url = new URL(resolved.url);
+      url.searchParams.set(TAG, tag!);
+      return { ...resolved, url: url.href };
+    },
+    load(url, context, nextLoad) {
+      const loaded = nextLoad(url, context);
+      if (String(loaded.format).startsWith('commonjs')) tagged.get(tagOf(url)!)?.add('process.env');
+      return loaded;
+    },
+  });
+}
+
+// `afresh`: load the project's modules afresh for this run, to record their reads.
+async function watchingProcessEnv<T>(read: Set<string>, afresh: boolean, run: () => Promise<T>): Promise<T> {
+  if (watchers++ === 0) {
+    const saved = Object.getOwnPropertyDescriptor(process, 'env')!;
+    const env = process.env;
+    const note = (): void => { if (!byNode()) reading.getStore()?.read.add('process.env'); };
+    const stand = new Proxy(env, {
+      get(target, key) { note(); return Reflect.get(target, key); },
+      has(target, key) { note(); return Reflect.has(target, key); },
+      ownKeys(target) { note(); return Reflect.ownKeys(target); },
+      getOwnPropertyDescriptor(target, key) { note(); return Reflect.getOwnPropertyDescriptor(target, key); },
+      // Set on process.env itself, as outside a read: with the stand-in as receiver,
+      // process.env would refuse a variable that is already set.
+      set(target, key, value) { return Reflect.set(target, key, value); },
+    });
+    Object.defineProperty(process, 'env', {
+      configurable: true, enumerable: saved.enumerable,
+      get: () => (reading.getStore() ? stand : env),
+    });
+    const hooks = loadingAfresh();
+    hooked = hooks !== undefined;
+    restore = () => { hooks?.deregister(); Object.defineProperty(process, 'env', saved); };
+  }
+  const tag = afresh ? String(++tags) : undefined;
+  if (tag !== undefined) {
+    if (!hooked) read.add('process.env');
+    tagged.set(tag, read);
+  }
+  try {
+    return await reading.run({ read, tag }, run);
+  } finally {
+    if (tag !== undefined) tagged.delete(tag);
+    if (--watchers === 0) restore!();
+  }
+}
+
 // Whether a source depends on the environment is seen by evaluating it: its text may
 // name vars in a comment only, or pass its context on to a helper without naming it.
+// It is evaluated twice. First as a plan and apply evaluate it, with the helpers all
+// files share, so its body holds what another file put in them; then with helpers of
+// its own, loaded afresh, only to record what they read when they load. The body
+// pass comes first so that it sees shared state as a plan does: the second pass
+// changes no shared helper of the project, but its own file may change a package in
+// node_modules or globalThis again. When the second pass throws, its record may miss
+// a read, so the file counts as reading process.env.
 export async function readCurrent(root: string, kind: string, localId: string, ctx: EntityContext, overlay: EnvOverlay | undefined, units: Units = NO_UNITS): Promise<Current> {
   const files = filesOf(ctx);
   const read = new Set<string>();
   const watched = { get env() { read.add('env'); return files.env; }, get vars() { read.add('vars'); return files.vars; } };
   try {
-    const { metadata, body: raw } = await readEntity(root, kind, localId, {}, watched);
+    const { metadata, body: raw } = await watchingProcessEnv(read, false, () => readEntity(root, kind, localId, {}, watched));
+    await watchingProcessEnv(read, true, () => readEntity(root, kind, localId, {}, watched)).catch(() => read.add('process.env'));
     if (!isRecord(raw)) throw new Error('its export is not an object');
     if (kind === 'workflows' && !Array.isArray(raw.nodes ?? [])) throw new Error('its nodes are not a list');
     const built = kind === 'workflows' ? withUnits(raw, units.codeByNode) : raw;

@@ -6,13 +6,15 @@ import type { EntityContext } from '../entities/types.ts';
 import { checksum, canonicalize } from '../checksum.ts';
 import { resolveRefs } from './refs.ts';
 import { readServerFacts, type ServerFacts } from './verify.ts';
-import { buildDocs, readTree, activeKinds, refOptionsFor, refLines, forbiddenLines, hostLines, type RefLookups, type Tree } from './apply.ts';
+import { buildDocs, readTree, activeKinds, refOptionsFor, refLines, forbiddenLines, hostLines, filesOf, type RefLookups, type Tree } from './apply.ts';
 import { buildSources } from './build.ts';
-import { planAgainstServer, type Split, type Refs } from './plan.ts';
+import { planAgainstServer, type PlanRow, type Split, type Refs } from './plan.ts';
 import { validateAll } from './validate.ts';
 import { entityByKind } from '../entities/index.ts';
 import { prepareWorkflow } from '../entities/workflow.ts';
-import { overlayPath } from '../overlay.ts';
+import { overlayPath, applyOverlay } from '../overlay.ts';
+import { readEntity } from '../layout.ts';
+import { maskSecrets } from '../mask.ts';
 
 export type Action = 'create' | 'update' | 'noop' | 'delete';
 export interface Resource {
@@ -335,12 +337,15 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
 
   // workflows: diff desired files vs the live n8n server
   const rows = await planAgainstServer(store, entityByKind['workflows'], root, ctx, codeByNode, tree);
+  const lookalikes = opts.destroy ? await excludedLookalikes(root, ctx, tree, rows) : { keep: new Set<PlanRow>(), notices: [] };
+  for (const n of new Set(lookalikes.notices)) warn(n);
   for (const r of rows) {
     if (r.status === 'removed') {
       // File deleted locally. On a shared instance never delete implicitly — report
       // as an orphan unless --destroy. An archived workflow hard-deletes (archiving
       // an already-archived one is meaningless); a live one archives (see apply).
       if (!opts.destroy) { orphans.push({ kind: 'workflows', localId: r.localId, name: r.name, archived: r.archived }); continue; }
+      if (lookalikes.keep.has(r)) continue;
       resources.push({ kind: 'workflows', localId: r.localId, name: r.name, action: 'delete', fromChecksum: r.checksum || null, toChecksum: null, archived: r.archived, serverId: r.serverId });
       continue;
     }
@@ -380,6 +385,44 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
     summary, resources, orphans, ignored, applied: null,
     ...unanswered(root, ctx, resources, known),
   };
+}
+
+// The workflows on n8n that --destroy leaves alone because they may be one the
+// overlay excludes. An excluded workflow whose n8n ID this environment's database
+// has is known and gets no row (planAgainstServer). Without that ID (made on n8n by
+// hand, or a new database) it reads as a workflow with no file, and only its name
+// can tell: a `removed` row with no ID recorded here and the name of an excluded
+// workflow is kept. The excluded files are read only for that, through the same
+// reader and overlay as every other file, and only when such a row exists: readTree
+// skips them, and in this environment they may not evaluate at all. When one does
+// not, its name is unknown and any of those rows could be it, so none is deleted.
+async function excludedLookalikes(root: string, ctx: EntityContext, tree: Tree, rows: PlanRow[]): Promise<{ keep: Set<PlanRow>; notices: string[] }> {
+  const recorded = new Set(Object.values(await ctx.getDefinitions('workflows')).map(String));
+  const unknown = rows.filter((r) => r.status === 'removed' && !recorded.has(String(r.serverId)));
+  const keep = new Set<PlanRow>();
+  const notices: string[] = [];
+  if (!unknown.length || !tree.excluded.workflows.length) return { keep, notices };
+  const byName = new Map<string, string[]>();
+  const unreadable: string[] = [];
+  for (const localId of tree.excluded.workflows) {
+    try {
+      const { body } = await readEntity(root, 'workflows', localId, {}, filesOf(ctx));
+      const name = (applyOverlay('workflows', localId, body, tree.overlay).body as any)?.name;
+      if (typeof name !== 'string') throw new Error('it gives no name');
+      byName.set(name, [...(byName.get(name) ?? []), localId]);
+    } catch (e) {
+      unreadable.push(`workflow "${localId}" is excluded in this environment and its name could not be read (workflows/${localId}: ${maskSecrets(e instanceof Error ? e.message : String(e))}), so --destroy deletes no workflow that is on n8n with no file and no ID recorded here — any of them could be it; make the file evaluate here, or delete the one you mean on n8n by hand`);
+    }
+  }
+  for (const r of unknown) {
+    const same = byName.get(r.name);
+    if (!same && !unreadable.length) continue;
+    keep.add(r);
+    if (!same) continue;
+    const which = same.length === 1 ? `the excluded workflow "${same[0]}"` : `the excluded workflows ${same.map((id) => `"${id}"`).join(' and ')}`;
+    notices.push(`workflow "${r.name}" is on n8n with no file and no ID recorded in this environment, and has the name of ${which} — left alone, not deleted`);
+  }
+  return { keep, notices: [...notices, ...unreadable] };
 }
 
 // Creates that n8n never answered, in the plan this one replaces: n8n may have made

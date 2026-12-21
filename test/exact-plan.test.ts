@@ -477,7 +477,7 @@ test('n8c/workflow-ids.json that does not map IDs to localIds fails the plan, na
     const def = environment('default', 'Def');
     for (const text of ['["DefMain00000001"]', '{"DefMain00000001": 1}', 'null', '{ not json']) {
       p.write(join(p.root, 'workflow-ids.json'), text);
-      await assert.rejects(plan(p.root, def), /^Error: n8c\/workflow-ids\.json: must map each of the default environment's n8n workflow IDs to a localId \(a folder name under workflows\/\) — fix the file$/, text);
+      await assert.rejects(plan(p.root, def), /^Error: n8c\/workflow-ids\.json: must map each of the default environment's n8n workflow IDs to a localId \(a folder name under workflows\/\) — fix the file, or delete it and run `n8c pull` in the default environment, which writes it again$/, text);
     }
   } finally { p.done(); }
 });

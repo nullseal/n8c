@@ -9,6 +9,7 @@ export async function createStore(
   database: string,
   vars: { MONGO_URI?: string; MONGO_DB?: string; SQLITE_PATH?: string },
   cfg: { collectionPrefix?: string; collections?: Record<string, string>; sqlite?: { file?: string } } = {},
+  opts: { missing?: string } = {},
 ): Promise<Store> {
   if (database === 'mongodb') {
     if (!vars.MONGO_URI || !vars.MONGO_DB) throw new Error('database "mongodb" requires MONGO_URI and MONGO_DB');
@@ -19,7 +20,7 @@ export async function createStore(
   if (database === 'sqlite') {
     const file = vars.SQLITE_PATH || cfg.sqlite?.file || 'n8c.sqlite';
     const { SqliteStore } = await import('./sqlite.ts');
-    return new SqliteStore(file);
+    return new SqliteStore(file, opts);
   }
   throw new Error(`unsupported database "${database}" (supported: mongodb, sqlite)`);
 }

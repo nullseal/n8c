@@ -140,6 +140,33 @@ test('an overlay that cannot be read stops a pull before it changes anything', a
   assert.deepEqual(await w.store('default', (s) => s.getLive('workflows')), []);
 });
 
+test('without n8c/workflow-ids.json, a pull from prod refuses files that hold raw IDs before it changes anything; with tokens only it pulls', async (t) => {
+  for (const workflowRefs of ['id', 'token'] as const) {
+    await t.test(workflowRefs, async (st) => {
+      const w = await workspace(st as any, { workflowRefs });
+      await mainAndSub(w, 'default');
+      await mainAndSub(w, 'prod');
+      await w.cli('pull', '-y');
+      rmSync(join(w.dir, 'n8c', 'workflow-ids.json')); // a project from before 0.6.0
+      const before = w.files('n8c');
+      if (workflowRefs === 'token') {
+        await w.cli('-e', 'prod', 'pull', '--force', '-y');
+        assert.equal(list(w, 'prompts').length, 1, 'the prompt keeps its one folder');
+        return;
+      }
+      for (const force of [[], ['--force']]) {
+        const out = await w.fails('-e', 'prod', 'pull', '-y', ...force);
+        assert.match(out, /n8c\/workflow-ids\.json is missing, and the files name workflows by the default environment's n8n IDs/);
+        assert.match(out, /prompts\/[^:]+: source\.workflow "DefMain000000000"/);
+        assert.match(out, /workflows\/main: .*"DefSub0000000000"/);
+        assert.match(out, /— run `n8c pull` in the default environment first, which writes it\. Nothing was changed\. Where the files hold them:\n/);
+        assert.deepEqual(w.files('n8c'), before);
+        assert.deepEqual(await w.store('prod', async (s) => [await s.getLive('workflows'), await s.getLive('prompts')]), [[], []], 'nothing was written to the database');
+      }
+    });
+  }
+});
+
 // ---- prompts keep their folder ----------------------------------------------------
 
 const promptFolder = (w: Workspace) => { const ids = list(w, 'prompts'); assert.equal(ids.length, 1, ids.join()); return ids[0]; };

@@ -1260,18 +1260,18 @@ test('pull reports a non-Error export failure as text', async (t) => {
   assert.match(cap.text(), /✓ generation/, 'the pull itself still committed');
 });
 
-// ---- restore --apply with a failing baseline refresh
-test('restore --apply warns when the post-apply baseline cannot be refreshed', async (t) => {
+// ---- restore --apply with a failing baseline refresh: kept as by apply
+test('restore --apply keeps the baseline it recorded itself when n8n cannot be read again afterwards, as apply does', async (t) => {
   const { fake, cap, first } = await twoGenerations(t);
   fake.fail.push((c, calls) => c.method === 'GET' && c.url.startsWith('/api/v1/workflows') && calls.some((x) => x.method === 'PUT' && x.body?.name === 'Main'));
   cap.out.length = 0;
   await runCli(['restore', first, '--apply']);
-  assert.match(cap.text(), /could not refresh the post-apply baseline/);
+  assert.doesNotMatch(cap.text(), /could not refresh/);
   assert.match(cap.text(), /Apply complete: 1 applied, 0 failed\./);
   const dir = join(cwd, '.states');
   const st = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0]), 'utf8'));
-  assert.equal(st.serverListed, false);
-  assert.equal(st.serverFacts, undefined);
+  assert.deepEqual(st.serverFacts.workflows, { W1: '2027-01-01T00:00:02Z|false' }, 'what n8n answered to this apply stays the baseline');
+  assert.equal(st.serverListed, true);
 });
 
 // ---- entry-point detection (subprocess: the module is loaded fresh)
