@@ -38,6 +38,9 @@ function manifest(over: Record<string, unknown> = {}) {
   });
 }
 
+/** The question whether the live database is there. */
+const EXISTS = /^psql .*SELECT 1 FROM pg_database WHERE datname = 'n8n'$/;
+
 /** Unpacking etc-n8n.tar.gz brings back the env file, as the real archive would. */
 class RestoreHost extends FakeRunner {
   override run(cmd: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
@@ -65,6 +68,7 @@ async function host(): Promise<FakeRunner> {
     .on(/^df -Pk /, { stdout: DF })
     .on(/^psql /)
     .on(/^psql .*pg_database_size/, { stdout: "8000000\n" })
+    .on(EXISTS, { stdout: "1\n" })
     .on(/^psql .*FROM pg_authid/, { stdout: `1 0 ${verifier}\n` })
     .on(/^(systemctl|systemd-run|cp|chmod|chown|tar|pg_restore) /);
   r.responses.set("http://127.0.0.1:6333/readyz", { status: 200, body: "" });
@@ -308,6 +312,25 @@ test("a --db-only dry run names what earlier restores kept and plans the databas
     "dry run: nothing changed",
   ]);
   assert(!r.calls.some((c) => /^(systemctl|tar|pg_restore)/.test(c.line)));
+});
+
+test("a missing live database is refused before any change, with what to do", async () => {
+  const old = "20261201t000000z";
+  for (const dryRun of [true, false]) {
+    const r = await host();
+    r.on(EXISTS, { stdout: "\n" })
+      .on(/pg_database_size/, { code: 1, stderr: 'ERROR:  database "n8n" does not exist' })
+      .on(/^psql .*FROM pg_database WHERE datname LIKE /, { stdout: `n8n_pre_restore_${old}\n` });
+    const res = await restore(r, { dryRun });
+    assertEquals([res.code, res.lines], [1, [
+      `NOTE an earlier restore kept the database n8n_pre_restore_${old}`,
+      "ERROR preflight: the database n8n is missing, and a restore needs one to put aside; run " +
+      "`systemctl stop n8n`, then `n8c ctl install`, which creates it empty and starts n8n on it, " +
+      "then restore again right away",
+      "ERROR restore stopped before changing anything",
+    ]]);
+    assert(!r.calls.some((c) => /^(systemctl|tar|pg_restore)/.test(c.line)));
+  }
 });
 
 test("a failed database restore says so when n8n does not start again", async () => {
