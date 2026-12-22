@@ -8,6 +8,7 @@ import {
   readOperatorSecrets,
   readSecret,
 } from "../../src/ctl/core/secrets.ts";
+import { parseConfig } from "../../src/ctl/core/config.ts";
 import { NotFoundError, PermissionDeniedError } from "../../src/ctl/core/errors.ts";
 
 test("generateSecret returns random hex, 32 bytes by default", () => {
@@ -108,4 +109,28 @@ test("readOperatorSecrets names the line of a YAML error only when the parser do
     (await assertRejects(() => readOperatorSecrets(r))).message,
     `${OPERATOR_SECRETS_PATH}: not valid YAML at line 2`,
   );
+});
+
+/** The process warnings `fn` gives; Node.js and Deno print them on stderr. */
+async function warningsOf(fn: () => unknown): Promise<string[]> {
+  const seen: string[] = [];
+  const note = (w: Error) => seen.push(w.message);
+  process.on("warning", note);
+  try {
+    await fn();
+    await new Promise((resolve) => setTimeout(resolve, 10)); // warnings come a tick later
+  } finally {
+    process.off("warning", note);
+  }
+  return seen;
+}
+
+test("an unquoted password that YAML reads as a tag or directive is not printed in a warning", async () => {
+  const r = new FakeRunner();
+  for (const text of ["smtpPassword: !hunter2\n", "smtpPassword: !!hunter2 x\n", "%hunter2\n---\na: 1\n"]) {
+    r.files.set(OPERATOR_SECRETS_PATH, text);
+    assertEquals(await warningsOf(() => readOperatorSecrets(r).catch(() => {})), [], text);
+  }
+  const config = "n8n: !hunter2 x\n? { hunter2: 1 }\n: x\n";
+  assertEquals(await warningsOf(() => assertRejects(async () => parseConfig(config))), []);
 });
