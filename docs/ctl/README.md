@@ -175,7 +175,8 @@ other secret is generated on the host by `install`:
 | --- | --- |
 | `/etc/n8n/encryption-key` | n8n's encryption key (root:root 600) |
 | `/etc/n8n/n8n.env` | n8n's settings, with the database password and the SMTP password (root:root 600). systemd hands them to n8n |
-| `/etc/qdrant/api-key`, `/etc/qdrant/qdrant.env` | qdrant's API key (root:root 600) |
+| `/etc/qdrant/api-key` | qdrant's API key (root:qdrant 640) |
+| `/etc/qdrant/qdrant.env` | The same key for systemd, which hands it to qdrant (root:root 600) |
 
 A backup holds `/etc/n8n`, so the encryption key and the database password. It holds neither
 `/etc/n8nctl` nor `/etc/qdrant`: keep a copy of the config and `secrets.yaml` off the host.

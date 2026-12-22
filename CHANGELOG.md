@@ -44,6 +44,15 @@
 
 - A config in which an alias points at an anchor around it (`n8n: &x` with `self: *x` inside) no longer
   ends with "Maximum call stack size exceeded"; `ctl` reports the config's problems and exits 2.
+- An unquoted `smtpPassword` that YAML reads as a tag (`!abc`) is no longer printed on the terminal in a
+  YAML warning.
+- `install` refuses a NodeSource key file that holds anything besides the one key it checks. apt could have
+  trusted another key in the same file.
+- `install` no longer follows a symbolic link at `/var/lib/qdrant/storage` or `/var/lib/qdrant/snapshots` to
+  set its target's owner and mode. The `qdrant` user could have been given `/etc` that way.
+- `/swapfile` is readable by root only from the moment it exists.
+- A missing `/etc/n8n/encryption-key` is put back from `/etc/n8n/n8n.env`. `install` used to make a new key
+  and overwrite the old one there.
 
 ### Known limits
 
