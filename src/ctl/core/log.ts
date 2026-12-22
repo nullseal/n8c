@@ -1,4 +1,5 @@
 import { chmodSync, closeSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { fsError } from "./errors.ts";
 
 export interface Logger {
   info(line: string): void;
@@ -64,15 +65,21 @@ export class FileLogger implements Logger {
     this.path = path;
     this.echo = safeEcho(echo);
     const dir = path.slice(0, path.lastIndexOf("/"));
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // A refused folder or file is PermissionDeniedError, which main reports as "must run as
+    // root".
     try {
-      // mkdir leaves an existing folder as it was; tighten it too.
-      chmodSync(dir, 0o700);
-    } catch {
-      // Not ours to change.
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      try {
+        // mkdir leaves an existing folder as it was; tighten it too.
+        chmodSync(dir, 0o700);
+      } catch {
+        // Not ours to change.
+      }
+      this.fd = openSync(path, "a", 0o600);
+      chmodSync(path, 0o600);
+    } catch (e) {
+      throw fsError(e);
     }
-    this.fd = openSync(path, "a", 0o600);
-    chmodSync(path, 0o600);
   }
 
   info(line: string): void {
