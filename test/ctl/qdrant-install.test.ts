@@ -436,6 +436,26 @@ test("unit: written via writeUnit with daemon-reload", async () => {
   assertEquals(await s.check(), { state: "done" });
 });
 
+test("unit: a current file systemd has not read yet is loaded", async () => {
+  const r = await installedHost();
+  const run = r.run.bind(r);
+  let stale = true;
+  r.run = async (cmd, args, opts) => {
+    const res = await run(cmd, args, opts);
+    if (args[0] === "daemon-reload") stale = false;
+    return args[2] === "--property=NeedDaemonReload"
+      ? { ...res, stdout: `NeedDaemonReload=${stale ? "yes" : "no"}\n` }
+      : res;
+  };
+  const s = step(stepsFor(r), "qdrant unit");
+  assertEquals(await s.check(), {
+    state: "needed",
+    reason: `systemd has not read the current ${UNIT_PATH}`,
+  });
+  await s.apply();
+  assertEquals(await s.check(), { state: "done" });
+});
+
 test("full run on a fresh host: applies every step, then a second run applies nothing", async () => {
   const r = new QdrantHost();
   const first = await runSteps(stepsFor(r), { dryRun: false, log: new MemoryLogger() });

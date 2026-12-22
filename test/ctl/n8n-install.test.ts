@@ -47,6 +47,10 @@ class Host extends FakeRunner {
   npmInstalls: string | null = "2.49.9";
   /** Whether n8n answers ready once started. */
   becomesReady = true;
+  /** What a `systemctl daemon-reload` exits with. */
+  reloadCode = 0;
+  /** The unit file systemd has read; another one on disk needs a daemon-reload. */
+  loadedUnit: string | undefined = undefined;
   /** After the start, n8n answers 503 this many times before it is ready. */
   warmingUp = 0;
 
@@ -121,7 +125,16 @@ class Host extends FakeRunner {
           `UnitFileState=${this.enabled ? "enabled" : ""}\nNRestarts=${this.nRestarts}\n`,
       );
     }
-    if (line === "systemctl daemon-reload" || line === "systemctl restart n8n.service") return ok();
+    if (line === "systemctl show n8n.service --property=NeedDaemonReload") {
+      const stale = this.files.get(UNIT_PATH) !== this.loadedUnit;
+      return ok(`NeedDaemonReload=${stale ? "yes" : "no"}\n`);
+    }
+    if (line === "systemctl daemon-reload") {
+      if (this.reloadCode === 0) this.loadedUnit = this.files.get(UNIT_PATH);
+      super.run(cmd, args, opts);
+      return Promise.resolve({ code: this.reloadCode, stdout: "", stderr: "" });
+    }
+    if (line === "systemctl restart n8n.service") return ok();
     if (cmd === "chown" || cmd === "chmod") {
       const [value, path] = args;
       const before = this.fileOptions.get(path) ?? {};
@@ -342,6 +355,32 @@ test("an existing encryption key is never rewritten; a wrong mode is fixed", asy
     `chown root:root ${N8N_KEY_PATH}`,
     `chmod 600 ${N8N_KEY_PATH}`,
   ]);
+});
+
+test("a unit file that was written but never loaded is loaded by the next run", async () => {
+  const h = await Host.installed();
+  const cfg = exampleConfig();
+  cfg.n8n.memoryMax = "6G";
+  const run = (log = new MemoryLogger()) =>
+    runSteps(n8nInstallSteps(ctxFor(h, log, cfg), FAST), { dryRun: false, log });
+  h.reloadCode = 1; // the run dies right after the write
+  await assertRejects(() => run(), StepError, "daemon-reload exited 1");
+  assert(h.files.get(UNIT_PATH)!.includes("MemoryMax=6G"));
+  h.reloadCode = 0;
+  h.calls = [];
+  const log = new MemoryLogger();
+  await run(log);
+  assert(
+    log.lines.includes(`apply n8n unit: systemd has not read the current ${UNIT_PATH}`),
+    log.lines.join("\n"),
+  );
+  assertEquals(h.calls.map((c) => c.line).filter((l) => /^systemctl (daemon|restart)/.test(l)), [
+    "systemctl daemon-reload",
+    "systemctl restart n8n.service",
+  ]);
+  h.calls = [];
+  await run();
+  assertEquals(h.calls.map((c) => c.line).filter((l) => MUTATING.test(l)), []);
 });
 
 test("a lost encryption key file comes back from the env file, never as a new key", async () => {

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import { assertEquals, assertRejects } from "./helpers/assert.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
-import { enableAndStart, restart, waitReady, writeUnit } from "../../src/ctl/core/systemd.ts";
+import { enableAndStart, needsReload, restart, waitReady, writeUnit } from "../../src/ctl/core/systemd.ts";
 
 const UNIT = "[Unit]\nDescription=n8n\n";
 
@@ -13,11 +13,25 @@ test("writeUnit writes the unit and reloads systemd only when it changed", async
     mode: 0o644,
     owner: "root:root",
   });
-  assertEquals(r.calls.map((c) => c.line), ["systemctl daemon-reload"]);
+  const reloads = () => r.calls.filter((c) => c.line === "systemctl daemon-reload").length;
+  assertEquals(reloads(), 1);
   assertEquals(await writeUnit(r, "n8n.service", UNIT), false);
-  assertEquals(r.calls.length, 1);
+  assertEquals(reloads(), 1);
   assertEquals(await writeUnit(r, "n8n.service", `${UNIT}# changed\n`), true);
-  assertEquals(r.calls.length, 2);
+  assertEquals(reloads(), 2);
+});
+
+test("writeUnit reloads for a current file that systemd has not read yet", async () => {
+  const show = "systemctl show n8n.service --property=NeedDaemonReload";
+  const r = new FakeRunner().on("systemctl daemon-reload")
+    .on(show, { stdout: "NeedDaemonReload=yes\n" });
+  r.files.set("/etc/systemd/system/n8n.service", UNIT);
+  assertEquals(await needsReload(r, "n8n.service"), true);
+  assertEquals(await writeUnit(r, "n8n.service", UNIT), true);
+  assertEquals(r.calls.at(-1)!.line, "systemctl daemon-reload");
+  r.on(show, { stdout: "NeedDaemonReload=no\n" });
+  assertEquals(await needsReload(r, "n8n.service"), false);
+  assertEquals(await writeUnit(r, "n8n.service", UNIT), false);
 });
 
 test("writeUnit fails when daemon-reload fails, and rejects odd names", async () => {

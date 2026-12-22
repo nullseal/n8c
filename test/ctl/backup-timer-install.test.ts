@@ -171,6 +171,32 @@ test("a new schedule rewrites the timer and restarts the active timer", async ()
   assertEquals(await s.check(), { state: "done" });
 });
 
+test("a timer that was written but never loaded is loaded and restarted by the next run", async () => {
+  const r = host();
+  const ctx = ctxFor(r);
+  const run = () => runSteps(backupTimerInstallSteps(ctx), { dryRun: false, log: new MemoryLogger() });
+  await run();
+  for (const unit of [BACKUP_TIMER, BACKUP_SERVICE]) {
+    r.calls = [];
+    const show = `systemctl show ${unit} --property=NeedDaemonReload`;
+    r.on(show, { stdout: "NeedDaemonReload=yes\n" });
+    assertEquals(await step(backupTimerInstallSteps(ctx), "backup timer units").check(), {
+      state: "needed",
+      reason: `systemd has not read the current /etc/systemd/system/${unit}`,
+    });
+    const reload = r.run.bind(r);
+    r.run = (cmd, args, opts) => {
+      if (args[0] === "daemon-reload") r.on(show, { stdout: "NeedDaemonReload=no\n" });
+      return reload(cmd, args, opts);
+    };
+    await run();
+    assertEquals(changes(r), [
+      "systemctl daemon-reload",
+      ...(unit === BACKUP_TIMER ? [`systemctl restart ${BACKUP_TIMER}`] : []),
+    ]);
+  }
+});
+
 test("an invalid schedule fails before any unit is written", async () => {
   const r = host().on(/^systemd-analyze calendar /, { code: 1, stderr: CALENDAR_BAD });
   const ctx = ctxFor(r);
