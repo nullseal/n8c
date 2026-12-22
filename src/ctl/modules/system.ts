@@ -123,6 +123,9 @@ function swapStep(ctx: InstallContext, size: string): Step {
     }
     try {
       if (!(await runner.exists(SWAP_FILE))) {
+        // Root-only from the start: fallocate would make it 644, and a user who opened it before
+        // the chmod could read what is swapped out later.
+        await runner.createFile(SWAP_FILE, "", { mode: 0o600 });
         created = true;
         await runChecked(runner, "fallocate", ["-l", size, SWAP_FILE], timeout);
       }

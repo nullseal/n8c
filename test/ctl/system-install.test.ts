@@ -343,6 +343,20 @@ test("swap apply: fallocate, chmod 600, mkswap, swapon, fstab line; records swap
   assertEquals(await swap.check(), { state: "done" });
 });
 
+test("swap apply: the swap file is root-only before fallocate gives it its size", async () => {
+  // fallocate would create it 644: a user who opened it before the chmod could read what is
+  // swapped out later.
+  const { r } = simHost();
+  const run = r.run.bind(r);
+  let before: number | undefined;
+  r.run = async (cmd, args, o) => {
+    if (cmd === "fallocate") before = (await r.stat(SWAP_FILE))?.mode;
+    return await run(cmd, args, o);
+  };
+  await systemInstallSteps(ctxFor(r))[0].apply();
+  assertEquals(before, 0o600);
+});
+
 test("swap apply adds the fstab line once, also to a file without a final newline", async () => {
   const { r } = simHost();
   r.files.set(FSTAB_PATH, FSTAB.trimEnd());
