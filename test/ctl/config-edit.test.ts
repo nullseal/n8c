@@ -1,8 +1,8 @@
 import { test } from "node:test";
-import { assertEquals, assertThrows } from "./helpers/assert.ts";
+import { assertEquals, assertRejects, assertThrows } from "./helpers/assert.ts";
 import { stringify } from "yaml";
 import { parse } from "yaml";
-import { parseConfig } from "../../src/ctl/core/config.ts";
+import { ConfigError, parseConfig } from "../../src/ctl/core/config.ts";
 import { ConfigEditError, setN8nVersion, writeN8nVersion } from "../../src/ctl/core/config-edit.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
 import { EXAMPLE_YAML } from "./helpers/helpers.ts";
@@ -69,4 +69,116 @@ test("writeN8nVersion keeps the file's owner and mode", async () => {
   await writeN8nVersion(r, "/etc/n8nctl/config.yaml", "2.50.16");
   assertEquals(parseConfig(r.files.get("/etc/n8nctl/config.yaml")!).n8n.version, "2.50.16");
   assertEquals(r.fileOptions.get("/etc/n8nctl/config.yaml"), { mode: 0o640, owner: "root:adm" });
+});
+
+test("setN8nVersion refuses a merge key in the n8n block, or no version line of its own", () => {
+  const merged = EXAMPLE_YAML.replace(
+    "  memoryHigh: 2G # systemd MemoryHigh for the n8n service\n",
+    "  <<: { memoryHigh: 2G }\n",
+  );
+  assertEquals(parseConfig(merged), parseConfig(EXAMPLE_YAML));
+  assertThrows(() => setN8nVersion(merged, "2.50.16"), ConfigEditError, "merge key (<<)");
+
+  const quoted = EXAMPLE_YAML.replace("  version: 2.49.9", '  "version": 2.49.9');
+  assertEquals(parseConfig(quoted), parseConfig(EXAMPLE_YAML));
+  assertThrows(
+    () => setN8nVersion(quoted, "2.50.16"),
+    ConfigEditError,
+    "no `version:` line in the `n8n:` block",
+  );
+
+  const empty = "n8n:\n\n# nothing\n";
+  assertThrows(() => setN8nVersion(empty, "2.50.16"), ConfigError);
+});
+
+/** The example config written as one flow mapping: lines after `n8n:` may belong to qdrant. */
+function flowConfig(qdrant: string): string {
+  const raw = parse(EXAMPLE_YAML) as Record<string, unknown>;
+  const others = Object.entries(raw)
+    .filter(([key]) => key !== "n8n" && key !== "qdrant")
+    .map(([key, value]) => `${key}: ${JSON.stringify(value)}`)
+    .join(", ");
+  return `{\nn8n:\n  ${JSON.stringify(raw.n8n)}, qdrant: ${qdrant}\n, ${others}\n}\n`;
+}
+
+test("setN8nVersion refuses an edit that would change another key", () => {
+  // The only `version:` line below `n8n:` is qdrant's.
+  const text = flowConfig(
+    "{\n  version: 1.18.1\n  , sha256: 4df4cdfa9db20fcb49b470b35d0d001a9c4ec7ac28bfb3df4f24545524271e67}",
+  );
+  assertEquals(parseConfig(text), parseConfig(EXAMPLE_YAML));
+  assertThrows(
+    () => setN8nVersion(text, "2.50.16"),
+    ConfigEditError,
+    "the edit would change more than n8n.version",
+  );
+});
+
+test("setN8nVersion refuses an edit after which the config does not parse", () => {
+  // The `version:` line is inside a quoted key of a map that qdrant's own httpPort overrides;
+  // the edit makes that key the same as the one next to it.
+  const text = flowConfig(
+    '{<<: {httpPort: {? "x\n  version: 2.49.9\n  ": 1, "x version: 2.50.16 ": 2}}, ' +
+      "httpPort: 6333, version: 1.18.1, " +
+      "sha256: 4df4cdfa9db20fcb49b470b35d0d001a9c4ec7ac28bfb3df4f24545524271e67}",
+  );
+  assertEquals(parseConfig(text), parseConfig(EXAMPLE_YAML));
+  assertThrows(
+    () => setN8nVersion(text, "2.50.16"),
+    ConfigEditError,
+    "the edited config does not parse: not valid YAML at line 5",
+  );
+});
+
+test("writeN8nVersion leaves an unchanged file alone and refuses a folder", async () => {
+  const r = new FakeRunner();
+  r.files.set("/etc/n8nctl/config.yaml", EXAMPLE_YAML);
+  const write = r.writeFile.bind(r);
+  let writes = 0;
+  r.writeFile = (...a) => (writes++, write(...a));
+  await writeN8nVersion(r, "/etc/n8nctl/config.yaml", "2.49.9");
+  assertEquals(writes, 0);
+  assertEquals(r.files.get("/etc/n8nctl/config.yaml"), EXAMPLE_YAML);
+
+  const d = new FakeRunner();
+  d.dirs.set("/etc/n8nctl/config.yaml", {});
+  const read = d.readFile.bind(d);
+  d.readFile = (p) => (p === "/etc/n8nctl/config.yaml" ? Promise.resolve(EXAMPLE_YAML) : read(p));
+  await assertRejects(
+    () => writeN8nVersion(d, "/etc/n8nctl/config.yaml", "2.50.16"),
+    ConfigEditError,
+    "/etc/n8nctl/config.yaml is not a file",
+  );
+});
+
+test("setN8nVersion refuses a flow config whose n8n: lines it cannot tell apart", () => {
+  const raw = parse(EXAMPLE_YAML) as Record<string, unknown>;
+  const n8n = JSON.stringify(raw.n8n);
+  const others = (skip: string[]) =>
+    Object.entries(raw).filter(([key]) => ![...skip, "n8n"].includes(key))
+      .map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ");
+
+  // The value of n8n starts in the first column: nothing below `n8n:` to edit.
+  const unindented = `{\nn8n:\n${n8n}, ${others([])}\n}\n`;
+  assertEquals(parseConfig(unindented), parseConfig(EXAMPLE_YAML));
+  assertThrows(() => setN8nVersion(unindented, "2.50.16"), ConfigEditError, "block is empty");
+
+  // A quoted schedule over three lines, the middle one `n8n:`.
+  const backup = raw.backup as Record<string, unknown>;
+  const twice = `{\nn8n:\n  ${n8n}, backup: {directory: ${backup.directory}, keep: ${backup.keep}, ` +
+    `schedule: "*-*-*\nn8n:\n 02:30:00"}, ${others(["backup"])}\n}\n`;
+  assertEquals(parseConfig(twice).backup.schedule, "*-*-* n8n: 02:30:00");
+  assertThrows(
+    () => setN8nVersion(twice, "2.50.16"),
+    ConfigEditError,
+    "more than one top-level `n8n:` line",
+  );
+
+  // n8n's and qdrant's version lines, each on a line of its own at the same indent.
+  const { version, ...rest } = raw.n8n as Record<string, unknown>;
+  const q = raw.qdrant as Record<string, unknown>;
+  const two = `{\nn8n:\n  {\n  version: ${version}\n  , ${JSON.stringify(rest).slice(1)}, ` +
+    `qdrant: {\n  version: ${q.version}\n  , sha256: ${q.sha256}}, ${others(["qdrant"])}\n}\n`;
+  assertEquals(parseConfig(two), parseConfig(EXAMPLE_YAML));
+  assertThrows(() => setN8nVersion(two, "2.50.16"), ConfigEditError, "two `version:` lines");
 });

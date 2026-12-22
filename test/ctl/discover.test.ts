@@ -1045,6 +1045,9 @@ test("scalar quotes what YAML would read as something else", () => {
   assertEquals(scalar("n8n <n8n@x.com>"), '"n8n <n8n@x.com>"');
   assertEquals(scalar(5678), "5678");
   assertEquals(scalar(false), "false");
+  // YAML cannot read these plain at all, so they are quoted too.
+  assertEquals(scalar("a:"), '"a:"');
+  assertEquals(scalar("-"), '"-"');
 });
 
 test("runDiscover prints the template, or writes it once with a summary", async () => {
@@ -1102,4 +1105,360 @@ test("runDiscover refuses to run without root and reads nothing", async () => {
   assertEquals(await runDiscover(r, META, (l) => out.push(l)), 1);
   assertStringIncludes(out[0], "discover must run as root (use sudo)");
   assertEquals(r.calls.map((c) => c.line), ["id -u"]);
+});
+
+test("an n8n that is installed but does not run gives its version and the note to start it", async () => {
+  const r = bareHost();
+  r.files.set(
+    "/usr/local/lib/node_modules/n8n/package.json",
+    JSON.stringify({ name: "n8n", version: "1.123.4" }),
+  );
+  const draft = await discover(r);
+  assertEquals(draft.n8n.version, {
+    state: "found",
+    value: "1.123.4",
+    from: "/usr/local/lib/node_modules/n8n/package.json (n8n is not running)",
+  });
+  assertStringIncludes(
+    draft.notes.join("\n"),
+    "n8n 1.123.4 is installed in /usr/local/lib/node_modules/n8n but does not run; start it and " +
+      "run discover again to read its settings.",
+  );
+});
+
+test("an nginx that prints no config, or proxies elsewhere, leaves the nginx block out", async () => {
+  const r = n8nctlHost();
+  r.on("nginx -T", { stdout: "\n" });
+  let draft = await discover(r);
+  assertEquals(draft.nginx, null);
+  assertEquals(
+    draft.nginxNote,
+    "`nginx -T` printed no config, so the nginx block is left out; add it by hand if n8c " +
+      "should run nginx here.",
+  );
+  assertStringIncludes(draft.notes.join("\n"), "nginx is installed but `nginx -T` printed no config");
+
+  r.on("nginx -T", {
+    stdout: lines(
+      "# configuration file /etc/nginx/nginx.conf:",
+      "http {",
+      "  server { listen 80; server_name a.example.org; location / { proxy_pass 127.0.0.1:5678; } }",
+      "  server { listen 81; location / { proxy_pass http://127.0.0.1:3000; } }",
+      "  server { listen 82; location / { proxy_pass http://[::1]:5678/; } }",
+      "  server { listen 83; location / { proxy_pass http://_:x; } }",
+      "}",
+    ),
+  });
+  draft = await discover(r);
+  assertEquals(draft.nginx !== null, true);
+  r.on("nginx -T", {
+    stdout: lines(
+      "# configuration file /etc/nginx/nginx.conf:",
+      "http {",
+      "  server { listen 80; location / { proxy_pass 127.0.0.1:5678; } }",
+      "  server { listen 81; location / { proxy_pass http://127.0.0.1:3000; } }",
+      "  server { listen 83; location / { proxy_pass http://_:x; } }",
+      "}",
+    ),
+  });
+  draft = await discover(r);
+  assertEquals(draft.nginx, null);
+  assertEquals(
+    draft.nginxNote,
+    "nginx runs on this host, but none of its servers proxies to n8n on port 5678; the nginx " +
+      "block is left out. Add it if n8c should run nginx for n8n here.",
+  );
+});
+
+test("without nginx, an address ss did not see comes from N8N_LISTEN_ADDRESS", async () => {
+  const r = n8nctlHost();
+  r.on("nginx -T", { code: 127 });
+  r.on("ss -Htlnp", { stdout: lines(listen("127.0.0.1", 6333, 1020, "qdrant")) });
+  r.files.set(
+    "/proc/812/environ",
+    environ({ N8N_HOST: "n8n.example.com", N8N_LISTEN_ADDRESS: "10.0.0.5" }),
+  );
+  let draft = await discover(r);
+  assertEquals(draft.n8n.listenAddress, {
+    state: "found",
+    value: "10.0.0.5",
+    from: "N8N_LISTEN_ADDRESS in the environment of n8n.service",
+  });
+  r.files.set("/proc/812/environ", environ({ N8N_HOST: "n8n.example.com" }));
+  draft = await discover(r);
+  assertEquals(draft.n8n.listenAddress, {
+    state: "check",
+    value: "127.0.0.1",
+    why: "the address n8n listens on was not seen; 127.0.0.1 keeps n8n on this host only",
+  });
+});
+
+test("two URL settings with IP addresses are both named as skipped", async () => {
+  const r = n8nctlHost();
+  r.files.set(
+    "/proc/812/environ",
+    environ({
+      N8N_EDITOR_BASE_URL: "https://192.0.2.10/",
+      WEBHOOK_URL: "https://192.0.2.11/",
+      N8N_WEBHOOK_URL: "not a url",
+    }),
+  );
+  r.on("nginx -T", { code: 127 });
+  const draft = await discover(r);
+  assertEquals(draft.n8n.domain.state, "open");
+  assertStringIncludes(
+    JSON.stringify(draft.n8n.domain),
+    "the hosts of N8N_EDITOR_BASE_URL and WEBHOOK_URL are IP addresses",
+  );
+});
+
+test("a Postgres on another host is noted; n8c keeps the database on this one", async () => {
+  const r = n8nctlHost();
+  r.files.set(
+    "/proc/812/environ",
+    environ({ DB_TYPE: "postgresdb", DB_POSTGRESDB_HOST: "db.example.com", N8N_HOST: "n8n.example.com" }),
+  );
+  const draft = await discover(r);
+  assertStringIncludes(
+    draft.notes.join("\n"),
+    "n8n's Postgres runs on db.example.com; n8c installs Postgres on this host and keeps n8n's " +
+      "database there.",
+  );
+  assertEquals(draft.postgres.database, {
+    state: "found",
+    value: "n8n",
+    from: "n8n's default, as DB_POSTGRESDB_DATABASE is not set",
+  });
+});
+
+test("an encryption key folder discover may not look into is named, and the note goes on", async () => {
+  const r = n8nctlHost();
+  r.files.set("/proc/812/environ", environ({ N8N_HOST: "n8n.example.com", HOME: "/home/n8n" }));
+  const exists = r.exists.bind(r);
+  r.exists = (p) =>
+    p.startsWith("/proc/812/root/") ? Promise.reject(new Error("no access")) : exists(p);
+  const draft = await discover(r);
+  assertStringIncludes(
+    draft.notes.join("\n"),
+    "discover could not check whether n8n's encryption key is in /home/n8n/.n8n/config (Error). " +
+      "Before an n8c ctl install",
+  );
+});
+
+test("a port that answers 200 but not as qdrant is skipped; an exposed qdrant is noted", async () => {
+  const r = n8nctlHost();
+  r.on("ss -Htlnp", {
+    stdout: lines(
+      listen("127.0.0.1", 5678, 812),
+      listen("0.0.0.0", 6333, 1020, "qdrant"),
+      listen("0.0.0.0", 6334, 1020, "qdrant"),
+      listen("127.0.0.1", 6000, 1020, "qdrant"),
+    ),
+  });
+  r.responses.set("http://127.0.0.1:6000/", { status: 200, body: "<html>not json" });
+  const draft = await discover(r);
+  assertEquals(draft.qdrant.httpPort, {
+    state: "found",
+    value: 6333,
+    from: "the port that answered as qdrant's HTTP API",
+  });
+  assertStringIncludes(
+    draft.notes.join("\n"),
+    "qdrant 1.18.1 answers on port 6333. It listens on 0.0.0.0:6333, 0.0.0.0:6334 here; n8c's " +
+      "qdrant listens on 127.0.0.1 only.",
+  );
+});
+
+test("N8N_CONFIG_FILES is noted: discover does not read those files", async () => {
+  const r = n8nctlHost();
+  r.files.set(
+    "/proc/812/environ",
+    environ({ N8N_HOST: "n8n.example.com", N8N_CONFIG_FILES: "/etc/n8n/config.json" }),
+  );
+  const draft = await discover(r);
+  assertStringIncludes(
+    draft.notes.join("\n"),
+    "n8n also reads config files here (N8N_CONFIG_FILES); discover does not read them",
+  );
+});
+
+/** n8n started by hand: no unit, no cgroup or environ to read, no working folder, node in /opt. */
+function bareProcessHost(): FakeRunner {
+  const r = bareHost();
+  r.on("ps -eo pid=,args=", { stdout: lines("      1 /sbin/init", "   7000 n8n") });
+  r.on("ss -Htlnp", { stdout: lines(listen("127.0.0.1", 5678, 7000)) });
+  r.on("readlink /proc/7000/exe", { stdout: "node\n" });
+  return r;
+}
+
+test("n8n outside systemd with nothing of its own to read: every source is named as missing", async () => {
+  const r = bareProcessHost();
+  r.denied.add("/proc/7000/cwd/.env");
+  let draft = await discover(r);
+  const notes = draft.notes.join("\n");
+  assertStringIncludes(notes, "runs as process 7000, outside a systemd service");
+  assertStringIncludes(
+    notes,
+    "The .env in n8n's working folder, which n8n reads at start, could not be read " +
+      "(PermissionDenied); discover did not read it",
+  );
+  assertStringIncludes(
+    notes,
+    "n8n's encryption key is not set in its environment, and there is no .n8n/config in its " +
+      "user folder. n8n's .env, which discover did not read, may set it (N8N_ENCRYPTION_KEY).",
+  );
+  assertStringIncludes(
+    (draft.n8n.memoryHigh as { why: string }).why,
+    "n8n runs outside a systemd service",
+  );
+  assertEquals(draft.n8n.version.state, "open");
+
+  // What a read throws that is not an Error is named as it is.
+  r.denied.clear();
+  r.files.set("/proc/7000/environ", environ({ DB_TYPE: "postgresdb", HOME: "/home/n8n" }));
+  const read = r.readRegularFile.bind(r);
+  r.readRegularFile = (p: string, max: number) =>
+    p === "/proc/7000/cwd/.env" ? Promise.reject("refused") : read(p, max);
+  const exists = r.exists.bind(r);
+  r.exists = (p) => p.includes("/.n8n/") ? Promise.reject("gone") : exists(p);
+  draft = await discover(r);
+  assertStringIncludes(draft.notes.join("\n"), "could not be read (refused); discover did not");
+  assertStringIncludes(
+    draft.notes.join("\n"),
+    "discover could not check whether n8n's encryption key is in /home/n8n/.n8n/config (gone).",
+  );
+  assertEquals(draft.postgres.database, {
+    state: "check",
+    value: "n8n",
+    why: "n8n's default, as DB_POSTGRESDB_DATABASE is not set in n8n's environment; " +
+      "discover did not read n8n's .env",
+  });
+});
+
+test("a package.json that is not n8n's at an exact version gives no version", async () => {
+  for (const text of ["{", JSON.stringify({ name: "n8n", version: "2.x" }), "null"]) {
+    const r = bareHost();
+    r.files.set("/usr/lib/node_modules/n8n/package.json", text);
+    assertEquals((await discover(r)).n8n.version.state, "open");
+  }
+});
+
+test("the listen address n8c takes: with nginx always 127.0.0.1, without it IPv4 only", async () => {
+  const why = async (r: FakeRunner) => JSON.stringify((await discover(r)).n8n.listenAddress);
+  const r = n8nctlHost();
+  r.on("ss -Htlnp", { stdout: lines(listen("10.0.0.5", 5678, 812)) });
+  assertStringIncludes(await why(r), "n8n listens on 10.0.0.5 here; with the nginx block");
+  r.on("ss -Htlnp", { stdout: "" });
+  assertStringIncludes(await why(r), "n8n listens on an address discover did not see here");
+  r.on("nginx -T", { code: 127 });
+  r.on("ss -Htlnp", { stdout: lines(listen("[::1]", 5678, 812)) });
+  assertStringIncludes(await why(r), "n8n listens on [::1] here; n8c uses IPv4");
+});
+
+test("one URL setting with an IP address is named as skipped", async () => {
+  const r = n8nctlHost();
+  r.files.set("/proc/812/environ", environ({ WEBHOOK_URL: "https://192.0.2.11/" }));
+  assertStringIncludes(
+    JSON.stringify((await discover(r)).n8n.domain),
+    "the host of WEBHOOK_URL is an IP address",
+  );
+});
+
+test("another database than SQLite or Postgres is named as it is set", async () => {
+  const r = n8nctlHost();
+  r.files.set("/proc/812/environ", environ({ DB_TYPE: "mysqldb" }));
+  assertStringIncludes(
+    (await discover(r)).notes.join("\n"),
+    "n8n stores its data in mysqldb here; n8c uses Postgres.",
+  );
+});
+
+test("smtp without a password, a port or a host is open where it lacks a value", async () => {
+  const r = n8nctlHost();
+  r.files.set(
+    "/proc/812/environ",
+    environ({ N8N_EMAIL_MODE: "smtp", N8N_SMTP_PORT: "submission", N8N_SMTP_SSL: "yes" }),
+  );
+  const draft = await discover(r);
+  assertStringIncludes(draft.notes.join("\n"), "n8n has no SMTP password set; n8c needs one");
+  assertEquals(draft.n8n.smtp?.host, {
+    state: "open",
+    why: "N8N_SMTP_HOST is not set; put the SMTP server's host name here",
+  });
+  assertEquals(draft.n8n.smtp?.port.state, "open");
+  assertEquals(draft.n8n.smtp?.ssl.state, "open");
+  // Neither N8N_USER_FOLDER nor HOME: no user folder to look for the key in.
+  assertStringIncludes(
+    draft.notes.join("\n"),
+    "n8n's encryption key was not found (not in its environment, no .n8n/config in its user folder).",
+  );
+});
+
+test("qdrant's gRPC port is the one other port, or the default when it cannot tell", async () => {
+  const r = n8nctlHost();
+  r.on("ss -Htlnp", {
+    stdout: lines(listen("127.0.0.1", 5678, 812), listen("127.0.0.1", 6333, 1020, "qdrant"),
+      listen("127.0.0.1", 7000, 1020, "qdrant")),
+  });
+  assertEquals((await discover(r)).qdrant.grpcPort, {
+    state: "found",
+    value: 7000,
+    from: "qdrant's other listening port (ss)",
+  });
+  r.on("ss -Htlnp", {
+    stdout: lines(listen("127.0.0.1", 5678, 812), listen("127.0.0.1", 6333, 1020, "qdrant"),
+      listen("127.0.0.1", 7000, 1020, "qdrant"), listen("127.0.0.1", 7001, 1020, "qdrant")),
+  });
+  assertEquals((await discover(r)).qdrant.grpcPort.state, "check");
+});
+
+test("an existing backup folder is noted with what install takes", async () => {
+  const r = bareHost();
+  r.dirs.set("/var/backups/n8n", {});
+  assertStringIncludes(
+    JSON.stringify((await discover(r)).backup),
+    "it exists here, and install takes an existing folder only when it is root:root 700",
+  );
+});
+
+test("runDiscover's summary: every value found, or one to fill in; a failed write propagates", async () => {
+  const out: string[] = [];
+  const r = n8nctlHost();
+  assertEquals(await runDiscover(r, { ...META, output: "/root/a.yaml" }, (l) => out.push(l)), 0);
+  assertEquals(out[0], "wrote /root/a.yaml: every value was found or has a default to check");
+
+  const one = n8nctlHost();
+  one.files.set("/proc/812/environ", environ({ N8N_HOST: "192.0.2.1" }));
+  one.on("nginx -T", { code: 127 });
+  out.length = 0;
+  assertEquals(await runDiscover(one, { ...META, output: "/root/b.yaml" }, (l) => out.push(l)), 0);
+  assertEquals(out[0], "wrote /root/b.yaml: 1 value to fill in: n8n.domain");
+
+  const broken = n8nctlHost();
+  broken.createFile = () => Promise.reject(new Error("disk full"));
+  let thrown: unknown;
+  try {
+    await runDiscover(broken, { ...META, output: "/root/c.yaml" }, () => {});
+  } catch (e) {
+    thrown = e;
+  }
+  assertEquals((thrown as Error).message, "disk full");
+});
+
+test("N8N_USER_FOLDER is where the key is looked for; an exe readlink cannot name is skipped", async () => {
+  const r = bareProcessHost();
+  r.on("readlink /proc/7000/exe", { code: 1 });
+  r.files.set("/proc/7000/environ", environ({ N8N_USER_FOLDER: "/srv/n8n/", HOME: "/home/n8n" }));
+  r.files.set("/proc/7000/root/srv/n8n/.n8n/config", '{"encryptionKey":"enc-key-SECRET"}');
+  const draft = await discover(r);
+  assertStringIncludes(
+    draft.notes.join("\n"),
+    "n8n's encryption key is in /srv/n8n/.n8n/config (the encryptionKey value).",
+  );
+  assertStringIncludes(
+    JSON.stringify(draft.n8n.version),
+    "discover read no package.json of n8n in /usr/lib/node_modules/n8n, " +
+      "/usr/local/lib/node_modules/n8n;",
+  );
+  assertNoSecret(configTemplate(draft, META));
 });

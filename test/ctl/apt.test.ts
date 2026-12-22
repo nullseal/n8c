@@ -73,3 +73,16 @@ test("packageInstalled asks dpkg-query for the package status", async () => {
   assertEquals(await packageInstalled(r, "nodejs"), false);
   assertEquals(await packageInstalled(r, "qdrant"), false);
 });
+
+test("an apt-get that timed out is retried even when it exited 0", async () => {
+  const r = new FakeRunner().on(UPDATE).on(INSTALL);
+  let timeouts = 1;
+  const run = r.run.bind(r);
+  r.run = async (cmd, args, opts) => {
+    const res = await run(cmd, args, opts);
+    if (args.includes("update") && timeouts-- > 0) return { ...res, timedOut: true };
+    return res;
+  };
+  await aptInstall(r, ["nginx", "postgresql"], { retryDelayMs: 0 });
+  assertEquals(r.calls.map((c) => c.line), [UPDATE, UPDATE, INSTALL]);
+});

@@ -72,10 +72,8 @@ export function setN8nVersion(text: string, version: string): string {
   try {
     after = parseConfig(result);
   } catch (e) {
-    if (e instanceof ConfigError) {
-      throw new ConfigEditError(`the edited config does not parse: ${e.message}`);
-    }
-    throw e;
+    if (!(e instanceof ConfigError)) throw e;
+    throw new ConfigEditError(`the edited config does not parse: ${e.message}`);
   }
   // Key order is the schema's in both, so the JSON texts are equal when the configs are.
   const expected = { ...before, n8n: { ...before.n8n, version } };

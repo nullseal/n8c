@@ -240,3 +240,69 @@ test("parseNginxConf reads a glob's files in glob(3)'s order, and survives a bad
     "include x/[z-a]* is a pattern discover could not read",
   ]);
 });
+
+test("parseNginxConf names a Lua block whose string, long string or long comment does not end", () => {
+  const lua = (body: string) =>
+    parseNginxConf(dump({
+      "/etc/nginx/nginx.conf": `http { server { listen 80; location / { content_by_lua_block { ${body}`,
+    })).problems;
+  const unended = ["/etc/nginx/nginx.conf has a *_by_lua_block that does not end"];
+  assertEquals(lua(`ngx.say("a \\" }") }\n}}}`), []);
+  assertEquals(lua(`ngx.say("a } }}}`), unended);
+  assertEquals(lua(`ngx.say([==[ } ]] }}}`), unended);
+  assertEquals(lua(`--[[ } ]=] }}}`), unended);
+});
+
+test("parseNginxConf keeps a block without a name, and names a dump that ends inside a block", () => {
+  const conf = parseNginxConf(dump({
+    "/etc/nginx/nginx.conf": "http { { server_name x; } server { listen 80; }",
+  }));
+  assertEquals(conf.problems, ["/etc/nginx/nginx.conf ends inside a block"]);
+  assertEquals(conf.servers.map((s) => s.listen), [["80"]]);
+});
+
+test("parseNginxConf reads a dump without file markers as nginx -T's output", () => {
+  const conf = parseNginxConf("http { server { listen 80; server_name a.example.org; }\n");
+  assertEquals(conf.problems, ["nginx -T's output ends inside a block"]);
+  assertEquals(conf.servers.map((s) => s.serverNames), [["a.example.org"]]);
+});
+
+test("parseNginxConf matches ?, ranges and negated sets in an include like glob(3)", () => {
+  const server = (name: string) => `server { server_name ${name}; }`;
+  const conf = parseNginxConf(dump({
+    "/etc/nginx/nginx.conf": "http { include s/?.conf; include t/[!a]x; include u/[]]; }",
+    "/etc/nginx/s/a.conf": server("a.example.org"),
+    "/etc/nginx/s/ab.conf": server("ab.example.org"),
+    "/etc/nginx/s/.conf": server("dot.example.org"),
+    "/etc/nginx/t/ax": server("ax.example.org"),
+    "/etc/nginx/t/bx": server("bx.example.org"),
+    "/etc/nginx/u/]": server("bracket.example.org"),
+  }));
+  assertEquals(conf.servers.map((s) => s.serverNames[0]), [
+    "a.example.org",
+    "bx.example.org",
+    "bracket.example.org",
+  ]);
+  // What the patterns do not match: a second character, a leading dot, the negated a.
+  const unread = (p: string) => `nginx -T printed ${p}, but no include that discover read names it`;
+  assertEquals(conf.problems, [
+    unread("/etc/nginx/s/ab.conf"),
+    unread("/etc/nginx/s/.conf"),
+    unread("/etc/nginx/t/ax"),
+  ]);
+});
+
+test("parseNginxConf of nothing finds nothing; a [ in Lua that opens no long string is kept", () => {
+  assertEquals(parseNginxConf(""), {
+    servers: [],
+    upstreams: new Map(),
+    httpClientMaxBodySize: null,
+    problems: [],
+  });
+  const conf = parseNginxConf(dump({
+    "/etc/nginx/nginx.conf":
+      "http { server { listen 80; location / { content_by_lua_block { local t = {1}; ngx.say(t[1]) } } } }",
+  }));
+  assertEquals(conf.problems, []);
+  assertEquals(conf.servers.map((s) => s.listen), [["80"]]);
+});

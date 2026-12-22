@@ -65,3 +65,12 @@ test("waitReady gives up at the timeout; a throwing probe counts as not ready", 
   const took = Date.now() - t0;
   if (took < 50 || took > 1000) throw new Error(`took ${took} ms`);
 });
+
+test("writeUnit stops at a unit file it may not read and writes nothing", async () => {
+  const r = new FakeRunner().on("systemctl daemon-reload");
+  r.files.set("/etc/systemd/system/n8n.service", "old");
+  r.denied.add("/etc/systemd/system/n8n.service");
+  await assertRejects(() => writeUnit(r, "n8n.service", UNIT), Error, "permission denied");
+  assertEquals(r.files.get("/etc/systemd/system/n8n.service"), "old");
+  assertEquals(r.calls, []);
+});

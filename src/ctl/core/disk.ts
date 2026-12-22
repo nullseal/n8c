@@ -18,7 +18,8 @@ export async function freeKb(
 ): Promise<{ mount: string; availableKb: number }> {
   const at = await existingParent(runner, path);
   const res = await runChecked(runner, "df", ["-Pk", at]);
-  const cols = res.stdout.trim().split("\n").at(-1)?.trim().split(/\s+/) ?? [];
+  // split always gives at least one element, so there is a last line.
+  const cols = res.stdout.trim().split("\n").at(-1)!.trim().split(/\s+/);
   const available = Number(cols[3]);
   if (cols.length < 6 || !Number.isFinite(available)) {
     throw new Error(`df -Pk ${at} gave no free space`);
@@ -38,7 +39,7 @@ export async function usedKb(runner: Runner, path: string): Promise<number> {
 /** The sha256 of a file, as lowercase hex. */
 export async function sha256File(runner: Runner, path: string): Promise<string> {
   const res = await runChecked(runner, "sha256sum", [path], { timeoutMs: LONG_TIMEOUT_MS });
-  const sum = res.stdout.trim().split(/\s+/)[0] ?? "";
+  const sum = res.stdout.trim().split(/\s+/)[0];
   if (!/^[0-9a-f]{64}$/.test(sum)) throw new Error(`sha256sum ${path} gave no sha256`);
   return sum;
 }
