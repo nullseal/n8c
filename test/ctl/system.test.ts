@@ -246,3 +246,32 @@ test("portChecks with an address: exactly that address; 127.0.0.1 keeps the loop
     detail: "open on 0.0.0.0, config says 127.0.0.1",
   });
 });
+
+test("serviceCheck: active but not enabled is not ok", async () => {
+  const r = new FakeRunner().on(`systemctl show n8n ${SHOW}`, {
+    stdout: "LoadState=loaded\nActiveState=active\nUnitFileState=disabled\nNRestarts=0\n",
+  });
+  assertEquals(await serviceCheck(r, "n8n"), {
+    name: "service n8n",
+    ok: false,
+    detail: "active, not enabled, 0 restarts",
+  });
+});
+
+test("resourceChecks: meminfo without the keys and df with only a header", async () => {
+  const r = new FakeRunner()
+    .on("df -Pk /", { stdout: "Filesystem 1024-blocks Used Available Capacity Mounted on\n" })
+    .on("df -Pi /", { stdout: "Filesystem Inodes IUsed IFree IUse% Mounted on\n" });
+  r.files.set("/proc/meminfo", "Buffers: 1 kB\n");
+  assertEquals(await resourceChecks(r, false), [
+    { name: "memory", ok: false, detail: "0 MB available of 0 MB" },
+    { name: "swap", ok: true, detail: "none" },
+    { name: "disk /", ok: true, detail: "not reported" },
+    { name: "inodes /", ok: true, detail: "not reported" },
+  ]);
+});
+
+test("parseListeners skips lines without a numeric port", () => {
+  const m = parseListeners("LISTEN 0 511 0.0.0.0:* 0.0.0.0:*\nLISTEN 0 511 nocolon 0.0.0.0:*\n");
+  assertEquals(m.size, 0);
+});

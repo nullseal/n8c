@@ -4,13 +4,14 @@ import { MemoryLogger } from "../../src/ctl/core/log.ts";
 import { STATE_PATH } from "../../src/ctl/core/state.ts";
 import { runSteps } from "../../src/ctl/core/step.ts";
 import { qdrantChecks } from "../../src/ctl/modules/qdrant.ts";
+import { webUiSteps } from "../../src/ctl/modules/qdrant-web-ui.ts";
 import {
   QDRANT_CONFIG_PATH,
   QDRANT_WEB_UI_ROOT,
   qdrantConfig,
   qdrantWebUiDir,
 } from "../../src/ctl/templates/qdrant.ts";
-import { exampleConfig } from "./helpers/helpers.ts";
+import { ctxFor, exampleConfig } from "./helpers/helpers.ts";
 import {
   installedHost,
   lines,
@@ -198,6 +199,17 @@ for (
     ["an entry outside dist/", [...realEntries(), { type: "-", name: "x.html" }], "x.html"],
     ["a backslash", [...realEntries(), { type: "-", name: "dist\\..\\x" }], "dist\\..\\x"],
     ["a device entry", [...realEntries(), { type: "c", name: "dist/dev" }], "dist/dev"],
+    [
+      "a control character",
+      [...realEntries(), { type: "-", name: "dist/a\x01b" }],
+      'entry "dist/a?b" has a control character',
+    ],
+    [
+      "an empty part",
+      [...realEntries(), { type: "-", name: "dist//x" }],
+      'entry "dist//x" has an empty part',
+    ],
+    ["no entries", [], "it has no entries"],
   ] as const
 ) {
   test(`files: an archive with ${what} is refused before unpacking`, async () => {
@@ -380,4 +392,117 @@ test("status: the qdrant web ui check only with the block; OK on 200, FAIL other
   r.active = false;
   const none = (await qdrantChecks(r, cfg)).find((c) => c.name === "qdrant web ui");
   assertEquals(none?.detail, "/dashboard/ answers nothing");
+});
+
+/** Answer one command line of `r` differently; every other line as before. */
+function answerLine(r: QdrantHost, line: string, result: { code?: number; stdout?: string }) {
+  const orig = r.run.bind(r);
+  r.run = (cmd, args, opts) => {
+    if ([cmd, ...args].join(" ") !== line) return orig(cmd, args, opts);
+    r.calls.push({ cmd, args, opts: opts ?? {}, line });
+    return Promise.resolve({ code: 0, stdout: "", stderr: "", ...result });
+  };
+}
+
+test("files: a listing whose entry lines do not match the names is refused", async () => {
+  const r = await installedHost();
+  answerLine(r, `unzip -Z ${WEB_UI_ZIP}`, {
+    stdout: "Archive:  x\n-rw-r--r--  3.0 unx      120 tx defN 26-May-21 13:49 dist/index.html\n",
+  });
+  await assertRejects(
+    () => step(stepsFor(r, log(), WEB_UI), FILES).apply(),
+    Error,
+    "dist-qdrant.zip refused: its listing has 1 entries for 6 names; nothing was unpacked",
+  );
+  assert(!lines(r).some((l) => l.startsWith("unzip -q")));
+  assertEquals(await r.exists(WEB_UI_TMP), false);
+});
+
+test("files: a temp folder outside the template is refused", async () => {
+  const r = await installedHost();
+  answerLine(r, "mktemp -d /tmp/n8nctl-qdrant-web-ui.XXXXXX", { stdout: "/var/tmp/x\n" });
+  await assertRejects(
+    () => step(stepsFor(r, log(), WEB_UI), FILES).apply(),
+    Error,
+    "mktemp gave an odd path: /var/tmp/x",
+  );
+  answerLine(r, "mktemp -d /tmp/n8nctl-qdrant-web-ui.XXXXXX", {
+    stdout: "/tmp/n8nctl-qdrant-web-ui.../x\n",
+  });
+  await assertRejects(
+    () => step(stepsFor(r, log(), WEB_UI), FILES).apply(),
+    Error,
+    "mktemp gave an odd path",
+  );
+  assert(!lines(r).some((l) => l.startsWith("curl -fsSL")));
+});
+
+test("files: installs curl and ca-certificates through apt when curl is missing", async () => {
+  const r = await installedHost();
+  let haveCurl = false;
+  const orig = r.run.bind(r);
+  r.run = (cmd, args, opts) => {
+    const line = [cmd, ...args].join(" ");
+    if (cmd === "apt-get" || (line === "curl --version" && !haveCurl)) {
+      r.calls.push({ cmd, args, opts: opts ?? {}, line });
+      if (cmd === "apt-get" && args.includes("install")) haveCurl = true;
+      return Promise.resolve({ code: cmd === "apt-get" ? 0 : 127, stdout: "", stderr: "" });
+    }
+    return orig(cmd, args, opts);
+  };
+  await step(stepsFor(r, log(), WEB_UI), FILES).apply();
+  assert(
+    lines(r).some((x) => x.startsWith("apt-get") && x.endsWith(" ca-certificates curl")),
+    lines(r).join("\n"),
+  );
+  assert(await r.exists(MARKER));
+});
+
+test("files: a web ui root that is a file is refused after the checks", async () => {
+  const r = await installedHost();
+  r.files.set(QDRANT_WEB_UI_ROOT, "not a folder");
+  await assertRejects(
+    () => step(stepsFor(r, log(), WEB_UI), FILES).apply(),
+    Error,
+    `${QDRANT_WEB_UI_ROOT} exists and is not a folder`,
+  );
+  assertEquals(r.files.get(QDRANT_WEB_UI_ROOT), "not a folder");
+  assertEquals(await r.exists(WEB_UI_TMP), false);
+});
+
+test("files: an unpack without dist/index.html as a file is refused and removed", async () => {
+  const r = await installedHost();
+  // Listed as a folder, so unzip makes no index.html file.
+  r.webUiEntries = realEntries().map((e) =>
+    e.name === "dist/index.html" ? { ...e, type: "d" } : e
+  );
+  await assertRejects(
+    () => step(stepsFor(r, log(), WEB_UI), FILES).apply(),
+    Error,
+    "dist-qdrant.zip unpacked without dist/index.html; it was removed",
+  );
+  assertEquals(await r.exists(STAGING), false);
+  assertEquals(await r.exists(DIR), false);
+});
+
+test("files: a version path that is a file is refused by check and apply", async () => {
+  const r = await installedHost();
+  r.files.set(DIR, "a file");
+  const s = step(stepsFor(r, log(), WEB_UI), FILES);
+  await assertRejects(() => s.check(), Error, `${DIR} exists and is not a folder`);
+  await assertRejects(() => s.apply(), Error, `${DIR} exists and is not a folder`);
+  assertEquals(r.files.get(DIR), "a file");
+});
+
+test("files: a marker that cannot be read fails the check", async () => {
+  const r = await installedHost(WEB_UI);
+  r.denied.add(MARKER);
+  await assertRejects(() => step(stepsFor(r, log(), WEB_UI), FILES).check(), Error);
+});
+
+test("webUiSteps with no options waits with its defaults and applies when served", async () => {
+  const r = await installedHost(WEB_UI);
+  const { served } = webUiSteps(ctxFor(r), WEB_UI);
+  await served.apply();
+  assertEquals(await served.check(), { state: "done" });
 });
