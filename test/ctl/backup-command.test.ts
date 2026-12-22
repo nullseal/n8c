@@ -48,7 +48,7 @@ function host(r: BackupHost = new BackupHost()): BackupHost {
     .on("node --version", { stdout: "v24.1.0\n" })
     .on("/usr/local/bin/qdrant --version", { stdout: "qdrant 1.18.1\n" })
     .on("systemctl is-active n8n", { stdout: "active\n" })
-    .on(/^(pg_dump|pg_restore|chmod|chown|tar|mv) /)
+    .on(/^(pg_dump|pg_restore|chmod|chown|tar|mv|sync) /)
     .on(/^sha256sum /, { stdout: `${SUM}  f\n` });
   const base = "http://127.0.0.1:6333";
   r.responses.set(`GET ${base}/readyz`, { status: 200, body: "" });
@@ -119,6 +119,49 @@ test("a backup writes the four files and a complete manifest, in order", async (
   assertEquals(m.files["db.dump"], { size: "pg_dump output".length, sha256: SUM });
   assertEquals(m.qdrantCollections, ["docs"]);
   assert(r.calls.every((c) => !c.line.includes(PW) && !c.line.includes(KEY)));
+});
+
+/** The backup's files, as `sync` gets them. */
+const SYNC_FILES = `sync ${F}/db.dump ${F}/etc-n8n.tar.gz ${F}/var-lib-n8n.tar.gz ` +
+  `${F}/qdrant.snapshot ${F} ${DIR}`;
+
+test("the files are on disk before the manifest says complete, the manifest before a prune", async () => {
+  const r = host();
+  const old = `${DIR}/20261201T023000Z_2.49.9`;
+  r.files.set(`${old}/manifest.json`, "{");
+  const events: string[] = [];
+  const run = r.run.bind(r);
+  r.run = (cmd, args, opts) => {
+    if (cmd === "sync") events.push([cmd, ...args].join(" "));
+    return run(cmd, args, opts);
+  };
+  const write = r.writeFile.bind(r);
+  r.writeFile = (path, content, opts) => {
+    if (path === `${F}/manifest.json`) events.push(JSON.parse(content).status);
+    return write(path, content, opts);
+  };
+  const remove = r.remove.bind(r);
+  r.remove = (path) => {
+    if (path === old) events.push("prune");
+    return remove(path);
+  };
+  assertEquals((await backup(r)).code, 0);
+  assertEquals(events, ["incomplete", SYNC_FILES, "complete", `sync ${F}`, "prune"]);
+});
+
+test("a backup that cannot be flushed is not complete, and nothing is pruned", async () => {
+  const old = `${DIR}/20261201T023000Z_2.49.9/manifest.json`;
+  const r = host().on(SYNC_FILES, { code: 1, stderr: "Input/output error" });
+  r.files.set(old, "{");
+  const res = await backup(r);
+  assertEquals(res.code, 1);
+  assertEquals(res.lines.slice(-2), [
+    `ERROR backup failed at "manifest: sizes, sha256, complete": ${SYNC_FILES} exited 1: ` +
+    "Input/output error",
+    `ERROR backup incomplete: ${F}`,
+  ]);
+  assertEquals(JSON.parse(r.files.get(`${F}/manifest.json`)!).status, "incomplete");
+  assert(r.files.has(old));
 });
 
 test("a dry run checks and lists, and writes nothing", async () => {
