@@ -344,6 +344,25 @@ test("an existing encryption key is never rewritten; a wrong mode is fixed", asy
   ]);
 });
 
+test("a lost encryption key file comes back from the env file, never as a new key", async () => {
+  const h = await Host.installed();
+  const key = h.files.get(N8N_KEY_PATH)!;
+  const env = h.files.get(N8N_ENV_PATH);
+  await h.remove(N8N_KEY_PATH);
+  const steps = n8nInstallSteps(ctxFor(h), FAST);
+  assertEquals(await steps[3].check(), {
+    state: "needed",
+    reason: `put ${N8N_KEY_PATH} back from ${N8N_ENV_PATH}`,
+  });
+  const log = new MemoryLogger();
+  await runSteps(steps, { dryRun: false, log });
+  assertEquals(h.files.get(N8N_KEY_PATH), key);
+  assertEquals(h.fileOptions.get(N8N_KEY_PATH), { mode: 0o600, owner: "root:root" });
+  assertEquals(h.files.get(N8N_ENV_PATH), env);
+  assertEquals(h.calls.map((c) => c.line).filter((l) => MUTATING.test(l)), []);
+  assert(!log.lines.join("\n").includes(key.trim()));
+});
+
 test("an env file and key left root:n8n 640 by n8nctl 0.1 become root:root 600 without a restart", async () => {
   const h = await Host.installed();
   h.fileOptions.set(N8N_KEY_PATH, { mode: 0o640, owner: "root:n8n" });

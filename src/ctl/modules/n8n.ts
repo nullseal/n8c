@@ -395,19 +395,39 @@ export function n8nPackageAction(
   };
 }
 
+/**
+ * The encryption key in the env file, as `n8nEnv` wrote it, or null. When the key file is gone
+ * this is the key n8n's credentials are encrypted with; a new one could not read them.
+ */
+async function keyInEnvFile(runner: Runner): Promise<string | null> {
+  if (!(await runner.exists(N8N_ENV_PATH))) return null;
+  const m = /^N8N_ENCRYPTION_KEY=(.+)$/m.exec(await runner.readFile(N8N_ENV_PATH));
+  return m && m[1].trim() !== "" ? m[1] : null;
+}
+
 function keyStep(ctx: InstallContext): Step {
   const { runner } = ctx;
   return {
     name: "n8n encryption key",
     async check() {
       const st = await runner.stat(N8N_KEY_PATH);
-      if (st === null) return { state: "needed", reason: `generate ${N8N_KEY_PATH}` };
+      if (st === null) {
+        const reason = await keyInEnvFile(runner) === null
+          ? `generate ${N8N_KEY_PATH}`
+          : `put ${N8N_KEY_PATH} back from ${N8N_ENV_PATH}`;
+        return { state: "needed", reason };
+      }
       if (!sameOwnerMode(st, 0o600, "root", "root", false)) {
         return { state: "needed", reason: `set ${N8N_KEY_PATH} to root:root 600` };
       }
       return { state: "done" };
     },
     async apply() {
+      const lost = await runner.exists(N8N_KEY_PATH) ? null : await keyInEnvFile(runner);
+      if (lost !== null) {
+        await runner.writeFile(N8N_KEY_PATH, `${lost}\n`, SECRET_FILE);
+        return;
+      }
       const how = await ensureSecretFile(runner, N8N_KEY_PATH, SECRET_FILE);
       if (how === "kept") {
         // Never rewrite an existing key; only fix its owner and mode.
