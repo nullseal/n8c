@@ -152,3 +152,84 @@ test("a load that never shows the collections stops the transient unit and fails
   assert(lines(r).includes("systemctl stop n8nctl-qdrant-restore"));
   assert(!r.files.has(`${QDRANT_SNAPSHOTS}/n8nctl-restore-${TS}.snapshot`));
 });
+
+test("qdrantCollections: no answer, a refusal, and an answer without collections", async () => {
+  const r = host();
+  r.responses.delete(`GET ${BASE}/collections`);
+  await assertRejects(
+    () => qdrantCollections(r, exampleConfig()),
+    Error,
+    "qdrant does not answer (GET /collections)",
+  );
+  r.responses.set(`GET ${BASE}/collections`, { status: 401, body: "" });
+  await assertRejects(
+    () => qdrantCollections(r, exampleConfig()),
+    Error,
+    "qdrant answers HTTP 401 to GET /collections",
+  );
+  r.responses.set(`GET ${BASE}/collections`, { status: 200, body: "{}" });
+  assertEquals(await qdrantCollections(r, exampleConfig()), []);
+});
+
+test("a snapshot answer without a result names no snapshot and deletes nothing", async () => {
+  const r = host();
+  r.responses.set(`POST ${BASE}/snapshots?wait=true`, { status: 200, body: "{}" });
+  await assertRejects(
+    () => snapshotQdrant(r, exampleConfig(), FILE),
+    Error,
+    "qdrant gave an unexpected snapshot name undefined",
+  );
+  assertEquals(lines(r), []);
+  assert(!r.fetchLog.some((f) => f.method === "DELETE"));
+});
+
+/** A host whose mkdir fails, to show the storage folder is put back. */
+class NoMkdirRunner extends FakeRunner {
+  override mkdir(path: string): Promise<void> {
+    return Promise.reject(new Error(`mkdir ${path}: no space left on device`));
+  }
+}
+
+test("a storage folder that cannot be made puts the old one back", async () => {
+  const r = new NoMkdirRunner().on(/^systemctl /);
+  r.dirs.set(QDRANT_STORAGE, { mode: 0o750, owner: "qdrant:qdrant" });
+  r.files.set(`${QDRANT_STORAGE}/collections/docs/x`, "data");
+  const actions = restoreQdrantActions(ctxFor(r), FILE, ["docs"], TS, { intervalMs: 1 });
+  await actions[0].run();
+  await assertRejects(
+    () => actions[1].run(),
+    Error,
+    `no space left on device; ${QDRANT_STORAGE} is as it was`,
+  );
+  assertEquals(r.dirs.get(QDRANT_STORAGE), { mode: 0o750, owner: "qdrant:qdrant" });
+  assertEquals(r.files.get(`${QDRANT_STORAGE}/collections/docs/x`), "data");
+  assert(!r.dirs.has(`${QDRANT_STORAGE}.pre-restore-${TS}`));
+});
+
+test("a load that never gets ready names no collections and wants none", async () => {
+  const r = new FakeRunner().on(/^systemctl /).on(/^systemd-run /).on(/^cp /).on(/^chmod /)
+    .on(/^chown /);
+  r.files.set(QDRANT_KEY_PATH, `${KEY}\n`);
+  r.dirs.set(QDRANT_STORAGE, { mode: 0o750, owner: "qdrant:qdrant" });
+  const actions = restoreQdrantActions(ctxFor(r), FILE, [], TS, { intervalMs: 1, timeoutMs: 5 });
+  await assertRejects(
+    () => actions[2].run(),
+    Error,
+    "it lists no collections, want none; see journalctl -u n8nctl-qdrant-restore",
+  );
+  assert(!r.fetchLog.some((f) => f.url.endsWith("/collections")), "never asked before ready");
+});
+
+test("a qdrant that does not get ready after the restore fails the start", async () => {
+  const r = new FakeRunner().on(/^systemctl /);
+  const actions = restoreQdrantActions(ctxFor(r), FILE, ["docs"], TS, {
+    intervalMs: 1,
+    timeoutMs: 5,
+  });
+  await assertRejects(
+    () => actions[3].run(),
+    Error,
+    "qdrant did not become ready after the restore; see journalctl -u qdrant",
+  );
+  assertEquals(lines(r), ["systemctl start qdrant"]);
+});

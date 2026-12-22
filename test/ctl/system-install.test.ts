@@ -759,3 +759,104 @@ test("nodeUpdateAction installs nodejs again and checks the result against the r
     "Node.js v24.2.0 is installed now, which does not satisfy >=24.5",
   );
 });
+
+// ------------------------------------------------------------------ less common paths
+
+test("swap: an unreadable /proc/swaps fails the check", async () => {
+  const { r } = simHost();
+  r.denied.add("/proc/swaps");
+  await assertRejects(() => systemInstallSteps(ctxFor(r))[0].check(), Error);
+});
+
+test("swap: a refused swapon of n8c's existing /swapfile keeps the file", async () => {
+  const { r } = simHost({ swapAllowed: false });
+  const ctx = ctxFor(r);
+  r.files.set(SWAP_FILE, "");
+  await ctx.state.record("swap", ctx.now());
+  const err = await assertRejects(() => systemInstallSteps(ctx)[0].apply(), Error);
+  assert((err as Error).message.endsWith("set system.swapSize: 0 to skip the swap step"));
+  assert(r.files.has(SWAP_FILE), "n8c's earlier file stays");
+  assertFalse(lines(r).some((l) => l.startsWith("fallocate")));
+});
+
+/** One OpenPGP packet in the new format with the given length octets. */
+function newPacket(tag: number, lengthOctets: number[], body: number[]): number[] {
+  return [0xc0 | tag, ...lengthOctets, ...body];
+}
+
+test("primaryKeyFingerprints reads two- and five-octet lengths and skips other packets", async () => {
+  const key = dearmourBody(fakeKey());
+  const one = await primaryKeyFingerprints(fakeKey());
+  const userId = new Array(200).fill(0x41);
+  // 200 = ((192 - 192) << 8) + 8 + 192
+  const twoOctet = newPacket(13, [192, 8], userId);
+  const fiveOctet = newPacket(13, [255, 0, 0, 0, 3], [0x41, 0x42, 0x43]);
+  const fps = await primaryKeyFingerprints(
+    armour(new Uint8Array([...twoOctet, ...fiveOctet, ...key])),
+  );
+  assertEquals(fps, one);
+});
+
+test("primaryKeyFingerprints refuses damage it can name", async () => {
+  const cases: [Uint8Array | string, string][] = [
+    ["-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nAAAA\n", "not an armoured OpenPGP public key"],
+    [
+      "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n!!!!\n-----END PGP PUBLIC KEY BLOCK-----\n",
+      "not an armoured OpenPGP public key",
+    ],
+    [new Uint8Array([0x00, 0x01]), "damaged OpenPGP public key"],
+    [new Uint8Array(newPacket(6, [230], [4])), "damaged OpenPGP public key"],
+    [new Uint8Array([0x9b, 4, 1, 2, 3]), "damaged OpenPGP public key"],
+    [new Uint8Array(newPacket(6, [3], [3, 0, 0])), "unsupported OpenPGP key version 3"],
+  ];
+  for (const [input, want] of cases) {
+    const text = typeof input === "string" ? input : armour(input);
+    await assertRejects(() => primaryKeyFingerprints(text), Error, want);
+  }
+  assertEquals(await primaryKeyFingerprints(armour(new Uint8Array(newPacket(13, [1], [0x41])))), []);
+  // Without the blank line that ends the armour headers, every line counts as a header.
+  const noBlank = fakeKey().replace("-----\n\n", "-----\n");
+  assertEquals(await primaryKeyFingerprints(noBlank), []);
+});
+
+test("node apply: a key without a primary key names none; a refused download names why", async () => {
+  const { r } = simHost();
+  r.responses.set(NODESOURCE_KEY_URL, {
+    status: 200,
+    body: armour(new Uint8Array(newPacket(13, [1], [0x41]))),
+  });
+  await assertRejects(
+    () => systemInstallSteps(ctxFor(r), APT)[1].apply(),
+    Error,
+    `has fingerprint (none), expected ${NODESOURCE_FINGERPRINT}`,
+  );
+  const { r: r2 } = simHost();
+  r2.responses.set(NODESOURCE_KEY_URL, { status: 0, body: "connection refused" });
+  await assertRejects(
+    () => systemInstallSteps(ctxFor(r2), APT)[1].apply(),
+    Error,
+    `cannot download the NodeSource key from ${NODESOURCE_KEY_URL}: connection refused`,
+  );
+});
+
+test("node check: unreadable node --version output, and an unreadable pin file, fail", async () => {
+  const { r } = simHost({ node: "v24" });
+  await assertRejects(
+    () => systemInstallSteps(ctxFor(r))[1].check(),
+    Error,
+    'cannot read the output of node --version: "v24"',
+  );
+  const { r: r2 } = simHost({ node: "v24.11.1" });
+  r2.files.set(NODESOURCE_PIN, "x");
+  r2.denied.add(NODESOURCE_PIN);
+  await assertRejects(() => systemInstallSteps(ctxFor(r2))[1].check(), Error);
+});
+
+test("nodeUpdateAction fails when node is gone after the install", async () => {
+  const { r } = simHost({ node: "v24.1.0", nodeAfterInstall: null });
+  await assertRejects(
+    () => nodeUpdateAction(ctxFor(r), 24, ">=24.5", APT).run(),
+    Error,
+    "node is missing after installing nodejs",
+  );
+});
