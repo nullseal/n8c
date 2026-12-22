@@ -66,6 +66,9 @@
 - Retention counts and deletes only folders named exactly like a backup, the names `restore` takes. A copy
   such as `20261221T023000Z_2.49.9-copy` stays, where it used to count as a backup and be deleted; `status`
   no longer takes it for the newest backup.
+- `backup` flushes the backup's files and folder to the disk (`sync`) before the manifest says `complete`
+  and before it deletes old backups. A power cut could cost both the new backup and the old one. A backup
+  on a slow disk takes longer; one that cannot be flushed fails and deletes nothing.
 
 ### Known limits
 

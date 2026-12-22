@@ -43,3 +43,11 @@ export async function sha256File(runner: Runner, path: string): Promise<string> 
   if (!/^[0-9a-f]{64}$/.test(sum)) throw new Error(`sha256sum ${path} gave no sha256`);
   return sum;
 }
+
+/**
+ * Flushes the files and folders (their entries, not what is below them) to disk, so that a power cut
+ * cannot lose them.
+ */
+export async function flush(runner: Runner, paths: string[]): Promise<void> {
+  await runChecked(runner, "sync", paths, { timeoutMs: LONG_TIMEOUT_MS });
+}

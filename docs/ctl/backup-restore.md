@@ -30,8 +30,9 @@ How a backup runs:
 - It checks free disk first: the size of the database, of `/etc/n8n`, `/var/lib/n8n` and qdrant's
   storage, plus 256 MB. When there is not enough, it stops before writing anything and says how
   much it needs. It never deletes an old backup to make room.
-- `manifest.json` is written first as `incomplete` and rewritten as `complete` at the very end. A
-  run that fails or dies leaves an incomplete backup.
+- `manifest.json` is written first as `incomplete` and rewritten as `complete` at the very end, once
+  the backup's files are flushed to the disk (`sync`). Old backups are deleted only after that. A run
+  that fails or dies, also in a power cut, leaves an incomplete backup.
 - If a file in `/var/lib/n8n` changed while it was archived (n8n writes its event log all the
   time), the backup is still complete, and the output and the manifest have a `WARN` line.
 - Each run is logged in `/var/log/n8nctl/<time>-backup.log`.
