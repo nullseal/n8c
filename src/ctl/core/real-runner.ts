@@ -9,6 +9,7 @@ import {
   type FileOptions,
   type FileRead,
   type FileStat,
+  type FolderOptions,
   type Runner,
   type RunOptions,
   type RunResult,
@@ -289,14 +290,16 @@ export class RealRunner implements Runner {
       const file = await io(() => fs.open(tmp, "wx", mode));
       try {
         await file.writeFile(content);
+        // Through the open file, and `chown -h` below: the folder may belong to another user, who
+        // could put a link to some other file at `tmp` meanwhile.
+        await io(() => file.chmod(mode));
         // Flush to disk before the rename, so a crash cannot leave an empty file in place.
         await file.sync();
       } finally {
         await file.close();
       }
-      await io(() => fs.chmod(tmp, mode));
       if (opts.owner) {
-        const res = await this.run("chown", [opts.owner, tmp]);
+        const res = await this.run("chown", ["-h", opts.owner, tmp]);
         if (res.code !== 0) throw new Error(`chown ${opts.owner} failed: ${res.stderr.trim()}`);
       }
       return tmp;
@@ -334,7 +337,7 @@ export class RealRunner implements Runner {
     };
   }
 
-  async mkdir(path: string, opts: FileOptions = {}): Promise<void> {
+  async mkdir(path: string, opts: FolderOptions = {}): Promise<void> {
     const mode = opts.mode ?? 0o755;
     try {
       await io(() => fs.mkdir(path, { recursive: true, mode: 0o755 }));
@@ -348,10 +351,32 @@ export class RealRunner implements Runner {
     if (!(await io(() => fs.stat(path))).isDirectory()) {
       throw new AlreadyExistsError(`${path} exists and is not a folder`);
     }
-    await io(() => fs.chmod(path, mode));
+    if (opts.noFollow) await this.chmodFolder(path, mode);
+    else await io(() => fs.chmod(path, mode));
     if (opts.owner) {
-      const res = await this.run("chown", [opts.owner, path]);
+      const res = await this.run("chown", [...(opts.noFollow ? ["-h"] : []), opts.owner, path]);
       if (res.code !== 0) throw new Error(`chown ${opts.owner} failed: ${res.stderr.trim()}`);
+    }
+  }
+
+  /** Sets the mode of the folder at `path` itself; a symlink there is refused, not followed. */
+  private async chmodFolder(path: string, mode: number): Promise<void> {
+    const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = fsConstants;
+    let folder: fs.FileHandle;
+    try {
+      folder = await fs.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOTDIR" && code !== "ELOOP") throw fsError(e);
+      throw new AlreadyExistsError(
+        `${path} is a symbolic link, so its mode and owner were left alone; set them on its ` +
+          "target yourself or replace the link with a folder",
+      );
+    }
+    try {
+      await io(() => folder.chmod(mode));
+    } finally {
+      await folder.close();
     }
   }
 

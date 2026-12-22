@@ -63,7 +63,8 @@ export async function readOperatorSecrets(
   }
   let raw: unknown;
   try {
-    raw = parse(text);
+    // A YAML warning quotes the line it is about, which may hold the password.
+    raw = parse(text, { logLevel: "error" });
   } catch (e) {
     const line = /line (\d+)/.exec(e instanceof Error ? e.message : "");
     throw new Error(`${path}: not valid YAML${line ? ` at line ${line[1]}` : ""}`);

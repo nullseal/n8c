@@ -23,6 +23,14 @@ export interface FileOptions {
   owner?: string;
 }
 
+export interface FolderOptions extends FileOptions {
+  /**
+   * Refuse a symlink at the path instead of changing the mode and owner of its target. For a
+   * folder inside one that another user owns, who could put a link there.
+   */
+  noFollow?: boolean;
+}
+
 export interface FileStat {
   /** Permission bits only, for example 0o640. */
   mode: number;
@@ -86,7 +94,7 @@ export interface Runner {
    * are applied to the leaf, also when it already exists; parents it creates get
    * 0o755 and the caller as owner. Rejects when the path exists and is not a folder.
    */
-  mkdir(path: string, opts?: FileOptions): Promise<void>;
+  mkdir(path: string, opts?: FolderOptions): Promise<void>;
   /** Names of the entries in a folder; empty when the folder is missing. */
   listDir(path: string): Promise<string[]>;
   /** Removes a file, or a folder with everything in it. */

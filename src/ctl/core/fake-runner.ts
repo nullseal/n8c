@@ -5,6 +5,7 @@ import {
   type FileOptions,
   type FileRead,
   type FileStat,
+  type FolderOptions,
   type Runner,
   type RunOptions,
   type RunResult,
@@ -157,7 +158,7 @@ export class FakeRunner implements Runner {
     return Promise.resolve(null);
   }
 
-  mkdir(path: string, opts: FileOptions = {}): Promise<void> {
+  mkdir(path: string, opts: FolderOptions = {}): Promise<void> {
     if (this.files.has(path)) {
       return Promise.reject(new AlreadyExistsError(`${path} is a file`));
     }

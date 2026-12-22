@@ -343,6 +343,20 @@ test("swap apply: fallocate, chmod 600, mkswap, swapon, fstab line; records swap
   assertEquals(await swap.check(), { state: "done" });
 });
 
+test("swap apply: the swap file is root-only before fallocate gives it its size", async () => {
+  // fallocate would create it 644: a user who opened it before the chmod could read what is
+  // swapped out later.
+  const { r } = simHost();
+  const run = r.run.bind(r);
+  let before: number | undefined;
+  r.run = async (cmd, args, o) => {
+    if (cmd === "fallocate") before = (await r.stat(SWAP_FILE))?.mode;
+    return await run(cmd, args, o);
+  };
+  await systemInstallSteps(ctxFor(r))[0].apply();
+  assertEquals(before, 0o600);
+});
+
 test("swap apply adds the fstab line once, also to a file without a final newline", async () => {
   const { r } = simHost();
   r.files.set(FSTAB_PATH, FSTAB.trimEnd());
@@ -859,4 +873,31 @@ test("nodeUpdateAction fails when node is gone after the install", async () => {
     Error,
     "node is missing after installing nodejs",
   );
+});
+
+test("node apply refuses a key file that apt would read another key from", async () => {
+  // apt reads the first block that starts with "-----BEGIN", up to the first "-----END",
+  // whatever follows on those lines; so the block checked here must be all there is.
+  const block = fakeKey().replaceAll("BLOCK-----", "BLOCK-----#");
+  const real = NODESOURCE_KEY;
+  const bodies = [
+    `${block}${real}`,
+    `${real}${block}`,
+    `${real}${fakeKey()}`,
+    `some text\n${real}`,
+    real.replace("\n\n", "\n \n"),
+    real.replace("\n=wh5k", "\n =AAAA\n=wh5k"),
+    real.replaceAll("\n", "\r\n"),
+  ];
+  for (const body of bodies) {
+    const { r } = simHost();
+    r.responses.set(NODESOURCE_KEY_URL, { status: 200, body });
+    await assertRejects(
+      () => systemInstallSteps(ctxFor(r), APT)[1].apply(),
+      Error,
+      `the NodeSource key from ${NODESOURCE_KEY_URL} is unreadable: `,
+    );
+    assertFalse(r.files.has(NODESOURCE_KEYRING));
+    assertFalse(r.files.has(NODESOURCE_LIST));
+  }
 });
