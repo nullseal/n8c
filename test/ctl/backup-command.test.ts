@@ -164,6 +164,29 @@ test("retention keeps backup.keep complete backups and drops incomplete ones", a
   assert(r.dirs.has(`${DIR}/operator-notes`));
 });
 
+test("retention neither counts nor prunes a folder whose name restore refuses", async () => {
+  const r = host();
+  const foreign = [
+    "20261221T023000Z_2.49.9-copy",
+    "20261221T023000Z_",
+    "20261221T023000Z_notes",
+    "20261221T023000Z_2.49.9.old",
+  ];
+  for (let d = 1; d <= 7; d++) {
+    const n = `2026120${d}T023000Z_2.49.9`;
+    r.files.set(`${DIR}/${n}/manifest.json`, complete(n));
+  }
+  // One holds a complete manifest, as a copy does; the others have none.
+  r.files.set(`${DIR}/${foreign[0]}/manifest.json`, complete(foreign[0]));
+  for (const n of foreign.slice(1)) r.dirs.set(`${DIR}/${n}`, {});
+  const res = await backup(r);
+  assertEquals(res.code, 0);
+  assertEquals(res.lines.filter((l) => l.startsWith("pruned")), [
+    "pruned 20261201T023000Z_2.49.9 (more than backup.keep 7)",
+  ]);
+  for (const n of foreign) assert(await r.exists(`${DIR}/${n}`), n);
+});
+
 test("retention spares the backup of the last upgrade and says so", async () => {
   const r = host();
   for (let d = 1; d <= 8; d++) {
