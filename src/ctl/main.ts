@@ -71,6 +71,31 @@ const BOOLEAN_FLAGS = ["json", "dry-run", "yes", "db-only", "allow-major"] as co
 const STRING_OPTIONS = ["config", "output"] as const;
 const SHORT: Record<string, string> = { h: "help", y: "yes" };
 
+/** The options that take a value; the others are booleans. */
+const STRINGS = new Set<string>(STRING_OPTIONS);
+/** Every boolean name, short ones included. */
+const BOOLEANS = new Set<string>(["help", "version", ...BOOLEAN_FLAGS, ...Object.keys(SHORT)]);
+
+// These follow @std/cli 1.0.32's parse_args.ts (MIT), as do the steps of parseCommandLine.
+const FLAG_REGEXP = /^(?:-(?:(?<doubleDash>-)(?<negated>no-)?)?)(?<key>.+?)(?:=(?<value>.*))?$/s;
+const LETTER_REGEXP = /[A-Za-z]/;
+const NUMBER_REGEXP = /-?\d+(\.\d*)?(e-?\d+)?$/;
+const VALUE_REGEXP = /=(?<value>.+)/;
+const SPECIAL_CHAR_REGEXP = /\W/;
+
+/** Whether @std/cli reads `text` as a number. */
+function isNumber(text: string): boolean {
+  return /\S/.test(text) && Number.isFinite(Number(text));
+}
+
+/**
+ * Whether a value written onto a short flag (`-y=0`, `-y0`) is truthy as @std/cli gives it: a
+ * number when it reads as one, else the string.
+ */
+function truthy(value: string): boolean {
+  return isNumber(value) ? Number(value) !== 0 : value !== "";
+}
+
 /** The command line as `ctl` reads it. */
 interface Args {
   _: string[];
@@ -86,65 +111,114 @@ interface Args {
 }
 
 /**
- * Reads the command line the way n8nctl's parser (Deno's `@std/cli` parseArgs) did, so every
- * message stays the same: `--opt=value` and `--opt value`; a string option with no value, or
- * one followed by another option, is ""; a boolean takes `=false` or a following `true` or
- * `false`; `-hy` is `-h -y`; everything after `--` is an argument. The first unknown option is
- * returned as it was written.
+ * Reads the command line the way n8nctl did: its argument loop follows `parseArgs` of
+ * @std/cli 1.0.32 with ctl's booleans, `config` and `output` as strings, and `-h`, `-y` as
+ * aliases, so every message stays the same. In short: `--opt=value` and `--opt value`; a string
+ * option with no value, or one followed by an option, is ""; a long boolean takes `=value`
+ * (anything but "false" is true) or a following `true` or `false`; `-hy` is `-h -y`; a short
+ * flag takes a value written onto it (`-y=0`, `-y0`, false when "" or a numeric zero) or a
+ * following `true` or `false`; `--h` and `--y` are help and yes; an argument that is a number
+ * is read as one (`007` is `7`); everything after the first `--` is an argument as written. A
+ * boolean is true when @std/cli's value is truthy. The first unknown option is returned as it
+ * was written.
  */
 export function parseCommandLine(argv: string[]): { args: Args; unknown: string | null } {
-  const args: Args = {
-    _: [],
-    help: false,
-    version: false,
-    json: false,
-    "dry-run": false,
-    yes: false,
-    "db-only": false,
-    "allow-major": false,
-  };
-  const booleans = new Set<string>(["help", "version", ...BOOLEAN_FLAGS]);
-  const strings = new Set<string>(STRING_OPTIONS);
+  const strings: Partial<Record<string, string>> = {};
+  const booleans: Partial<Record<string, boolean>> = {};
+  const _: string[] = [];
   let unknown: string | null = null;
-  const flag = (key: string, value: boolean) => ((args as unknown as Record<string, boolean>)[key] = value);
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === "--") {
-      args._.push(...argv.slice(i + 1));
-      break;
-    }
-    if (arg.startsWith("--") && arg.length > 2) {
-      const eq = arg.indexOf("=");
-      const key = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
-      const value = eq >= 0 ? arg.slice(eq + 1) : undefined;
-      if (booleans.has(key)) {
-        const next = argv[i + 1];
-        if (value !== undefined) flag(key, value !== "false");
-        else if (next === "true" || next === "false") {
-          flag(key, next === "true");
-          i++;
-        } else flag(key, true);
-      } else if (strings.has(key)) {
-        const next = argv[i + 1];
-        if (value !== undefined) args[key as "config" | "output"] = value;
-        else if (next !== undefined && !next.startsWith("-")) {
-          args[key as "config" | "output"] = next;
-          i++;
-        } else args[key as "config" | "output"] = "";
-      } else unknown ??= arg;
+  /** @std/cli's setArgument: a known option keeps the value, the first unknown one is noted. */
+  const set = (key: string, value: string | boolean, arg: string) => {
+    if (STRINGS.has(key)) strings[key] = value as string;
+    else if (!BOOLEANS.has(key)) unknown ??= arg;
+    else booleans[SHORT[key] ?? key] = typeof value === "string" ? truthy(value) : value;
+  };
+  // Everything after the first "--" is an argument, as written.
+  const end = argv.indexOf("--");
+  const words = end === -1 ? argv : argv.slice(0, end);
+  const rest = end === -1 ? [] : argv.slice(end + 1);
+  words: for (let i = 0; i < words.length; i++) {
+    const arg = words[i];
+    const groups = FLAG_REGEXP.exec(arg)?.groups;
+    if (!groups) {
+      _.push(isNumber(arg) ? String(Number(arg)) : arg);
       continue;
     }
-    if (arg.startsWith("-") && arg.length > 1) {
-      for (const letter of arg.slice(1)) {
-        const key = SHORT[letter];
-        if (key) flag(key, true);
-        else unknown ??= arg;
+    const { doubleDash, negated, value } = groups;
+    let key = groups.key;
+    if (doubleDash) {
+      if (value !== undefined) {
+        set(key, BOOLEANS.has(key) ? value !== "false" : value, arg);
+        continue;
       }
+      if (negated) key = `no-${key}`;
+      const next = words[i + 1];
+      // @std/cli lets any non-boolean take the next word; only a string option keeps it, and an
+      // unknown option ends the run whatever follows it.
+      if (STRINGS.has(key) && next && !next.startsWith("-")) {
+        set(key, next, arg);
+        i++;
+      } else if (next === "true" || next === "false") {
+        set(key, next === "true", arg);
+        i++;
+      } else set(key, STRINGS.has(key) ? "" : true, arg);
       continue;
     }
-    args._.push(arg);
+    // A group of short flags: all letters but the last, which may take the next word.
+    const letters = arg.slice(1, -1);
+    for (let j = 0; j < letters.length; j++) {
+      const letter = letters[j];
+      const after = arg.slice(j + 2);
+      if (after === "-") {
+        set(letter, after, arg);
+        continue;
+      }
+      if (after === "=") {
+        set(letter, "", arg);
+        continue words;
+      }
+      if (LETTER_REGEXP.test(letter)) {
+        const written = VALUE_REGEXP.exec(after)?.groups?.value;
+        if (written !== undefined) {
+          set(letter, written, arg);
+          continue words;
+        }
+        if (NUMBER_REGEXP.test(after)) {
+          set(letter, after, arg);
+          continue words;
+        }
+      }
+      if (SPECIAL_CHAR_REGEXP.test(letters[j + 1] ?? "")) {
+        set(letter, after, arg);
+        continue words;
+      }
+      set(letter, true, arg); // no string option has a short name
+    }
+    key = arg.slice(-1);
+    if (key === "-") continue;
+    // As above, only `true` or `false` after the last flag changes what a run does.
+    const next = words[i + 1];
+    if (next === "true" || next === "false") {
+      set(key, next === "true", arg);
+      i++;
+    } else set(key, true, arg);
   }
-  return { args, unknown };
+  _.push(...rest);
+  return {
+    args: {
+      _,
+      help: booleans.help ?? false,
+      version: booleans.version ?? false,
+      json: booleans.json ?? false,
+      "dry-run": booleans["dry-run"] ?? false,
+      yes: booleans.yes ?? false,
+      "db-only": booleans["db-only"] ?? false,
+      "allow-major": booleans["allow-major"] ?? false,
+      config: strings.config,
+      output: strings.output,
+    },
+    unknown,
+  };
 }
 
 /** The arguments after the command each command takes, in order. */

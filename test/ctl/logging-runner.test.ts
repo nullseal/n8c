@@ -32,3 +32,26 @@ test("LoggingRunner logs command lines, exits and changes, never stdin, env valu
   assertEquals(inner.calls[0].opts.stdin, "ALTER ROLE x PASSWORD 'hunter2'");
   assertEquals(inner.calls[0].opts.user, "postgres");
 });
+
+test("LoggingRunner passes reads on unlogged, and marks a run that timed out", async () => {
+  const inner = new FakeRunner().on("sleep 9", { code: 143, timedOut: true });
+  inner.files.set("/etc/n8n/n8n.env", "A=1\n");
+  const lines: string[] = [];
+  const r = new LoggingRunner(inner, (l) => lines.push(l));
+  assertEquals(await r.readRegularFile("/etc/n8n/n8n.env", 100, { timeoutMs: 10 }), {
+    kind: "file",
+    text: "A=1\n",
+  });
+  assertEquals(await r.readRegularFile("/etc/n8n/n8n.env", 1), { kind: "too large" });
+  await r.run("sleep", ["9"], { timeoutMs: 10 });
+  await r.writeFile("/etc/a", "x", { owner: "n8n" });
+  await r.createFile("/etc/b", "x");
+  await r.mkdir("/etc/c", { mode: 0o700 });
+  assertEquals(lines, [
+    "$ sleep 9",
+    "  exit 143 (timed out)",
+    "write /etc/a (owner n8n)",
+    "create /etc/b",
+    "mkdir /etc/c (mode 700)",
+  ]);
+});

@@ -1,12 +1,14 @@
 import { execFile, spawnSync } from "node:child_process";
 import { closeSync, openSync } from "node:fs";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { assert, assertEquals, assertRejects } from "./helpers/assert.ts";
+import { IS_ROOT, unprivileged, withFsHook } from "./helpers/privileges.ts";
 import { acquireLock, LockError } from "../../src/ctl/core/lock.ts";
+import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
 
 const LOCK_MODULE = new URL("../../src/ctl/core/lock.ts", import.meta.url).href;
 
@@ -87,5 +89,81 @@ test("an empty lock file held by someone reports pid 0", async () => {
   const err = await assertRejects(() => acquireLock(path, 5000), LockError);
   assertEquals(err.pid, 0);
   closeSync(holder);
+  await rm(dir, { recursive: true, force: true });
+});
+
+/** Runs `fn` with PATH set to `path` alone, so `flock` is whatever that folder holds. */
+async function withPath<T>(path: string, fn: () => Promise<T>): Promise<T> {
+  const saved = process.env.PATH;
+  process.env.PATH = path;
+  try {
+    return await fn();
+  } finally {
+    process.env.PATH = saved;
+  }
+}
+
+test("a host without flock, or with a broken one, is told so and the lock file is closed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "n8c-ctl-"));
+  await mkdir(`${dir}/none`);
+  const none = await withPath(`${dir}/none`, () => assertRejects(() => acquireLock(`${dir}/lock`, 1)));
+  assertEquals(none.message, "flock was not found; it comes with util-linux, which every Ubuntu has");
+  await mkdir(`${dir}/failing`);
+  await writeFile(`${dir}/failing/flock`, "#!/bin/sh\necho 'flock: bad fd' >&2\nexit 3\n", { mode: 0o755 });
+  const failing = await withPath(`${dir}/failing`, () => assertRejects(() => acquireLock(`${dir}/lock`, 1)));
+  assertEquals(failing.message, "flock failed (exit 3): flock: bad fd");
+  // Every failed try closed its file: the lock is free.
+  const lock = await acquireLock(`${dir}/lock`, 2);
+  await lock.release();
+  await rm(dir, { recursive: true, force: true });
+});
+
+// Deno looks only for a flock it can run, and so reports this one as not found.
+test("a flock that cannot be run is the runtime's own error", { skip: "Deno" in globalThis }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "n8c-ctl-"));
+  await writeFile(`${dir}/flock`, "x", { mode: 0o644 });
+  const refused = await withPath(dir, () => assertRejects(() => acquireLock(`${dir}/lock`, 1)));
+  assertEquals((refused as NodeJS.ErrnoException).code, "EACCES");
+  await rm(dir, { recursive: true, force: true });
+});
+
+test("a lock file the caller may not open is PermissionDenied", { skip: IS_ROOT && !process.seteuid }, async () => {
+  // Without root's rights nothing can be made in /; as root this runs as nobody.
+  await unprivileged(() => assertRejects(() => acquireLock("/n8c-ctl-no-access.lock", 1), PermissionDeniedError));
+});
+
+test("release can be called twice", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "n8c-ctl-"));
+  const lock = await acquireLock(`${dir}/lock`, 1);
+  await lock.release();
+  await lock.release();
+  await rm(dir, { recursive: true, force: true });
+});
+
+test("a holder's pid that is no positive whole number reports pid 0", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "n8c-ctl-"));
+  const path = `${dir}/lock`;
+  const lock = await acquireLock(path, 4242);
+  for (const text of ["abc", "-5", "1.5"]) {
+    await writeFile(path, text);
+    assertEquals((await assertRejects(() => acquireLock(path, 5000), LockError)).pid, 0);
+  }
+  await lock.release();
+  await rm(dir, { recursive: true, force: true });
+});
+
+test("a lock file removed while it is held reports pid 0", { skip: "Deno" in globalThis }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "n8c-ctl-"));
+  const path = `${dir}/lock`;
+  const lock = await acquireLock(path, 4242);
+  // Someone removes the file between the open and the read of the holder's pid.
+  const err = await withFsHook("open", (open) => (async (...args: Parameters<typeof open>) => {
+    const file = await open(...args);
+    await unlink(path);
+    return file;
+  }) as typeof open, () => assertRejects(() => acquireLock(path, 5000), LockError));
+  assertEquals(err.pid, 0);
+  assertEquals(err.message, "another n8c ctl run holds the lock (pid unknown)");
+  await lock.release();
   await rm(dir, { recursive: true, force: true });
 });

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
+import { fsError } from "./errors.ts";
 
 export const LOCK_PATH = "/run/n8nctl.lock";
 
@@ -64,7 +65,10 @@ function flock(fd: number): Promise<boolean> {
  * The file is never deleted; it only records the holder's pid for messages.
  */
 export async function acquireLock(path: string = LOCK_PATH, pid: number = process.pid): Promise<Lock> {
-  const file = await fs.open(path, "a+", 0o600);
+  // A refused open is PermissionDeniedError, which main reports as "must run as root".
+  const file = await fs.open(path, "a+", 0o600).catch((e) => {
+    throw fsError(e);
+  });
   try {
     if (!(await flock(file.fd))) throw new LockError(await readHolder(path));
     await file.truncate(0);
