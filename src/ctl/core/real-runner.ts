@@ -51,7 +51,7 @@ function collect(
   stream: NodeJS.ReadableStream & { destroy(): void },
 ): { done: Promise<string>; stop(): void } {
   const chunks: Buffer[] = [];
-  let finish: () => void = () => {};
+  let finish!: () => void;
   const done = new Promise<string>((resolve) => {
     finish = () => resolve(decoder.decode(Buffer.concat(chunks)));
     stream.on("data", (c: Buffer) => chunks.push(c));
@@ -69,8 +69,7 @@ function collect(
 }
 
 /** Name for a numeric id from an /etc/passwd or /etc/group style file, or the number itself. */
-async function idName(file: string, id: number | null): Promise<string> {
-  if (id === null) return "";
+async function idName(file: string, id: number): Promise<string> {
   try {
     for (const line of (await fs.readFile(file, "utf8")).split("\n")) {
       if (line.startsWith("#")) continue;
@@ -89,8 +88,7 @@ function kindOf(info: Stats): Exclude<FileRead["kind"], "file"> {
   if (info.isDirectory()) return "directory";
   if (info.isFIFO()) return "fifo";
   if (info.isCharacterDevice() || info.isBlockDevice()) return "device";
-  if (info.isSocket()) return "socket";
-  return "other";
+  return info.isSocket() ? "socket" : "other";
 }
 
 /** Writes all of `text`; a program that exits or closes stdin early is not an error. */
@@ -102,12 +100,13 @@ function feed(child: ChildProcess, text: string): Promise<void> {
   });
 }
 
-function signal(child: ChildProcess, sig: NodeJS.Signals): void {
-  try {
-    child.kill(sig);
-  } catch {
-    // Already gone.
-  }
+/** Waits for the program to end, also when it has ended already. */
+function exited(child: ChildProcess): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  return new Promise((resolve) => {
+    const ended = { code: child.exitCode, signal: child.signalCode };
+    if (ended.code !== null || ended.signal !== null) resolve(ended);
+    else child.once("exit", (code, sig) => resolve({ code, signal: sig }));
+  });
 }
 
 /** The exit code a shell reports: the program's own, or 128 plus the signal that ended it. */
@@ -169,17 +168,14 @@ export class RealRunner implements Runner {
     const termTimer = opts.timeoutMs
       ? setTimeout(() => {
         timedOut = true;
-        signal(child, "SIGTERM");
-        killTimer = setTimeout(() => signal(child, "SIGKILL"), this.killGraceMs);
+        // kill() of a program that is gone already is a no-op, on Node.js and on Deno.
+        child.kill("SIGTERM");
+        killTimer = setTimeout(() => child.kill("SIGKILL"), this.killGraceMs);
       }, opts.timeoutMs)
       : undefined;
     let status: { code: number | null; signal: NodeJS.Signals | null };
     try {
-      status = await new Promise((resolve) => {
-        if (child.exitCode !== null || child.signalCode !== null) {
-          resolve({ code: child.exitCode, signal: child.signalCode });
-        } else child.once("exit", (code, sig) => resolve({ code, signal: sig }));
-      });
+      status = await exited(child);
     } finally {
       clearTimeout(termTimer);
       clearTimeout(killTimer);

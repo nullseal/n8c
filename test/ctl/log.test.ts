@@ -2,7 +2,9 @@ import { chmod, mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
-import { assertEquals, assertMatch } from "./helpers/assert.ts";
+import { assertEquals, assertMatch, assertThrows } from "./helpers/assert.ts";
+import { IS_ROOT, unprivileged } from "./helpers/privileges.ts";
+import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
 import { ConsoleLogger, FileLogger, logFileName, MemoryLogger } from "../../src/ctl/core/log.ts";
 
 test("logFileName uses a compact UTC timestamp", () => {
@@ -82,5 +84,27 @@ test("a console that went away never ends a run; the file keeps every line", asy
     "ERROR two",
   ]);
   assertEquals(calls, 2); // once per logger, then it stops trying
+  await rm(dir, { recursive: true, force: true });
+});
+
+test("FileLogger reports a log it may not write as PermissionDenied", { skip: IS_ROOT && !process.seteuid }, async () => {
+  // Without root's rights nothing can be made in / or /usr; as root this runs as nobody.
+  await unprivileged(() => {
+    assertThrows(() => new FileLogger("/n8c-ctl-no-access/x.log", () => {}), PermissionDeniedError);
+    assertThrows(() => new FileLogger("/usr/n8c-ctl-no-access.log", () => {}), PermissionDeniedError);
+  });
+});
+
+// Only root can give a folder to another user that the test then runs as.
+test("FileLogger writes into a log folder it may not tighten, and leaves it as it is", { skip: !IS_ROOT }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "n8c-ctl-"));
+  await chmod(dir, 0o777);
+  await unprivileged(() => {
+    const log = new FileLogger(`${dir}/run.log`, () => {});
+    log.info("hello");
+    log.close();
+  });
+  assertEquals((await stat(dir)).mode & 0o777, 0o777);
+  assertMatch(await readFile(`${dir}/run.log`, "utf8"), /Z hello\n$/);
   await rm(dir, { recursive: true, force: true });
 });

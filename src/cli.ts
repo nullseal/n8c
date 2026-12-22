@@ -844,8 +844,7 @@ export async function runCli(argv: string[]): Promise<void> {
   // loads none of the rest of n8c.
   if (argv[2] === 'ctl') {
     const { runCtl } = await import('./ctl/main.ts');
-    await runCtl(argv.slice(3));
-    return;
+    return await runCtl(argv.slice(3)); // ends the process with ctl's exit code
   }
   const program = buildProgram();
   // --pipe / --debug are global and position-independent: strip them before parsing

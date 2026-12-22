@@ -167,3 +167,36 @@ test("createFile writes a new file and refuses a file, folder or seeded kind the
   await assertRejects(() => r.createFile("/root/link", "y"), AlreadyExistsError);
   assertEquals(r.files.get("/root/a.yaml"), "x");
 });
+
+test("stat gives root:root without an owner, and the group root when the owner names none", async () => {
+  const r = new FakeRunner();
+  await r.writeFile("/etc/a", "x");
+  await r.writeFile("/etc/b", "x", { owner: "n8n" });
+  await r.writeFile("/etc/c", "x", { owner: "root:n8n" });
+  const who = async (path: string) => {
+    const s = await r.stat(path);
+    return `${s?.owner}:${s?.group}`;
+  };
+  assertEquals([await who("/etc/a"), await who("/etc/b"), await who("/etc/c")], [
+    "root:root",
+    "n8n:root",
+    "root:n8n",
+  ]);
+});
+
+test("the root folder exists once anything does, and readRegularFile calls a folder one", async () => {
+  const r = new FakeRunner();
+  assertEquals(await r.exists("/"), false);
+  r.files.set("/etc/n8n/n8n.env", "A=1\n");
+  assertEquals(await r.exists("/"), true);
+  assertEquals((await r.stat("/"))?.isDirectory, true);
+  assertEquals(await r.readRegularFile("/etc/n8n", 100), { kind: "directory" });
+});
+
+test("rename of a seeded file without options gives the new path no options", async () => {
+  const r = new FakeRunner();
+  r.files.set("/a", "x");
+  await r.rename("/a", "/b");
+  assertEquals([r.files.get("/b"), r.fileOptions.get("/b")], ["x", {}]);
+  assertEquals(r.files.has("/a"), false);
+});

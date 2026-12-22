@@ -8,7 +8,7 @@ import {
   readOperatorSecrets,
   readSecret,
 } from "../../src/ctl/core/secrets.ts";
-import { NotFoundError } from "../../src/ctl/core/errors.ts";
+import { NotFoundError, PermissionDeniedError } from "../../src/ctl/core/errors.ts";
 
 test("generateSecret returns random hex, 32 bytes by default", () => {
   const a = generateSecret();
@@ -86,4 +86,26 @@ test("readOperatorSecrets refuses a password n8n would change: outer spaces or q
   }
   r.files.set("/s.yaml", "smtpPassword: 'p w#1$x\"y\\z'\n");
   assertEquals(await readOperatorSecrets(r, "/s.yaml"), { smtpPassword: 'p w#1$x"y\\z' });
+});
+
+test("readSecret and readOperatorSecrets pass on a refused read as it is", async () => {
+  const r = new FakeRunner();
+  r.files.set("/etc/n8n/key", "s3cret\n");
+  r.files.set(OPERATOR_SECRETS_PATH, "smtpPassword: x\n");
+  r.denied.add("/etc");
+  await assertRejects(() => readSecret(r, "/etc/n8n/key"), PermissionDeniedError);
+  await assertRejects(() => readOperatorSecrets(r), PermissionDeniedError);
+});
+
+test("readOperatorSecrets names the line of a YAML error only when the parser does", async () => {
+  const r = new FakeRunner();
+  // An alias with no anchor: the parser names no line.
+  r.files.set(OPERATOR_SECRETS_PATH, "smtpPassword: *pw\n");
+  const err = await assertRejects(() => readOperatorSecrets(r));
+  assertEquals(err.message, `${OPERATOR_SECRETS_PATH}: not valid YAML`);
+  r.files.set(OPERATOR_SECRETS_PATH, "a: 1\nsmtpPassword: [x\n  y: 1\n");
+  assertEquals(
+    (await assertRejects(() => readOperatorSecrets(r))).message,
+    `${OPERATOR_SECRETS_PATH}: not valid YAML at line 2`,
+  );
 });
