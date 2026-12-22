@@ -137,6 +137,8 @@ What it does, in order:
    `restore complete from <name>` and the `kept` lines below, and then the status report.
 
 `--db-only` does steps 1, 2 and 6 only: `/etc/n8n`, `/var/lib/n8n` and qdrant stay as they are.
+So the encryption key stays too: with a backup from a server that had another key (section 5), n8n
+cannot decrypt the credentials in the restored database. Restore such a backup without `--db-only`.
 
 It refuses, before it changes anything, a backup that is incomplete, has a file whose size or
 sha256 differs from the manifest, holds another database than `postgres.database`, or was made by a
