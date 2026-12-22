@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.build.json",
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "rootDir": "."
+  },
+  "include": ["src/ctl/**/*.ts", "src/package-version.ts", "test/ctl/**/*.ts"],
+  "exclude": ["test/ctl/cli-ctl.test.ts"]
+}

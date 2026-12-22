@@ -1,0 +1,11 @@
+# Writes one complete backup folder at boot, so the newest backup is dated at container start.
+[Unit]
+Description=Seed a complete backup (e2e test)
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/e2e-seed-backup
+
+[Install]
+WantedBy=multi-user.target

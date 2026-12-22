@@ -1,0 +1,82 @@
+import { test } from "node:test";
+import { assert, assertEquals, assertRejects } from "./helpers/assert.ts";
+import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
+import { archiveN8nFiles, restoreN8nFilesActions } from "../../src/ctl/modules/n8n-backup.ts";
+import { ctxFor } from "./helpers/helpers.ts";
+
+const F = "/var/backups/n8n/20261220T023000Z_2.49.9";
+const TS = "20261220t023000z";
+const lines = (r: FakeRunner) => r.calls.map((c) => c.line);
+
+function host(): FakeRunner {
+  return new FakeRunner().on(/^tar /).on(/^chmod /).on(/^chown /);
+}
+
+test("archiveN8nFiles writes two root-only archives with relative names, then lists them", async () => {
+  const r = host();
+  assertEquals(await archiveN8nFiles(r, F, true), []);
+  assertEquals(lines(r), [
+    `tar -czf ${F}/etc-n8n.tar.gz -C / etc/n8n`,
+    `chmod 600 ${F}/etc-n8n.tar.gz`,
+    `chown root:root ${F}/etc-n8n.tar.gz`,
+    `tar -tzf ${F}/etc-n8n.tar.gz`,
+    `tar -czf ${F}/var-lib-n8n.tar.gz -C / var/lib/n8n`,
+    `chmod 600 ${F}/var-lib-n8n.tar.gz`,
+    `chown root:root ${F}/var-lib-n8n.tar.gz`,
+    `tar -tzf ${F}/var-lib-n8n.tar.gz`,
+  ]);
+});
+
+test("a file that changed while a running n8n was archived is a warning, not a failure", async () => {
+  const r = host().on(`tar -czf ${F}/var-lib-n8n.tar.gz -C / var/lib/n8n`, {
+    code: 1,
+    stderr: "tar: var/lib/n8n/n8nEventLog.log: file changed as we read it",
+  });
+  assertEquals(await archiveN8nFiles(r, F, true), [
+    "var-lib-n8n.tar.gz: tar: var/lib/n8n/n8nEventLog.log: file changed as we read it",
+  ]);
+});
+
+test("tar exit 1 fails when n8n was stopped, and for /etc/n8n always; exit 2 always", async () => {
+  const stopped = host().on(/^tar -czf .*var-lib/, { code: 1, stderr: "changed" });
+  await assertRejects(() => archiveN8nFiles(stopped, F, false), Error, "exited 1");
+  const etc = host().on(/^tar -czf .*etc-n8n/, { code: 1, stderr: "changed" });
+  await assertRejects(() => archiveN8nFiles(etc, F, true), Error, "exited 1");
+  const broken = host().on(/^tar -czf .*var-lib/, { code: 2, stderr: "No space left" });
+  await assertRejects(() => archiveN8nFiles(broken, F, true), Error, "No space left");
+});
+
+test("restore renames each folder aside, then unpacks its archive", async () => {
+  const r = host();
+  r.dirs.set("/etc/n8n", {});
+  r.dirs.set("/var/lib/n8n", {});
+  const actions = restoreN8nFilesActions(ctxFor(r), F, TS);
+  for (const a of actions) await a.run();
+  assertEquals(lines(r), [
+    `tar -xzpf ${F}/etc-n8n.tar.gz -C /`,
+    `tar -xzpf ${F}/var-lib-n8n.tar.gz -C /`,
+  ]);
+  assert(r.dirs.has(`/etc/n8n.pre-restore-${TS}`));
+  assert(r.dirs.has(`/var/lib/n8n.pre-restore-${TS}`));
+  assertEquals(actions[0].undo, [
+    "rm -rf /etc/n8n",
+    `mv /etc/n8n.pre-restore-${TS} /etc/n8n`,
+  ]);
+});
+
+test("a folder that is missing is not renamed; the archive is still unpacked", async () => {
+  const r = host();
+  const actions = restoreN8nFilesActions(ctxFor(r), F, TS);
+  for (const a of actions) await a.run();
+  assertEquals(lines(r).length, 2);
+  assertEquals(actions[0].undo, ["rm -rf /etc/n8n"]);
+});
+
+test("a failed unpack removes what it wrote and puts the folder back", async () => {
+  const r = host().on(/^tar -xzpf .*etc-n8n/, { code: 2, stderr: "unexpected EOF" });
+  r.files.set("/etc/n8n/n8n.env", "current");
+  const [etc] = restoreN8nFilesActions(ctxFor(r), F, TS);
+  await assertRejects(() => etc.run(), Error, "/etc/n8n is as it was");
+  assertEquals(r.files.get("/etc/n8n/n8n.env"), "current");
+  assert(!r.dirs.has(`/etc/n8n.pre-restore-${TS}`));
+});

@@ -1,0 +1,63 @@
+# Example host config for n8c ctl. Copy to /etc/n8nctl/config.yaml on the server.
+# This file holds no secrets. Secrets are generated on the server at install.
+
+n8n:
+  version: 2.49.9 # exact version; "latest" is rejected
+  domain: n8n.example.com # editor URL, webhook URL and nginx server name
+  port: 5678
+  # Optional; default 127.0.0.1. The address n8n listens on: a literal IPv4 address only
+  # (no host name, IPv6, CIDR or port). Keep 127.0.0.1 with the nginx block below (that
+  # nginx proxies to 127.0.0.1; another address is refused). Without the nginx block, set
+  # the private IP of this server so that your nginx on another host can reach n8n.
+  # 0.0.0.0 (all interfaces) is allowed but install and status print a WARN line.
+  listenAddress: 127.0.0.1
+  memoryHigh: 2G # systemd MemoryHigh for the n8n service
+  memoryMax: 2500M # systemd MemoryMax for the n8n service
+  smtp: # optional; password is read from /etc/n8nctl/secrets.yaml (smtpPassword)
+    host: smtp.example.com
+    port: 587
+    user: mailer@example.com
+    sender: n8n@example.com
+    ssl: false
+
+postgres:
+  database: n8n
+  user: n8n_user
+
+qdrant:
+  version: 1.18.1
+  # sha256 of the release tarball for the SERVER'S architecture; it must match, or install
+  # stops at the qdrant step. x86_64 (qdrant-x86_64-unknown-linux-musl.tar.gz, the static
+  # build that runs on Ubuntu 22.04 and 24.04) is below; n8nctl before 0.4.0 took the gnu
+  # build, whose digest no longer matches.
+  # aarch64 (qdrant-aarch64-unknown-linux-musl.tar.gz) for 1.18.1:
+  #   4220475986fafa389059360955f7998c8e95dfee4ceb13fb820938352d1979be
+  sha256: 4df4cdfa9db20fcb49b470b35d0d001a9c4ec7ac28bfb3df4f24545524271e67
+  httpPort: 6333
+  grpcPort: 6334
+  # Optional: the qdrant Web UI (https://github.com/qdrant/qdrant-web-ui), served by qdrant at
+  # http://127.0.0.1:<httpPort>/dashboard/. version is the qdrant-web-ui release, sha256 the
+  # checksum of its dist-qdrant.zip (the same file for every architecture). 0.2.12 is the
+  # release the official qdrant 1.18.1 image ships. Uncomment to install it.
+  # webUi:
+  #   version: 0.2.12
+  #   sha256: b2a898ce3a4b59e8e074415369e3c37fa8b245d43bb0757154909bdc150bd839
+
+# Optional. With this block, n8c ctl installs nginx on THIS server: it terminates TLS with
+# the certificate below and proxies to n8n on 127.0.0.1. Leave the whole block out when an
+# nginx on another host terminates TLS and proxies to this server (set n8n.listenAddress):
+# then install neither installs nor checks nginx, ports 80/443 or certificate files, and
+# status has no nginx or port 80/443 lines. Removing the block later never removes an nginx
+# that n8c ctl installed; install leaves it as it is.
+nginx:
+  certificate: /etc/ssl/certs/example.cert
+  certificateKey: /etc/ssl/private/example.key
+  clientMaxBodySize: 16m
+
+system:
+  swapSize: 4G # 0 disables the swap step
+
+backup:
+  directory: /var/backups/n8n
+  keep: 7
+  schedule: "*-*-* 02:30:00" # systemd OnCalendar value

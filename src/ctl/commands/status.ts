@@ -1,0 +1,91 @@
+import { type CheckItem, item } from "../core/check.ts";
+import { ALL_INTERFACES, type Config } from "../core/config.ts";
+import type { Runner } from "../core/runner.ts";
+import { backupChecks } from "../modules/backup.ts";
+import { n8nChecks } from "../modules/n8n.ts";
+import { nginxChecks } from "../modules/nginx.ts";
+import { postgresChecks } from "../modules/postgres.ts";
+import { qdrantChecks } from "../modules/qdrant.ts";
+import { portChecks, type PortSpec, resourceChecks } from "../modules/system.ts";
+
+/** Run one group of checks; an unexpected error becomes one failed item for the group. */
+async function group(name: string, checks: () => Promise<CheckItem[]>): Promise<CheckItem[]> {
+  try {
+    return await checks();
+  } catch (e) {
+    return [item(name, false, `cannot check: ${e instanceof Error ? e.message : String(e)}`)];
+  }
+}
+
+/**
+ * Every check of the host, in report order. Read-only. Without the `nginx` block there are
+ * no nginx checks and no checks of ports 80 and 443: an nginx on another host is in front.
+ */
+export async function collectStatus(runner: Runner, cfg: Config, now: Date): Promise<CheckItem[]> {
+  const ports: PortSpec[] = [
+    { port: cfg.n8n.port, label: "n8n", loopbackOnly: true, address: cfg.n8n.listenAddress },
+    { port: cfg.qdrant.httpPort, label: "qdrant http", loopbackOnly: true },
+    { port: cfg.qdrant.grpcPort, label: "qdrant grpc", loopbackOnly: true },
+    { port: 5432, label: "postgres", loopbackOnly: true },
+  ];
+  if (cfg.nginx) {
+    ports.push(
+      { port: 80, label: "http", loopbackOnly: false },
+      { port: 443, label: "https", loopbackOnly: false },
+    );
+  }
+  return [
+    ...await group("n8n", () => n8nChecks(runner, cfg)),
+    ...await group("postgres", () => postgresChecks(runner)),
+    ...await group("qdrant", () => qdrantChecks(runner, cfg)),
+    ...(cfg.nginx ? await group("nginx", () => nginxChecks(runner)) : []),
+    ...await group("ports", () => portChecks(runner, ports)),
+    ...await group("resources", () => resourceChecks(runner, cfg.system.swapSize !== 0)),
+    ...await group("backup", () => backupChecks(runner, cfg, now)),
+  ];
+}
+
+/** What the config allows but an operator should know: printed as WARN, never a failure. */
+export function configWarnings(cfg: Config): string[] {
+  return cfg.n8n.listenAddress === ALL_INTERFACES
+    ? [`n8n listens on all interfaces (n8n.listenAddress is ${ALL_INTERFACES})`]
+    : [];
+}
+
+/**
+ * Right after install the backup timer has never run, so "no backups" is
+ * expected there: install's final report shows it as a warning. Any other
+ * backup problem, and "no backups" in a plain `status`, is a failure.
+ */
+function noBackupYet(c: CheckItem): boolean {
+  return c.name === "newest backup" && c.detail === "no backups";
+}
+
+/**
+ * Print the report. Returns the exit code: 0 when every check passed, else 1.
+ * `afterInstall` is install's final report (see `noBackupYet`).
+ */
+export async function runStatus(
+  runner: Runner,
+  cfg: Config,
+  opts: { json: boolean; now: Date; afterInstall?: boolean },
+  out: (line: string) => void,
+): Promise<number> {
+  const checks = await collectStatus(runner, cfg, opts.now);
+  const warn = (c: CheckItem) => !c.ok && opts.afterInstall === true && noBackupYet(c);
+  const failed = checks.filter((c) => !c.ok && !warn(c)).length;
+  const notes = configWarnings(cfg);
+  const warnings = checks.filter(warn).length + notes.length;
+  if (opts.json) {
+    out(JSON.stringify({ ok: failed === 0, checks, warnings: notes }, null, 2));
+  } else {
+    for (const c of checks) {
+      if (warn(c)) out(`WARN ${c.name.padEnd(26)} no backups yet; the backup timer has not run`);
+      else out(`${c.ok ? "OK  " : "FAIL"} ${c.name.padEnd(26)} ${c.detail}`);
+    }
+    for (const n of notes) out(`WARN ${"n8n listen address".padEnd(26)} ${n}`);
+    const note = warnings > 0 ? `, ${warnings} warning${warnings > 1 ? "s" : ""}` : "";
+    out(failed === 0 ? `all checks passed${note}` : `${failed} of ${checks.length} checks failed`);
+  }
+  return failed === 0 ? 0 : 1;
+}

@@ -1,0 +1,7 @@
+# No-op backup service for the n8c ctl full e2e test; only the timer state is checked.
+[Unit]
+Description=n8c ctl backup (e2e no-op)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/true

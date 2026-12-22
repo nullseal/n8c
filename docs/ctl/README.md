@@ -1,0 +1,254 @@
+# `n8c ctl`: the server n8n runs on
+
+`n8c ctl` installs and operates a self-hosted n8n server on one Ubuntu host: n8n from npm under
+systemd, Postgres, qdrant (optionally with its Web UI), optionally nginx, and nightly backups. It runs
+as root on that host. The rest of n8c manages what lives inside n8n (workflows, prompts, credentials)
+from a laptop or CI; `ctl` manages the host itself. The two do not overlap.
+
+`n8c ctl` is n8nctl 0.5.1, moved into n8c. It keeps n8nctl's steps, checks, files, exit codes and host
+paths. Only the tool's name in its messages changed.
+
+The guides, in the order of work:
+
+- [install.md](install.md): a new server, with nginx on this host or on another one.
+- [backup-restore.md](backup-restore.md): backups, the timer, retention, restore.
+- [upgrade-rollback.md](upgrade-rollback.md): another n8n version, and back.
+- [discover.md](discover.md): a config from an n8n stack that `n8c ctl` did not install.
+- [switch-from-n8nctl.md](switch-from-n8nctl.md): a host that n8nctl 0.5.1 installed.
+
+[example.yaml](example.yaml) is a config with a comment on every key.
+
+## What it does, and what it does not
+
+- `install` sets up a fresh host: swap, Node.js from NodeSource (the major the pinned n8n needs),
+  Postgres from apt, n8n from npm at the exact version of the config, qdrant from its release with a
+  checked sha256, nginx with the n8n server block (only with the `nginx` block), and the backup timer.
+  It generates the database password, the n8n encryption key and the qdrant API key on the host and
+  never overwrites them.
+- `install` is safe to run again. A second run changes nothing. A run after a failure, or after a
+  change of the config, repairs only what differs.
+- **It never takes over software it did not install.** Postgres, n8n, qdrant, nginx, a port in use, a
+  Node.js of another major or an n8n at another version are refused before anything changes. There is
+  no flag to take them over. `discover` reads such a stack and writes a config for a clean install.
+- It does not obtain TLS certificates, manage the firewall, copy backups off the host or move data
+  from a stack it did not install.
+- No secret goes into its output, its command lines, its logs or a file it did not make for that
+  secret.
+
+## Requirements
+
+- Ubuntu 22.04 or 24.04, on x86_64 or aarch64. Anything else is refused.
+- Root (`sudo`).
+- No Node.js on the host: the server binary carries its own runtime, and `install` sets up the
+  Node.js that n8n runs on.
+- Outbound HTTPS to the Ubuntu mirrors, `deb.nodesource.com`, `registry.npmjs.org` and `github.com`
+  (with the file hosts GitHub redirects downloads to). [install.md](install.md) lists the rest.
+
+## The server binary
+
+Build it in a checkout of n8c. The build needs Deno 2 (`deno compile`) on the machine that builds.
+
+```bash
+npm run build:server
+```
+
+It writes `dist-server/n8c-linux-x86_64`, `dist-server/n8c-linux-aarch64` and
+`dist-server/SHA256SUMS`. `npm run build:server -- --arch x86_64` builds one architecture. The build
+reads the ELF header of each binary and fails when its machine does not match its name. The npm
+package does not hold `dist-server/`.
+
+Install the binary for the host's architecture (`uname -m`) as `/usr/local/bin/n8c`, after checking
+its sha256 ([install.md](install.md), section 2):
+
+```bash
+sudo install -m 755 -o root -g root /tmp/n8c-linux-x86_64 /usr/local/bin/n8c
+```
+
+The backup timer runs that path. The binary is the whole of n8c: `n8c --version` and the other n8c
+commands work from it too.
+
+### Why some commands run only from the binary
+
+`install` and `upgrade` manage the host's Node.js: `install` sets it up, `upgrade` may update it
+within its major. n8c from npm runs on Node.js, and a tool must not replace the runtime it runs on.
+So `install`, `restore`, `upgrade` and `rollback` run only from the server binary. On Node.js they
+refuse, with exit 2:
+
+```text
+n8c ctl upgrade runs only from the n8c server binary (/usr/local/bin/n8c), which carries its own runtime; this n8c runs on Node.js (/usr/bin/node), which upgrade may change. --dry-run works here.
+```
+
+`--dry-run` of those four changes nothing, so it runs either way. `status`, `backup` and `discover`
+run either way too.
+
+## Commands
+
+```text
+n8c ctl install [--dry-run] [-y] [--config PATH]
+n8c ctl status [--json] [--config PATH]
+n8c ctl backup [--dry-run] [--config PATH]
+n8c ctl restore BACKUP [--db-only] [--dry-run] [-y] [--config PATH]
+n8c ctl upgrade VERSION [--allow-major] [--dry-run] [-y] [--config PATH]
+n8c ctl rollback [BACKUP] [--dry-run] [-y] [--config PATH]
+n8c ctl discover [--output PATH]
+```
+
+`n8c ctl --help` prints the same list with one line on each option. `ctl` reads its own arguments:
+n8c's options (`-e`, `--allow-shell-env`, `--pipe`, `--debug`) go with n8c's own commands, not with
+`ctl` (exit 2).
+
+| Command | What it does |
+| --- | --- |
+| `install` | Preflight, then every install step not yet done, then the status report |
+| `status` | One line per check: services, versions, ports, memory caps, disk, swap, the newest backup. Changes nothing |
+| `backup` | Writes a backup into `backup.directory`, then deletes the backups beyond `backup.keep` |
+| `restore BACKUP` | Puts back the database, n8n's files and qdrant from a backup. `BACKUP` is a folder name in `backup.directory`, not a path |
+| `upgrade VERSION` | Stops n8n, makes a backup, installs n8n `VERSION` and writes it into the config |
+| `rollback [BACKUP]` | Goes back to the n8n version and the data of a backup, by default the one the last upgrade made |
+| `discover` | Reads the n8n stack on a host that `n8c ctl` did not set up and writes a config for it. Changes nothing |
+
+Options:
+
+| Option | Meaning |
+| --- | --- |
+| `--config PATH` | The host config. Default `/etc/n8nctl/config.yaml`. Not with `discover` |
+| `--output PATH` | `discover` only: write the config to `PATH`, which must not exist. Default: print it |
+| `--dry-run` | Show what the command would change, and change nothing. Takes no lock and writes no log |
+| `-y`, `--yes` | Do not ask before changing the host (`install`, `restore`, `upgrade`, `rollback`) |
+| `--db-only` | `restore` only: put back the database; n8n's files and qdrant stay as they are |
+| `--allow-major` | `upgrade` only: allow another major version of n8n |
+| `--json` | `status` only: print the report as JSON (`ok`, `checks`, `warnings`) |
+| `--version` | Print the version |
+| `-h`, `--help` | Print the usage |
+
+`upgrade` takes an exact version like `2.50.16`; `latest` and ranges are refused.
+
+Without `--yes`, `install`, `restore`, `upgrade` and `rollback` print the dry run as `Plan:` and ask
+`Proceed? [y/N]`. Without a terminal they need `--yes` (exit 2). `backup` never asks, so the timer
+runs it as it is.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success. For `status`: every check passed. For a dry run: the plan was made |
+| 1 | A check or step failed: a failed status check, a preflight refusal, a failed step, a declined question, the lock held by another run, or not root |
+| 2 | A usage, config or unexpected error, printed as one line without a stack trace. Also: no terminal without `--yes`, and the refusal on Node.js |
+
+The backup timer and the guides depend on these codes. n8c's own commands exit 1 on any error;
+`ctl` keeps its three codes.
+
+### Runs that change the host
+
+`install`, `backup`, `restore`, `upgrade` and `rollback` take the host-wide lock
+`/run/n8nctl.lock`. A second run meanwhile stops with
+`another n8c ctl run holds the lock (pid N)`, exit 1. The kernel drops the lock when the run ends, so
+a crashed run leaves no stale lock. A dry run takes no lock.
+
+Each real run writes its log to `/var/log/n8nctl/<time>-<command>.log`, readable by root only: the
+console lines plus every command it ran and its exit code. Never stdin, environment values or file
+contents, which is where secrets travel.
+
+`restore`, `upgrade` and `rollback` go on when the SSH session drops: they ignore the hangup, and
+each program they run has a session of its own. Follow them with `sudo tail -f` on the log the run
+names. Ctrl-C stops them between two steps, never in the middle of one
+([upgrade-rollback.md](upgrade-rollback.md), section 6).
+
+## The config and the secrets
+
+The config is `/etc/n8nctl/config.yaml` (or `--config PATH`). It holds no secrets.
+[example.yaml](example.yaml) has every key, and [install.md](install.md), section 3, says what each
+one allows.
+
+- YAML 1.2. Unknown keys are refused anywhere in the file.
+- A problem prints one line, `config: <key>: <message>`, and exits 2. Messages name keys, never
+  values.
+- A value still `"FILL IN"` (from `discover`) is refused with the key it stands at.
+- `upgrade` and `rollback` change one line of it, `version:` in the `n8n:` block, and nothing else:
+  comments, order and quotes stay.
+
+The only secret you write yourself is the SMTP password, and only with an `n8n.smtp` block. It goes in
+`/etc/n8nctl/secrets.yaml`, root:root 600, as the one line `smtpPassword: '<the password>'`. Every
+other secret is generated on the host by `install`:
+
+| File | What it holds |
+| --- | --- |
+| `/etc/n8n/encryption-key` | n8n's encryption key (root:root 600) |
+| `/etc/n8n/n8n.env` | n8n's settings, with the database password and the SMTP password (root:root 600). systemd hands them to n8n |
+| `/etc/qdrant/api-key`, `/etc/qdrant/qdrant.env` | qdrant's API key (root:root 600) |
+
+A backup holds `/etc/n8n`, so the encryption key and the database password. It holds neither
+`/etc/n8nctl` nor `/etc/qdrant`: keep a copy of the config and `secrets.yaml` off the host.
+
+## Files and paths on a host
+
+The host paths keep n8nctl's names, so that a host n8nctl installed needs no migration. Only the
+binary is n8c's.
+
+| Path | What it is |
+| --- | --- |
+| `/usr/local/bin/n8c` | The server binary |
+| `/etc/n8nctl/config.yaml` | The config |
+| `/etc/n8nctl/secrets.yaml` | The SMTP password (root 600) |
+| `/var/lib/n8nctl/state.json` | What `n8c ctl` installed, the folders it created and the last upgrade (root 600) |
+| `/var/lib/n8nctl/pending/` | Restarts and reloads a run still owes a service, so that the next run does them |
+| `/var/log/n8nctl/` | One log per run that changes the host |
+| `/run/n8nctl.lock` | The host-wide lock; it holds the pid of the run that has it |
+| `/etc/systemd/system/n8nctl-backup.service` | One backup: `ExecStart=/usr/local/bin/n8c ctl backup --config <path>` |
+| `/etc/systemd/system/n8nctl-backup.timer` | Starts the service on `backup.schedule` |
+| `/etc/n8n`, `/var/lib/n8n` | n8n's settings and files; the unit `n8n.service` |
+| `/usr/lib/node_modules/n8n` | The n8n package (`npm install -g`) |
+| `/etc/qdrant`, `/var/lib/qdrant`, `/usr/local/bin/qdrant` | qdrant; the unit `qdrant.service` |
+| `/usr/local/share/qdrant-web-ui/<version>` | The qdrant Web UI, with the `qdrant.webUi` block |
+| `/etc/nginx/sites-available/n8n` | The n8n server block, with the `nginx` block |
+| `/swapfile` | The swap file, unless `system.swapSize` is `0` |
+| `backup.directory` | The backups, root:root 700 |
+
+The files `install` writes keep the line `Managed by n8nctl`. The state file lets `install` tell its
+own work from software it must not take over; a host that n8nctl installed reads the same way
+([switch-from-n8nctl.md](switch-from-n8nctl.md)).
+
+## Known limits
+
+- `N8N_PROXY_HOPS=1` assumes exactly one proxy in front of n8n: the nginx on this host, or yours on
+  another host. Behind a CDN or a load balancer n8n sees the wrong client address. The setting is not
+  configurable.
+- On x86_64, qdrant is its static musl build: the gnu build of 1.18.1 does not start on Ubuntu 22.04.
+  The two builds were not compared for speed.
+- On a kernel without IPv6, nginx listens on IPv4 only, and `install` removes the link of Ubuntu's
+  default site, which would stop nginx from starting there.
+- Swap has not been tested on a real machine: containers refuse `swapon`.
+- Switching the Node.js major is not supported, and `rollback` never changes Node.js.
+- No automatic rollback, and backups stay on the host's own disk.
+- `discover` reads what a running process shows; it does not move data
+  ([discover.md](discover.md), section 6).
+- The server binary is about 125 MB and carries all of n8c, although only `ctl` runs there. On the
+  host, `ctl` runs on Deno's Node.js compatibility layer, while its unit tests run on Node.js; the
+  end-to-end suites run the binary.
+- The npm package carries the `ctl` code too, which is of no use on a laptop.
+- No test runs on a real server. The end-to-end suites run in containers.
+
+## Tests
+
+The unit tests run on Node.js against `FakeRunner`, which keeps files and commands in memory:
+
+```bash
+node --test 'test/ctl/**/*.test.ts'
+```
+
+`npx tsc -p tsconfig.ctl.json` checks `src/ctl` and `test/ctl` with strict types.
+
+The end-to-end suites build the server binary and run it in Docker containers with systemd. They need
+Docker and Deno 2. They run on Ubuntu 24.04; `UBUNTU=22.04` before the command runs the smoke,
+install, backup and upgrade suites on Ubuntu 22.04.
+
+| Command | What it runs |
+| --- | --- |
+| `npm run e2e:ctl` | Smoke test: the binary on a bare Ubuntu. `ARCH=aarch64` runs the aarch64 binary |
+| `npm run e2e:ctl:full` | `status` on a host with real Postgres, nginx, Node.js and qdrant and a stand-in for n8n |
+| `npm run e2e:ctl:install` | A real install with and without the `nginx` block, re-runs, refusals, the qdrant Web UI and `discover`. 10 to 40 minutes |
+| `npm run e2e:ctl:backup` | A real install, then backup, retention and restore |
+| `npm run e2e:ctl:upgrade` | A real install, then upgrade and rollback, a dropped session and Ctrl-C. About 30 minutes |
+| `npm run e2e:ctl:switch` | A host installed by the n8nctl 0.5.1 binary, then `n8c ctl`: one step, then n8nctl's backup restores |
+
+The slow suites need about 4 GB free in the Docker VM: n8n alone is about 3 GB installed.

@@ -20,6 +20,7 @@ import { verifyBeforeApply, refreshedServerFacts } from './engine/verify.ts';
 import { readEnv } from './env.ts';
 import { hash, status as styleStatus, active, dim, info, notice, ok, danger, setStyle } from './style.ts';
 import { setDebug } from './debug.ts';
+import { packageVersion } from './package-version.ts';
 import { maskSecrets } from './mask.ts';
 
 const GROUP_TO_KIND: Record<string, string> = { workflow: 'workflows', prompt: 'prompts', 'prompt-content': 'promptContents', credential: 'credentials' };
@@ -312,10 +313,7 @@ function resolveRoot(cwd: string): string {
   return join(cwd, config.root ?? 'n8c');
 }
 
-function pkgVersion(): string {
-  try { return JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')).version; }
-  catch { return '0.0.0'; }
-}
+const pkgVersion = packageVersion;
 
 export function buildProgram(): Command {
   const program = new Command();
@@ -797,6 +795,19 @@ export function buildProgram(): Command {
       } finally { await store.close(); }
     });
 
+  // --- ctl: the server n8n runs on. Its own parser reads everything after `ctl` (runCli hands
+  // it over before commander parses); this entry is reached only with options before `ctl`. ---
+  program.command('ctl')
+    .description('install and operate the n8n server this runs on, as root (`n8c ctl --help` lists its commands)')
+    .helpOption(false)
+    .allowUnknownOption()
+    .allowExcessArguments()
+    .argument('[args...]')
+    .action(() => {
+      console.error('error: n8c ctl takes no n8c option before it (-e, --allow-shell-env, --pipe, --debug); run n8c ctl ...');
+      process.exitCode = 2;
+    });
+
   // --- mcp: stdio server exposing pull/plan/apply/list/restore as agent tools ---
   program.command('mcp')
     .description('start an MCP (stdio) server exposing pull/plan/apply/list/restore as agent tools')
@@ -826,12 +837,22 @@ function isEntryPoint(): boolean {
   catch { return false; }
 }
 
-if (isEntryPoint()) {
+// Runs the CLI on `argv` (node, script, arguments...). The npm entry (below) and the server
+// binary (src/server.ts) both start here.
+export async function runCli(argv: string[]): Promise<void> {
+  // `n8c ctl ...` is the server tool: it reads its own arguments, with its own exit codes, and
+  // loads none of the rest of n8c.
+  if (argv[2] === 'ctl') {
+    const { runCtl } = await import('./ctl/main.ts');
+    return await runCtl(argv.slice(3)); // ends the process with ctl's exit code
+  }
   const program = buildProgram();
   // --pipe / --debug are global and position-independent: strip them before parsing
   // so they're accepted after any subcommand (the preAction hook reads process.argv).
-  const argv = process.argv.filter((a) => a !== '--pipe' && a !== '--debug');
-  if (argv.slice(2).length === 0) { program.outputHelp(); process.exit(0); } // no command → help
+  const args = argv.filter((a) => a !== '--pipe' && a !== '--debug');
+  if (args.slice(2).length === 0) { program.outputHelp(); process.exit(0); } // no command → help
   // Last line of defence: whatever escaped, no registered secret reaches the terminal.
-  program.parseAsync(argv).catch((e) => { console.error(maskSecrets(String(e?.message ?? e))); process.exit(1); });
+  await program.parseAsync(args).catch((e) => { console.error(maskSecrets(String(e?.message ?? e))); process.exit(1); });
 }
+
+if (isEntryPoint()) await runCli(process.argv);

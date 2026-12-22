@@ -1,0 +1,521 @@
+import { test } from "node:test";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "./helpers/assert.ts";
+import {
+  ConfigError,
+  FILL_IN,
+  isIPAddress,
+  loadConfig,
+  parseConfig,
+  valueProblem,
+} from "../../src/ctl/core/config.ts";
+import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
+import { EXAMPLE_YAML, exampleConfig, exampleYamlWith, noNginxConfig } from "./helpers/helpers.ts";
+import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
+
+function problems(text: string): string[] {
+  return assertThrows(() => parseConfig(text), ConfigError).problems;
+}
+
+test("the example config is valid", () => {
+  const cfg = exampleConfig();
+  assertEquals(cfg.n8n.version, "2.49.9");
+  assertEquals(cfg.qdrant.httpPort, 6333);
+  assertEquals(cfg.system.swapSize, "4G");
+  assertEquals(cfg.backup.keep, 7);
+});
+
+test("defaults are filled in", () => {
+  const text = EXAMPLE_YAML.replace("  port: 5678\n", "").replace("  httpPort: 6333\n", "");
+  const cfg = parseConfig(text);
+  assertEquals(cfg.n8n.port, 5678);
+  assertEquals(cfg.qdrant.httpPort, 6333);
+});
+
+test("smtp is optional and swapSize may be 0", () => {
+  const text = EXAMPLE_YAML
+    .replace(/ {2}smtp:[\s\S]*?ssl: false\n/, "")
+    .replace("swapSize: 4G", "swapSize: 0");
+  const cfg = parseConfig(text);
+  assertEquals(cfg.n8n.smtp, undefined);
+  assertEquals(cfg.system.swapSize, 0);
+});
+
+test("latest is rejected and the message names the key", () => {
+  const p = problems(EXAMPLE_YAML.replace("version: 2.49.9", "version: latest"));
+  assertEquals(p, ["n8n.version: must be an exact version like 2.49.9"]);
+});
+
+test("an unknown key is rejected and named", () => {
+  const p = problems(EXAMPLE_YAML.replace("  keep: 7", "  keep: 7\n  keeep: 9"));
+  assertEquals(p.length, 1);
+  assert(p[0].startsWith("backup:"));
+  assert(p[0].includes("keeep"));
+});
+
+test("a missing section is reported", () => {
+  const p = problems("n8n:\n  version: 2.49.9\n");
+  assert(p.some((line) => line.startsWith("postgres:")));
+});
+
+test("a YAML syntax error never repeats the file content", () => {
+  const p = problems("n8n: [unclosed\nsmtpPassword: hunter2\n");
+  assertEquals(p.length, 1);
+  assert(p[0].startsWith("not valid YAML"));
+  assert(!p.join(" ").includes("hunter2"));
+});
+
+test("loadConfig reads through the runner and reports a missing file", async () => {
+  const r = new FakeRunner();
+  r.files.set("/etc/n8nctl/config.yaml", EXAMPLE_YAML);
+  assertEquals((await loadConfig(r, "/etc/n8nctl/config.yaml")).postgres.database, "n8n");
+  const err = await assertRejects(() => loadConfig(r, "/nope.yaml"), ConfigError);
+  assertEquals(err.problems, ["config file not found: /nope.yaml"]);
+});
+
+test("zero sizes are rejected", () => {
+  for (
+    const [from, to, key] of [
+      ["memoryMax: 2500M", "memoryMax: 0M", "n8n.memoryMax"],
+      ["memoryHigh: 2G", "memoryHigh: 0G", "n8n.memoryHigh"],
+      ["memoryHigh: 2G", "memoryHigh: 02G", "n8n.memoryHigh"],
+      ["swapSize: 4G", "swapSize: 0G", "system.swapSize"],
+      ["clientMaxBodySize: 16m", "clientMaxBodySize: 0m", "nginx.clientMaxBodySize"],
+    ]
+  ) {
+    const p = problems(EXAMPLE_YAML.replace(from, to));
+    assertEquals(p.length, 1, to);
+    assert(p[0].startsWith(`${key}:`), p[0]);
+  }
+});
+
+test("smtp values and the schedule cannot carry a newline; messages hide the value", () => {
+  const cases: [string, string, string][] = [
+    ["host: smtp.example.com", 'host: "smtp.example.com\\nN8N_X=leakvalue"', "n8n.smtp.host"],
+    ["host: smtp.example.com", 'host: "smtp example leakvalue"', "n8n.smtp.host"],
+    ["user: mailer@example.com", 'user: "a\\tleakvalue"', "n8n.smtp.user"],
+    ["sender: n8n@example.com", 'sender: "a\\rleakvalue"', "n8n.smtp.sender"],
+    [
+      'schedule: "*-*-* 02:30:00"',
+      'schedule: "daily\\nExecStart=/bin/leakvalue"',
+      "backup.schedule",
+    ],
+  ];
+  for (const [from, to, key] of cases) {
+    const p = problems(EXAMPLE_YAML.replace(from, to));
+    assertEquals(p.length, 1, to);
+    assert(p[0].startsWith(`${key}:`), p[0]);
+    assert(!p[0].includes("leakvalue"), p[0]);
+  }
+  assertEquals(
+    parseConfig(EXAMPLE_YAML.replace('schedule: "*-*-* 02:30:00"', 'schedule: "Mon *-*-* 02:30"'))
+      .backup.schedule,
+    "Mon *-*-* 02:30",
+  );
+});
+
+test("loadConfig reports an unreadable file as a config error", async () => {
+  const r = new FakeRunner();
+  r.readFile = () => Promise.reject(new PermissionDeniedError("permission denied"));
+  const err = await assertRejects(() => loadConfig(r, "/etc/n8nctl/config.yaml"), ConfigError);
+  assertEquals(err.problems, ["config file not readable: /etc/n8nctl/config.yaml"]);
+});
+
+test("paths and the domain only allow characters that are safe in nginx", () => {
+  const cases: [string, string, string, string][] = [
+    [
+      "certificate: /etc/ssl/certs/example.cert",
+      "certificate: /x;}{",
+      "nginx.certificate",
+      "/x;}{",
+    ],
+    [
+      "certificateKey: /etc/ssl/private/example.key",
+      'certificateKey: "/etc/ssl/my key"',
+      "nginx.certificateKey",
+      "my key",
+    ],
+    [
+      "directory: /var/backups/n8n",
+      "directory: /var/backups/n8n;rm",
+      "backup.directory",
+      "n8n;rm",
+    ],
+    ["domain: n8n.example.com", "domain: ..-", "n8n.domain", "..-"],
+    ["domain: n8n.example.com", "domain: -a.example.com", "n8n.domain", "-a.example"],
+    ["domain: n8n.example.com", "domain: localhost", "n8n.domain", "localhost"],
+  ];
+  for (const [from, to, key, bad] of cases) {
+    const p = problems(EXAMPLE_YAML.replace(from, to));
+    assertEquals(p.length, 1, to);
+    assert(p[0].startsWith(`${key}:`), p[0]);
+    assert(!p[0].includes(bad), p[0]);
+  }
+  const ok = parseConfig(
+    EXAMPLE_YAML.replace("domain: n8n.example.com", "domain: n8n.example.org")
+      .replace(
+        "certificate: /etc/ssl/certs/example.cert",
+        "certificate: /etc/ssl/certs/example.org.cert",
+      ),
+  );
+  assertEquals(ok.n8n.domain, "n8n.example.org");
+  assertEquals(ok.nginx!.certificate, "/etc/ssl/certs/example.org.cert");
+});
+
+test("the domain refuses an IP address, so install and status refuse domain 0.0.0.0", () => {
+  for (const address of ["0.0.0.0", "172.31.0.5", "127.1", "999.1.1.1"]) {
+    assertEquals(
+      problems(EXAMPLE_YAML.replace("domain: n8n.example.com", `domain: "${address}"`)),
+      ["n8n.domain: must be a host name, not an IP address"],
+      address,
+    );
+  }
+  assertEquals(valueProblem(["n8n", "domain"], "[::1]"), "must be a host name");
+  assertEquals(valueProblem(["n8n", "domain"], "n8n.172-31-0-5.example.org"), null);
+  assertEquals(valueProblem(["n8n", "domain"], "1.example.org"), null);
+});
+
+test("isIPAddress tells IPv4 and IPv6 literals from host names", () => {
+  for (const a of ["0.0.0.0", "172.31.0.5", "127.1", "::", "[::]", "::1", "[2001:db8::5]"]) {
+    assert(isIPAddress(a), a);
+  }
+  for (const h of ["n8n.example.org", "localhost", "", "1.example.org", "n8n.example.org:5678"]) {
+    assert(!isIPAddress(h), h);
+  }
+});
+
+test("postgres user and database refuse system and pg_hba keyword names", () => {
+  const reserved = [
+    "postgres",
+    "template0",
+    "template1",
+    "pg_monitor",
+    "pg_x",
+    "all",
+    "replication",
+    "sameuser",
+    "samerole",
+    "samegroup",
+  ];
+  for (const key of ["user", "database"] as const) {
+    const from = key === "user" ? "user: n8n_user" : "database: n8n";
+    for (const name of reserved) {
+      const p = problems(EXAMPLE_YAML.replace(from, `${key}: ${name}`));
+      assertEquals(p.length, 1, `${key}: ${name}`);
+      assert(p[0].startsWith(`postgres.${key}:`), p[0]);
+      assert(p[0].includes("reserved"), p[0]);
+    }
+  }
+  const ok = parseConfig(EXAMPLE_YAML.replace("database: n8n", "database: n8n_pg"));
+  assertEquals(ok.postgres.database, "n8n_pg");
+});
+
+test("backup.directory must be a dedicated folder, not a system one", () => {
+  const bad = [
+    "/",
+    "/var",
+    "/var/backups",
+    "/home",
+    "/root",
+    "/tmp",
+    "/etc/n8n-backups",
+    "/usr/local/backups",
+    "/var/backups/",
+    "/var/backups/../..",
+    "/var/backups/./n8n",
+    "/var//backups",
+    "/boot/n8n",
+    "/proc/n8n",
+    "/sys/x",
+    "/dev/x",
+    "/run/x",
+    "/bin/x",
+    "/sbin/x",
+    "/lib/x",
+    "/var/lib",
+    "/var/log",
+    "/home/ubuntu",
+    "/var/lib/n8n",
+    "/var/lib/postgresql",
+    "/var/lib/qdrant",
+    "/var/lib/n8nctl",
+    "/var/log/n8nctl",
+  ];
+  for (const dir of bad) {
+    const p = problems(EXAMPLE_YAML.replace("directory: /var/backups/n8n", `directory: "${dir}"`));
+    assertEquals(p.length, 1, dir);
+    assert(p[0].startsWith("backup.directory:"), p[0]);
+  }
+  for (
+    const dir of ["/var/backups/n8n", "/srv/backups", "/data/n8n/backups", "/home/n8n-backups/x"]
+  ) {
+    assertEquals(
+      parseConfig(EXAMPLE_YAML.replace("directory: /var/backups/n8n", `directory: ${dir}`))
+        .backup.directory,
+      dir,
+    );
+  }
+});
+
+test("the example config carries the real qdrant digest for x86_64 and names aarch64's", () => {
+  // sha256 of qdrant-x86_64-unknown-linux-musl.tar.gz and -aarch64-unknown-linux-musl, v1.18.1.
+  assertEquals(exampleConfig().qdrant.version, "1.18.1");
+  assertEquals(
+    exampleConfig().qdrant.sha256,
+    "4df4cdfa9db20fcb49b470b35d0d001a9c4ec7ac28bfb3df4f24545524271e67",
+  );
+  assert(EXAMPLE_YAML.includes("4220475986fafa389059360955f7998c8e95dfee4ceb13fb820938352d1979be"));
+});
+
+test("n8n.listenAddress defaults to 127.0.0.1 and takes a literal IPv4 address", () => {
+  assertEquals(exampleConfig().n8n.listenAddress, "127.0.0.1");
+  const without = parseConfig(exampleYamlWith((raw) => delete raw.n8n.listenAddress));
+  assertEquals(without.n8n.listenAddress, "127.0.0.1");
+  for (const a of ["10.0.0.20", "172.31.0.10", "192.168.255.254", "0.0.0.0", "255.255.255.255"]) {
+    assertEquals(noNginxConfig(a).n8n.listenAddress, a);
+  }
+});
+
+test("n8n.listenAddress refuses anything but a literal IPv4 address, without echoing it", () => {
+  const bad: unknown[] = [
+    "localhost",
+    "n8n.example.com",
+    "::1",
+    "[::1]",
+    "::",
+    "fd00::20",
+    "10.0.0.0/24",
+    "10.0.0.20:5678",
+    " 10.0.0.20",
+    "10.0.0.20 ",
+    "10.0.0. 20",
+    "10.0.0.20\n",
+    "256.0.0.1",
+    "10.0.0.300",
+    "10.0.0",
+    "10.0.0.1.2",
+    "010.0.0.1",
+    "10.0.0.-1",
+    "0x0a.0.0.1",
+    "",
+    10,
+    "*",
+  ];
+  for (const value of bad) {
+    const p = problems(exampleYamlWith((raw) => {
+      delete raw.nginx;
+      raw.n8n.listenAddress = value;
+    }));
+    assertEquals(p.length, 1, String(value));
+    assert(p[0].startsWith("n8n.listenAddress: "), p[0]);
+    if (typeof value === "string" && value.trim().length > 2) {
+      assert(!p[0].includes(value.trim()), p[0]);
+    }
+  }
+});
+
+test("the nginx block is optional", () => {
+  const cfg = noNginxConfig();
+  assertEquals(cfg.nginx, undefined);
+  assertEquals(cfg.n8n.listenAddress, "10.0.0.20");
+  // Without nginx, the default listen address is fine too.
+  const plain = parseConfig(exampleYamlWith((raw) => delete raw.nginx));
+  assertEquals(plain.nginx, undefined);
+  assertEquals(plain.n8n.listenAddress, "127.0.0.1");
+  // A present block still needs its certificate keys.
+  const p = problems(exampleYamlWith((raw) => delete raw.nginx.certificate));
+  assertEquals(p.length, 1);
+  assert(p[0].startsWith("nginx.certificate:"), p[0]);
+});
+
+test("nginx on this host needs n8n on 127.0.0.1: another listenAddress is refused", () => {
+  for (const a of ["10.0.0.20", "0.0.0.0"]) {
+    const p = problems(exampleYamlWith((raw) => raw.n8n.listenAddress = a));
+    assertEquals(p, [
+      "n8n.listenAddress: must be 127.0.0.1 when the nginx block is set (the nginx on this " +
+      "host proxies to n8n on 127.0.0.1); remove the nginx block when an nginx on another " +
+      "host proxies to n8n",
+    ]);
+  }
+  const ok = parseConfig(exampleYamlWith((raw) => raw.n8n.listenAddress = "127.0.0.1"));
+  assertEquals(ok.nginx?.clientMaxBodySize, "16m");
+});
+
+const WEB_UI_SUM = "b2a898ce3a4b59e8e074415369e3c37fa8b245d43bb0757154909bdc150bd839";
+
+test("qdrant.webUi is optional: without it the config parses as in 0.2.1", () => {
+  assertEquals(exampleConfig().qdrant.webUi, undefined);
+  assertEquals(Object.keys(exampleConfig().qdrant).sort(), [
+    "grpcPort",
+    "httpPort",
+    "sha256",
+    "version",
+  ]);
+});
+
+test("qdrant.webUi takes an exact version and a sha256", () => {
+  const cfg = parseConfig(exampleYamlWith((raw) => {
+    raw.qdrant.webUi = { version: "0.2.12", sha256: WEB_UI_SUM };
+  }));
+  assertEquals(cfg.qdrant.webUi, { version: "0.2.12", sha256: WEB_UI_SUM });
+});
+
+test("qdrant.webUi refuses loose versions, bad digests, missing and unknown keys", () => {
+  const with_ = (webUi: unknown) =>
+    problems(exampleYamlWith((raw) => {
+      raw.qdrant.webUi = webUi;
+    }));
+  assertEquals(with_({ version: "latest", sha256: WEB_UI_SUM }), [
+    "qdrant.webUi.version: must be an exact version like 2.49.9",
+  ]);
+  assertEquals(with_({ version: "v0.2.12", sha256: WEB_UI_SUM }), [
+    "qdrant.webUi.version: must be an exact version like 2.49.9",
+  ]);
+  assertEquals(with_({ version: "0.2.12", sha256: WEB_UI_SUM.toUpperCase() }), [
+    "qdrant.webUi.sha256: must be 64 hex characters",
+  ]);
+  assertEquals(with_({ version: "0.2.12" }).map((p) => p.split(":")[0]), ["qdrant.webUi.sha256"]);
+  const unknown = with_({ version: "0.2.12", sha256: WEB_UI_SUM, path: "/opt/ui" });
+  assertEquals(unknown.length, 1);
+  assert(unknown[0].startsWith("qdrant.webUi:") && unknown[0].includes("path"));
+  assertEquals(with_(true).map((p) => p.split(":")[0]), ["qdrant.webUi"]);
+});
+
+test("the example config carries the web ui block commented out, with the real digest", () => {
+  assertStringIncludes(EXAMPLE_YAML, "  # webUi:\n");
+  assertStringIncludes(EXAMPLE_YAML, "  #   version: 0.2.12\n");
+  assertStringIncludes(EXAMPLE_YAML, `  #   sha256: ${WEB_UI_SUM}\n`);
+  const uncommented = EXAMPLE_YAML.replace("  # webUi:\n", "  webUi:\n")
+    .replace("  #   version: 0.2.12\n", "    version: 0.2.12\n")
+    .replace(`  #   sha256: ${WEB_UI_SUM}\n`, `    sha256: ${WEB_UI_SUM}\n`);
+  assertEquals(parseConfig(uncommented).qdrant.webUi, { version: "0.2.12", sha256: WEB_UI_SUM });
+});
+
+test("a FILL IN value is named as still open, whatever the key's type", () => {
+  const text = exampleYamlWith((raw) => {
+    raw.n8n.domain = FILL_IN;
+    raw.qdrant.httpPort = FILL_IN;
+    raw.nginx.certificate = FILL_IN;
+  });
+  assertEquals(problems(text), [
+    "n8n.domain: still FILL IN; put the value in (the comment above it says what)",
+    "qdrant.httpPort: still FILL IN; put the value in (the comment above it says what)",
+    "nginx.certificate: still FILL IN; put the value in (the comment above it says what)",
+  ]);
+});
+
+test("valueProblem checks one value against the schema at its path", () => {
+  assertEquals(valueProblem(["n8n", "domain"], "n8n.example.com"), null);
+  assertEquals(valueProblem(["n8n", "domain"], "localhost"), "must be a host name");
+  assertEquals(valueProblem(["n8n", "port"], 5678), null);
+  assertEquals(valueProblem(["n8n", "port"], 70000) !== null, true);
+  assertEquals(
+    valueProblem(["n8n", "listenAddress"], "::"),
+    valueProblem(["n8n", "listenAddress"], "x"),
+  );
+  assertEquals(valueProblem(["n8n", "smtp", "sender"], "n8n@example.com"), null);
+  assertEquals(
+    valueProblem(["n8n", "smtp", "sender"], "n8n <n8n@example.com>"),
+    "must have no spaces or control characters",
+  );
+  assertStringIncludes(
+    valueProblem(["postgres", "user"], "postgres") ?? "",
+    "is reserved by Postgres",
+  );
+  assertEquals(valueProblem(["nginx", "clientMaxBodySize"], "50m"), null);
+  assertEquals(valueProblem(["system", "swapSize"], 0), null);
+  assertEquals(valueProblem(["system", "swapSize"], "4G"), null);
+  assertEquals(valueProblem(["backup", "directory"], "/var/backups/n8n"), null);
+  assertEquals(valueProblem(["backup", "directory"], "/var/backups") !== null, true);
+  assertThrows(() => valueProblem(["n8n", "nope"], 1), Error, "no config key n8n.nope");
+});
+
+test("a merge key merges the anchored map, as n8nctl read it; the block's own keys win", () => {
+  const sum = "4df4cdfa9db20fcb49b470b35d0d001a9c4ec7ac28bfb3df4f24545524271e67";
+  const written = EXAMPLE_YAML.replace("  # webUi:\n", "  webUi:\n")
+    .replace("  #   version: 0.2.12\n", "    version: 0.2.12\n")
+    .replace(`  #   sha256: ${WEB_UI_SUM}\n`, `    sha256: ${WEB_UI_SUM}\n`);
+  const merged = written
+    .replace(
+      "  memoryHigh: 2G # systemd MemoryHigh for the n8n service\n" +
+        "  memoryMax: 2500M # systemd MemoryMax for the n8n service\n",
+      "  <<: [{ memoryHigh: 2G }, { memoryHigh: 1G, memoryMax: 2500M }]\n",
+    )
+    .replace(
+      /^qdrant:\n[\s\S]*?\n\n/m,
+      [
+        "qdrant:",
+        "  <<: &release",
+        "    version: 1.18.1",
+        `    sha256: ${sum}`,
+        "  httpPort: 6333",
+        "  grpcPort: 6334",
+        "  webUi:",
+        "    <<: *release",
+        "    version: 0.2.12",
+        `    sha256: ${WEB_UI_SUM}`,
+        "",
+        "",
+      ].join("\n"),
+    );
+  assert(!merged.includes("memoryHigh: 2G #") && merged.includes("<<: *release"), merged);
+  const cfg = parseConfig(merged);
+  assertEquals(cfg, parseConfig(written));
+  assertEquals(cfg.n8n.memoryHigh, "2G");
+  assertEquals(cfg.qdrant.webUi, { version: "0.2.12", sha256: WEB_UI_SUM });
+
+  // A quoted "<<" is a plain key, which the schema refuses; nothing merges.
+  assertEquals(problems(merged.replace("  <<: [{", "  '<<': [{")), [
+    "n8n.memoryHigh: Required",
+    "n8n.memoryMax: Required",
+    "n8n: Unrecognized key(s) in object: '<<'",
+  ]);
+});
+
+test("a merge of something else than a map, or an alias of no anchor, is not valid YAML", () => {
+  assertEquals(problems(EXAMPLE_YAML.replace("  port: 5678\n", "  <<: leakvalue\n")), [
+    "not valid YAML",
+  ]);
+  assertEquals(problems(EXAMPLE_YAML.replace("port: 5678", "port: *leakvalue")), [
+    "not valid YAML",
+  ]);
+});
+
+test("a file that is not a mapping is refused at (root)", () => {
+  assertEquals(problems(""), ["(root): Expected object, received null"]);
+  assertEquals(problems("- n8n\n"), ["(root): Expected object, received array"]);
+});
+
+test("isIPAddress is false for what a URL refuses as an address", () => {
+  for (const h of [":::", "[1:2]", "999999999999", "1..2"]) assert(!isIPAddress(h), h);
+});
+
+test("valueProblem refuses a path that goes on past a value", () => {
+  assertThrows(
+    () => valueProblem(["n8n", "version", "major"], 2),
+    Error,
+    "no config key n8n.version.major",
+  );
+});
+
+test("an alias of an anchor around it is a config error, not a crash", () => {
+  assertEquals(problems(EXAMPLE_YAML.replace("n8n:\n", "n8n: &self\n").replace(
+    "  port: 5678",
+    "  again: *self\n  port: 5678",
+  )), ["n8n: Unrecognized key(s) in object: 'again'"]);
+  // The smtp block is the n8n block itself: its keys are checked once, as smtp's.
+  const smtpIsN8n = problems(
+    EXAMPLE_YAML.replace("n8n:\n", "n8n: &self\n").replace(/  smtp:.*\n(    .*\n)+/, "  smtp: *self\n"),
+  );
+  assertEquals(smtpIsN8n.includes("n8n.smtp.host: Required"), true, smtpIsN8n.join("\n"));
+  // A FILL IN beside the cycle is still found and named.
+  assertEquals(problems(
+    EXAMPLE_YAML.replace("n8n:\n", "n8n: &self\n").replace("  port: 5678", "  again: *self\n  port: 5678")
+      .replace("domain: n8n.example.com", 'domain: "FILL IN"'),
+  ), ["n8n.domain: still FILL IN; put the value in (the comment above it says what)"]);
+});

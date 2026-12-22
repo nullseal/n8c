@@ -1,0 +1,13 @@
+# STAND-IN n8n unit for the n8c ctl full e2e test. Runs a tiny node server, NOT real n8n.
+[Unit]
+Description=n8n STAND-IN for the n8c ctl e2e test (not real n8n)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/node /opt/n8n-standin/server.js
+Restart=on-failure
+MemoryHigh=2G
+MemoryMax=2500M
+
+[Install]
+WantedBy=multi-user.target
