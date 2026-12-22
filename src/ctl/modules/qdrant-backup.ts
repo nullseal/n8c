@@ -178,6 +178,11 @@ export function restoreQdrantActions(
     keepStorage,
     {
       name: "qdrant: load qdrant.snapshot",
+      // A pattern, so that a unit that is not there is no error.
+      undoIfKilled: [
+        `systemctl stop '${RESTORE_UNIT}*'; systemctl reset-failed '${RESTORE_UNIT}*'`,
+        `rm -f ${copy}`,
+      ],
       async run() {
         await runChecked(runner, "cp", [file, copy], { timeoutMs: LONG_TIMEOUT_MS });
         try {

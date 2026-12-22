@@ -10,6 +10,11 @@ export interface Action {
   run(): Promise<void>;
   undo?: string[];
   /**
+   * More undo lines, after `undo`, for a run that was killed: what the action's own clean-up, or a
+   * later action, would have seen to. Only the record of an unfinished run has them.
+   */
+  undoIfKilled?: string[];
+  /**
    * What a `run` that throws may leave changed: true from the start for an action that never puts
    * its change back (a service start), or set by a `run` whose own clean-up failed. The action's
    * `undo` then belongs to the report, although the action did not finish.

@@ -4,6 +4,14 @@ import { readDbPassword } from "../core/db-password.ts";
 import { sha256File } from "../core/disk.ts";
 import { runChecked } from "../core/exec.ts";
 import { runSteps } from "../core/step.ts";
+import {
+  HELD,
+  hasUnfinished,
+  holdN8n,
+  RELEASE_LINE,
+  releaseN8n,
+  type Unfinished,
+} from "../core/unfinished.ts";
 import { compareVersions, parseVersion } from "../core/version.ts";
 import {
   BACKUP_FILES,
@@ -30,7 +38,8 @@ import { isRoot, spaceProblems } from "./backup.ts";
 import { runStatus } from "./status.ts";
 
 const POSTGRES_DATA = "/var/lib/postgresql";
-const N8N_FOLDERS = ["/etc/n8n", "/var/lib/n8n"];
+/** The folders a restore renames aside. */
+const ASIDE_FOLDERS = ["/etc/n8n", "/var/lib/n8n", QDRANT_STORAGE];
 
 /** The run's UTC time in lowercase, for names: 20261220t023000z. */
 export function restoreStamp(now: Date): string {
@@ -186,7 +195,7 @@ async function leftovers(ctx: InstallContext): Promise<string[]> {
   for (const n of res.stdout.split("\n").map((l) => l.trim()).filter((l) => l !== "")) {
     out.push(`an earlier restore kept the database ${n}`);
   }
-  for (const path of [...N8N_FOLDERS, QDRANT_STORAGE]) {
+  for (const path of ASIDE_FOLDERS) {
     const parent = path.slice(0, path.lastIndexOf("/"));
     const base = path.slice(parent.length + 1);
     for (const n of await runner.listDir(parent)) {
@@ -207,6 +216,39 @@ export function stopN8nAction(ctx: InstallContext): Action {
   };
 }
 
+/**
+ * Stops n8n and keeps it from starting until `startN8nAction` runs or the host is put back: for a
+ * restore or rollback, whose actions between the two are `rest`.
+ */
+export function stopAndHoldN8nAction(
+  ctx: InstallContext,
+  run: { command: Unfinished["command"]; backup: string; ts: string; dbOnly: boolean },
+  rest: Action[],
+): Action {
+  const stop = stopN8nAction(ctx);
+  const undo = [RELEASE_LINE, ...stop.undo!];
+  return {
+    ...stop,
+    undo,
+    async run() {
+      await stop.run();
+      await holdN8n(ctx.runner, {
+        command: run.command,
+        backup: run.backup,
+        startedAt: ctx.now().toISOString(),
+        kept: [
+          `the database ${preRestoreName(ctx.cfg.postgres.database, run.ts)}`,
+          ...(run.dbOnly ? [] : ASIDE_FOLDERS.map((path) => `${path}.pre-restore-${run.ts}`)),
+        ],
+        undo: [
+          ...[...rest].reverse().flatMap((a) => [...a.undo ?? [], ...a.undoIfKilled ?? []]),
+          ...undo,
+        ],
+      });
+    },
+  };
+}
+
 /** Starts n8n and waits until it answers (see waitForN8n for the outcomes). */
 export function startN8nAction(ctx: InstallContext, readyTimeoutMs: number): Action {
   return {
@@ -215,6 +257,7 @@ export function startN8nAction(ctx: InstallContext, readyTimeoutMs: number): Act
     undo: ["systemctl stop n8n"],
     leftChanged: true,
     async run() {
+      await releaseN8n(ctx.runner);
       await runChecked(ctx.runner, "systemctl", ["start", "n8n"]);
       await waitForN8n(ctx, { readyTimeoutMs, readyIntervalMs: 5000 });
     },
@@ -236,6 +279,9 @@ export function restoreDataActions(
   const database = restoreDatabaseAction(ctx, `${folder}/db.dump`, ts);
   const actions: Action[] = [database];
   if (!opts.dbOnly) {
+    // Whether a killed run changed the password is not known; setting it to the env file's is right
+    // either way.
+    database.undoIfKilled = [rolePasswordLine(cfg)];
     actions.push(...restoreN8nFilesActions(ctx, folder, ts));
     actions.push(
       ...restoreQdrantActions(ctx, `${folder}/qdrant.snapshot`, manifest.qdrantCollections, ts),
@@ -270,7 +316,7 @@ export async function keptLines(
     `kept  the old database as ${db}: remove with: runuser -u postgres -- psql -c "DROP DATABASE ${db}"`,
   ];
   if (!dbOnly) {
-    for (const path of [...N8N_FOLDERS, QDRANT_STORAGE]) {
+    for (const path of ASIDE_FOLDERS) {
       const aside = `${path}.pre-restore-${ts}`;
       if (await ctx.runner.exists(aside)) out.push(`kept  ${aside}: remove with: rm -rf ${aside}`);
     }
@@ -293,6 +339,15 @@ export async function reportRestoreFailure(
   log.error(`${what} failed at "${e.action}": ${e.detail}`);
   const { partly } = e;
   if (changed.every((a) => a.name === N8N_STOP) && !partly && e.action !== N8N_START) {
+    try {
+      await releaseN8n(runner);
+    } catch (e) {
+      log.error(
+        `nothing was changed, but n8n is still kept from starting (${(e as Error).message}): run ` +
+          `${RELEASE_LINE}, then systemctl start n8n`,
+      );
+      return;
+    }
     const start = await runner.run("systemctl", ["start", "n8n"]);
     log.error(
       start.code === 0
@@ -305,6 +360,7 @@ export async function reportRestoreFailure(
   for (const a of changed) log.error(`  ${a.name}`);
   if (partly) log.error(`  ${partly.name} (part of it)`);
   const undo = [...changed, ...(partly ? [partly] : [])].reverse().flatMap((a) => a.undo ?? []);
+  if (await hasUnfinished(runner)) log.error(HELD);
   if (undo.length > 0) {
     log.error("to put the host back as it was, run as root, in this order:");
     for (const l of undo) log.error(`  ${l}`);
@@ -315,7 +371,8 @@ export async function reportRestoreFailure(
  * `n8c ctl restore BACKUP`: preflight, then stop n8n, restore the database (and without
  * `--db-only` the n8n folders, qdrant and the role password of the restored env file), start
  * n8n and wait for it, and print the status report. Nothing is deleted: what is replaced is kept
- * under a `pre_restore` name. On a failure it prints what changed and how to put it back.
+ * under a `pre_restore` name. On a failure it prints what changed and how to put it back; n8n then
+ * cannot start, and no other run changes the host, until that is done (`unfinished.ts`).
  */
 export async function runRestore(
   ctx: InstallContext,
@@ -335,9 +392,11 @@ export async function runRestore(
   const folder = `${cfg.backup.directory}/${name}`;
   const ts = restoreStamp(ctx.now());
 
+  const data = restoreDataActions(ctx, folder, manifest, ts, opts);
+  const run = { command: "restore", backup: name, ts, dbOnly: opts.dbOnly } as const;
   const actions: Action[] = [
-    stopN8nAction(ctx),
-    ...restoreDataActions(ctx, folder, manifest, ts, opts),
+    stopAndHoldN8nAction(ctx, run, data),
+    ...data,
     startN8nAction(ctx, opts.n8nReadyTimeoutMs ?? 15 * 60_000),
   ];
 

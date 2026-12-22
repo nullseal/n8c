@@ -1,6 +1,7 @@
 import { type CheckItem, item } from "../core/check.ts";
 import { ALL_INTERFACES, type Config } from "../core/config.ts";
 import type { Runner } from "../core/runner.ts";
+import { hasUnfinished } from "../core/unfinished.ts";
 import { backupChecks } from "../modules/backup.ts";
 import { n8nChecks } from "../modules/n8n.ts";
 import { nginxChecks } from "../modules/nginx.ts";
@@ -35,6 +36,15 @@ export async function collectStatus(runner: Runner, cfg: Config, now: Date): Pro
     );
   }
   return [
+    // Only when there is one, so the report of a normal host stays as it is.
+    ...await group("unfinished restore", async () =>
+      await hasUnfinished(runner)
+        ? [item(
+          "unfinished restore",
+          false,
+          "n8n is kept from starting; `sudo n8c ctl install --dry-run` says what to do",
+        )]
+        : []),
     ...await group("n8n", () => n8nChecks(runner, cfg)),
     ...await group("postgres", () => postgresChecks(runner)),
     ...await group("qdrant", () => qdrantChecks(runner, cfg)),
