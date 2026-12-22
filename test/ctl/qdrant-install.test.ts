@@ -312,6 +312,28 @@ test("folders: created with owners and modes; wrong mode is needed again", async
   assert(res.state === "needed" && res.reason.includes("/var/lib/qdrant/storage"));
 });
 
+test("folders: a link in qdrant's own folder is not followed, and a right one is left alone", async () => {
+  const r = new QdrantHost();
+  const made: [string, boolean | undefined][] = [];
+  const mkdir = r.mkdir.bind(r);
+  r.mkdir = (path, opts) => {
+    made.push([path, opts?.noFollow]);
+    return mkdir(path, opts);
+  };
+  const s = step(stepsFor(r), "qdrant folders");
+  await s.apply();
+  assertEquals(made, [
+    ["/etc/qdrant", undefined],
+    ["/var/lib/qdrant", undefined],
+    ["/var/lib/qdrant/storage", true],
+    ["/var/lib/qdrant/snapshots", true],
+  ]);
+  made.length = 0;
+  r.dirs.set("/var/lib/qdrant/snapshots", { mode: 0o755, owner: "root:root" });
+  await s.apply();
+  assertEquals(made, [["/var/lib/qdrant/snapshots", true]]);
+});
+
 test("API key: generated once, root:qdrant 640, never overwritten", async () => {
   const r = new QdrantHost();
   r.dirs.set("/etc/qdrant", { mode: 0o750, owner: "root:qdrant" });

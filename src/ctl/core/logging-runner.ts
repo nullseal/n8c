@@ -4,6 +4,7 @@ import type {
   FileOptions,
   FileRead,
   FileStat,
+  FolderOptions,
   Runner,
   RunOptions,
   RunResult,
@@ -73,7 +74,7 @@ export class LoggingRunner implements Runner {
     return this.inner.stat(path);
   }
 
-  mkdir(path: string, opts?: FileOptions): Promise<void> {
+  mkdir(path: string, opts?: FolderOptions): Promise<void> {
     this.sink(`mkdir ${path}${fileOpts(opts)}`);
     return this.inner.mkdir(path, opts);
   }

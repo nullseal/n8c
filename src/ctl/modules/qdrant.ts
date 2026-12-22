@@ -4,7 +4,7 @@ import type { Config } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
 import { runChecked } from "../core/exec.ts";
 import { isOwed, owe, settle } from "../core/pending.ts";
-import type { FileOptions, Runner } from "../core/runner.ts";
+import type { FileOptions, FolderOptions, Runner } from "../core/runner.ts";
 import { ensureSecretFile, readSecret } from "../core/secrets.ts";
 import type { CheckResult, Step } from "../core/step.ts";
 import { enableAndStart, restart, UNIT_DIR, waitReady, writeUnit } from "../core/systemd.ts";
@@ -66,11 +66,13 @@ export const QDRANT_DEFAULT_VERSION = "1.18.1";
 const KEY_FILE: FileOptions = { mode: 0o640, owner: "root:qdrant" };
 const ENV_FILE: FileOptions = { mode: 0o600, owner: "root:root" };
 const CONFIG_FILE: FileOptions = { mode: 0o640, owner: "root:qdrant" };
-const FOLDERS: [string, FileOptions][] = [
+// The two folders in QDRANT_HOME stand where the qdrant user can put a link: followed, it would
+// hand that user whatever it points at.
+const FOLDERS: [string, FolderOptions][] = [
   [QDRANT_CONFIG_DIR, { mode: 0o750, owner: "root:qdrant" }],
   [QDRANT_HOME, { mode: 0o750, owner: "qdrant:qdrant" }],
-  [QDRANT_STORAGE, { mode: 0o750, owner: "qdrant:qdrant" }],
-  [QDRANT_SNAPSHOTS, { mode: 0o750, owner: "qdrant:qdrant" }],
+  [QDRANT_STORAGE, { mode: 0o750, owner: "qdrant:qdrant", noFollow: true }],
+  [QDRANT_SNAPSHOTS, { mode: 0o750, owner: "qdrant:qdrant", noFollow: true }],
 ];
 
 export interface QdrantInstallOptions {
@@ -290,7 +292,9 @@ export function qdrantInstallSteps(
       return done;
     },
     async apply() {
-      for (const [path, want] of FOLDERS) await runner.mkdir(path, want);
+      for (const [path, want] of FOLDERS) {
+        if (await wrongMode(runner, path, want)) await runner.mkdir(path, want);
+      }
     },
   };
 

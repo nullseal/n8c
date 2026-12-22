@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { appendFile, mkdir, mkdtemp, readdir, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { join } from "node:path";
@@ -460,4 +460,78 @@ test("fetch gives up after its time limit with status 0", async () => {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test("mkdir with noFollow leaves the target of a link alone", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "n8c-ctl-"));
+  await mkdir(`${dir}/target`);
+  await chmod(`${dir}/target`, 0o711);
+  await symlink(`${dir}/target`, `${dir}/link`);
+  const err = await assertRejects(
+    () => r.mkdir(`${dir}/link`, { mode: 0o750, noFollow: true }),
+    AlreadyExistsError,
+  );
+  assertEquals(
+    err.message,
+    `${dir}/link is a symbolic link, so its mode and owner were left alone; set them on its ` +
+      "target yourself or replace the link with a folder",
+  );
+  assertEquals((await stat(`${dir}/target`)).mode & 0o777, 0o711);
+  await r.mkdir(`${dir}/new`, { mode: 0o750, noFollow: true });
+  assertEquals((await stat(`${dir}/new`)).mode & 0o777, 0o750);
+  // Without it a link is followed, as for /var/lib/n8n on another disk.
+  await r.mkdir(`${dir}/link`, { mode: 0o700 });
+  assertEquals((await stat(`${dir}/target`)).mode & 0o777, 0o700);
+  await rm(dir, { recursive: true, force: true });
+});
+
+/** A `chown` that notes its arguments, first in PATH while `fn` runs. */
+async function chownCalls(dir: string, fn: () => Promise<void>): Promise<string[]> {
+  await mkdir(`${dir}/bin`);
+  await writeFile(`${dir}/bin/chown`, `#!/bin/sh\necho "$1 $2" >>${dir}/calls\n`, { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}/bin:${path}`;
+  try {
+    await fn();
+  } finally {
+    process.env.PATH = path;
+  }
+  return (await readFile(`${dir}/calls`, "utf8")).trim().split("\n");
+}
+
+test("writeFile and mkdir with noFollow give an owner to the path itself, not to a link's target", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "n8c-ctl-"));
+  const calls = await chownCalls(dir, async () => {
+    await r.writeFile(`${dir}/f`, "x", { owner: "a:b" });
+    await r.mkdir(`${dir}/d`, { owner: "a:b", noFollow: true });
+    await r.mkdir(`${dir}/e`, { owner: "a:b" });
+  });
+  assertEquals(calls, ["-h a:b", "-h a:b", `a:b ${dir}/e`]);
+  await rm(dir, { recursive: true, force: true });
+});
+
+test("writeFile sets the mode of its own file, not of a link put in its place", hooks, async () => {
+  // The folder may belong to another user, such as Postgres's config folder.
+  const dir = await mkdtemp(join(tmpdir(), "n8c-ctl-"));
+  await writeFile(`${dir}/victim`, "x", { mode: 0o600 });
+  await withFsHook("open", (open) => (async (...args: Parameters<typeof open>) => {
+    const file = await open(...args);
+    await unlink(String(args[0]));
+    await symlink(`${dir}/victim`, String(args[0]));
+    return file;
+  }) as typeof open, () => r.writeFile(`${dir}/conf`, "y", { mode: 0o644 }));
+  assertEquals((await stat(`${dir}/victim`)).mode & 0o777, 0o600);
+  await rm(dir, { recursive: true, force: true });
+});
+
+test("stat gives numbers where /etc/passwd and /etc/group cannot be read", hooks, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "n8c-ctl-"));
+  const st = await stat(dir);
+  const info = await withFsHook(
+    "readFile",
+    () => (() => Promise.reject(new Error("EACCES"))) as unknown as typeof readFile,
+    () => r.stat(dir),
+  );
+  assertEquals([info?.owner, info?.group], [String(st.uid), String(st.gid)]);
+  await rm(dir, { recursive: true, force: true });
 });
