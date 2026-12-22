@@ -39,7 +39,9 @@ DENO_ONLY_SKIPS="a flock that cannot be run is the runtime's own error
 a lock file removed while it is held reports pid 0
 mkdir refuses a path that something else turned into a file in the meantime
 readRegularFile neither follows nor waits on what replaced the file after its lstat
-readRegularFile gives up on a read that takes longer than its time limit"
+readRegularFile gives up on a read that takes longer than its time limit
+writeFile sets the mode of its own file, not of a link put in its place
+stat gives numbers where /etc/passwd and /etc/group cannot be read"
 echo "== ctl unit tests in denoland/deno:2.9.9"
 set +e
 unit="$(docker run --rm -e NO_COLOR=1 -v "$PWD":/app:ro -w /app \
