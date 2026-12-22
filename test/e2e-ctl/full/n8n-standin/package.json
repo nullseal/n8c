@@ -1,0 +1,6 @@
+{
+  "name": "n8n-standin",
+  "description": "STAND-IN for the n8n package in the n8c ctl full e2e test. Not the real n8n.",
+  "version": "2.49.9",
+  "private": true
+}

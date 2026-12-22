@@ -1,0 +1,38 @@
+# n8c ctl config for the install e2e container. The run script replaces QDRANT_SHA256 with the
+# checksum of the qdrant release tarball for the container's architecture. swapSize is 0:
+# a container cannot turn on swap (the script checks that a non-zero size fails cleanly).
+n8n:
+  version: 2.49.9
+  domain: n8n.example.test
+  port: 5678
+  memoryHigh: 2G
+  memoryMax: 2500M
+  smtp:
+    host: smtp.example.test
+    port: 587
+    user: mailer@example.test
+    sender: n8n@example.test
+    ssl: false
+
+postgres:
+  database: n8n
+  user: n8n_user
+
+qdrant:
+  version: 1.18.1
+  sha256: "QDRANT_SHA256"
+  httpPort: 6333
+  grpcPort: 6334
+
+nginx:
+  certificate: /etc/ssl/certs/n8n-e2e.crt
+  certificateKey: /etc/ssl/private/n8n-e2e.key
+  clientMaxBodySize: 16m
+
+system:
+  swapSize: 0
+
+backup:
+  directory: /var/backups/n8n
+  keep: 7
+  schedule: "*-*-* 02:30:00"

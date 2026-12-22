@@ -1,0 +1,9 @@
+[Unit]
+Description=n8c ctl daily backup (e2e)
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

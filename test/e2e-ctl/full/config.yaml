@@ -1,0 +1,31 @@
+# n8c ctl config for the full e2e container. swapSize is 0: a container has no swap of its own.
+n8n:
+  version: 2.49.9
+  domain: n8n.example.test
+  port: 5678
+  memoryHigh: 2G
+  memoryMax: 2500M
+
+postgres:
+  database: n8n
+  user: n8n_user
+
+qdrant:
+  version: 1.18.1
+  # sha256 of qdrant-aarch64-unknown-linux-musl.tar.gz v1.18.1
+  sha256: "4220475986fafa389059360955f7998c8e95dfee4ceb13fb820938352d1979be"
+  httpPort: 6333
+  grpcPort: 6334
+
+nginx:
+  certificate: /etc/ssl/certs/n8n-e2e.crt
+  certificateKey: /etc/ssl/private/n8n-e2e.key
+  clientMaxBodySize: 16m
+
+system:
+  swapSize: 0
+
+backup:
+  directory: /var/backups/n8n
+  keep: 7
+  schedule: "*-*-* 02:30:00"

@@ -1,0 +1,19 @@
+# Real qdrant for the n8c ctl full e2e test, loopback only.
+[Unit]
+Description=qdrant (n8c ctl e2e test)
+After=network.target
+
+[Service]
+User=qdrant
+WorkingDirectory=/var/lib/qdrant
+Environment=QDRANT__SERVICE__HOST=127.0.0.1
+Environment=QDRANT__SERVICE__HTTP_PORT=6333
+Environment=QDRANT__SERVICE__GRPC_PORT=6334
+Environment=QDRANT__STORAGE__STORAGE_PATH=/var/lib/qdrant/storage
+Environment=QDRANT__STORAGE__SNAPSHOTS_PATH=/var/lib/qdrant/snapshots
+Environment=QDRANT__TELEMETRY_DISABLED=true
+ExecStart=/usr/local/bin/qdrant
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

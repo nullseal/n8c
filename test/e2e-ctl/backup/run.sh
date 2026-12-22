@@ -1,0 +1,371 @@
+#!/usr/bin/env bash
+# Backup e2e of `n8c ctl`: a real install (Postgres, Node.js, real n8n, qdrant; no nginx block,
+# n8n behind a proxy on another host) in a systemd Ubuntu container, then backup, retention,
+# a failed backup, restore (full and --db-only), restore refusals, a failed pg_restore and a
+# restore onto a freshly installed second host. Slow (about 10-20 minutes). Every container it
+# starts is removed at the end (KEEP=1 keeps them after a failure).
+#
+#   npm run e2e:ctl:backup                 Ubuntu 24.04
+#   UBUNTU=22.04 npm run e2e:ctl:backup    Ubuntu 22.04
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+
+ubuntu="${UBUNTU:-24.04}"
+case "$(uname -m)" in
+  arm64 | aarch64) arch=aarch64 ;;
+  *) arch=x86_64 ;;
+esac
+qdrant_sum() {
+  case "$1" in
+    aarch64) echo 4220475986fafa389059360955f7998c8e95dfee4ceb13fb820938352d1979be ;;
+    x86_64) echo 4df4cdfa9db20fcb49b470b35d0d001a9c4ec7ac28bfb3df4f24545524271e67 ;;
+  esac
+}
+SMTP_DUMMY='p w#1$x"y\z'
+DIR=/var/backups/n8n
+# n8c's version, which backup manifests carry in their field n8nctlVersion.
+version="$(node -p 'require("./package.json").version')"
+
+image="n8c-ctl-e2e-install:$ubuntu"
+tag="n8c-ctl-e2e-backup-$$"
+work="$(mktemp -d)"
+containers=""
+cleanup() {
+  local code=$?
+  if [ "${KEEP:-}" = 1 ] && [ "$code" -ne 0 ]; then
+    echo "KEEP=1: containers left running:$containers" >&2
+  else
+    for c in $containers; do docker rm -f "$c" >/dev/null 2>&1 || true; done
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+started=$SECONDS
+phase() { echo "== [$(((SECONDS - started) / 60))m$(((SECONDS - started) % 60))s] $*"; }
+fail() {
+  echo "e2e:ctl:backup FAILED: $1" >&2
+  exit 1
+}
+
+# --- build ------------------------------------------------------------------------------------
+phase "build the n8c server binary for $arch and the Ubuntu $ubuntu image"
+bash test/e2e-ctl/build.sh "$arch" "$work/n8c"
+docker build -q --build-arg "UBUNTU=$ubuntu" -t "$image" test/e2e-ctl/install >/dev/null
+
+# The install e2e config without its nginx block: n8n on 127.0.0.1, no nginx on the host.
+awk '/^nginx:/ { skip = 1; next } skip && /^$/ { skip = 0 } skip { next } { print }' \
+  test/e2e-ctl/install/config.yaml | sed "s/QDRANT_SHA256/$(qdrant_sum "$arch")/" >"$work/config.yaml"
+grep -q '^nginx:' "$work/config.yaml" && fail "could not write the config"
+sed 's/^  keep: 7$/  keep: 2/' "$work/config.yaml" >"$work/config-keep2.yaml"
+grep -q '^  keep: 2$' "$work/config-keep2.yaml" || fail "could not write the keep 2 config"
+printf '%s\n' "smtpPassword: '$SMTP_DUMMY'" >"$work/secrets.yaml"
+
+# --- helpers ----------------------------------------------------------------------------------
+x() {
+  local c=$1
+  shift
+  docker exec "$c" "$@"
+}
+
+boot() {
+  local c="$tag-$1" state=""
+  containers="$containers $c"
+  docker run -d --name "$c" --hostname n8c-ctl-e2e --privileged --cgroupns=host \
+    -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock "$image" >/dev/null
+  for _ in $(seq 1 60); do
+    state="$(x "$c" systemctl is-system-running 2>/dev/null || true)"
+    case "$state" in running | degraded) break ;; esac
+    sleep 1
+  done
+  [ "$state" = "running" ] || fail "$c: systemd did not reach running (state: '${state:-none}')"
+  docker cp -q "$work/n8c" "$c:/usr/local/bin/n8c"
+  docker cp -q test/e2e-ctl/install/inspect.sh "$c:/usr/local/sbin/e2e-inspect"
+  docker cp -q test/e2e-ctl/backup/data.sh "$c:/usr/local/sbin/e2e-data"
+  x "$c" mkdir -p /etc/n8nctl /root/captured
+  docker cp -q "$work/secrets.yaml" "$c:/etc/n8nctl/secrets.yaml"
+  x "$c" sh -c 'chown root:root /etc/n8nctl/secrets.yaml && chmod 600 /etc/n8nctl/secrets.yaml'
+  use_config "$c" config.yaml
+}
+
+use_config() { docker cp -q "$work/$2" "$1:/etc/n8nctl/config.yaml"; }
+
+# ctl NAME LABEL ARGS...: run `n8c ctl ARGS`; its combined output in $out (and a copy in the
+# container for the secret search), its exit code in $code.
+out=""
+code=0
+ctl() {
+  local c=$1 label=$2
+  shift 2
+  set +e
+  out="$(docker exec "$c" n8c ctl "$@" 2>&1 </dev/null)"
+  code=$?
+  set -e
+  printf '%s\n' "$out" >"$work/$label.out"
+  docker cp -q "$work/$label.out" "$c:/root/captured/$label.out"
+}
+
+expect_code() {
+  [ "$code" -eq "$2" ] || {
+    echo "$out" >&2
+    fail "$1: exit $code, want $2"
+  }
+}
+
+has() { grep -qF -- "$2" <<<"$out" || {
+  echo "$out" >&2
+  fail "$1: output lacks '$2'"
+}; }
+
+# Backup folder names in the container, oldest first.
+backups() { x "$1" sh -c "ls $DIR | grep -E '^[0-9]{8}T[0-9]{6}Z_' || true"; }
+manifest_status() { x "$1" sed -n 's/^  "status": "\(.*\)",$/\1/p' "$DIR/$2/manifest.json"; }
+# The state of the services, to see that a backup restarted nothing.
+# This host has no nginx; its lines (pgrep -P 0 there) change all the time.
+stamps() { x "$1" /usr/local/sbin/e2e-inspect stamps | grep -v "^nginx"; }
+watch_ps() { x "$1" sh -c 'echo $$ >/run/e2e-ps.pid; exec /usr/local/sbin/e2e-inspect watch-ps' & }
+stop_ps() { x "$1" sh -c 'kill "$(cat /run/e2e-ps.pid)"' || true; wait || true; }
+# Snapshot of everything a refused run must not change.
+host_state() {
+  x "$1" sh -c "e2e-data dbs; e2e-data rows; ls -a /etc /var/lib /var/lib/qdrant $DIR; systemctl is-active n8n qdrant || true"
+}
+
+# --- install ------------------------------------------------------------------------------------
+main="$tag-main"
+boot main
+phase "install --yes (no nginx block)"
+watch_ps "$main"
+ctl "$main" install install --yes
+stop_ps "$main"
+grep -E '^(ERROR|FAIL|WARN|install:|all checks)' <<<"$out" | cut -c1-120
+has "install" "WARN newest backup              no backups yet; the backup timer has not run"
+grep -E '^FAIL' <<<"$out" && fail "install: a check failed"
+
+# --- 1. dry run ---------------------------------------------------------------------------------
+phase "1. backup --dry-run writes nothing and takes no lock"
+before="$(x "$main" sh -c "ls -la $DIR /var/lib/qdrant/snapshots; ls /var/log/n8nctl")"
+ctl "$main" backup-dry backup --dry-run
+expect_code "backup dry run" 0
+has "backup dry run" "would postgres: db.dump"
+has "backup dry run" "dry run: nothing written"
+[ "$(x "$main" sh -c "ls -la $DIR /var/lib/qdrant/snapshots; ls /var/log/n8nctl")" = "$before" ] ||
+  fail "the dry run changed something"
+
+# --- 2. seed, 3. backup -------------------------------------------------------------------------
+phase "2. seed a marker table, a file and a qdrant collection"
+x "$main" e2e-data seed || fail "seeding failed"
+
+phase "3. backup: five files, root-only, complete manifest, nothing restarted"
+st="$(stamps "$main")"
+ctl "$main" backup1 backup
+expect_code "backup" 0
+echo "$out" | sed 's/^/  /'
+has "backup" "backup complete: "
+b1="$(backups "$main" | tail -1)"
+[ "$(stamps "$main")" = "$st" ] || fail "the backup restarted a service"
+x "$main" sh -c "
+  set -e
+  cd $DIR/$b1
+  [ \"\$(stat -c '%U:%G %a' .)\" = 'root:root 700' ]
+  for f in manifest.json db.dump etc-n8n.tar.gz var-lib-n8n.tar.gz qdrant.snapshot; do
+    [ \"\$(stat -c '%U:%G %a' \$f)\" = 'root:root 600' ] || { echo \"\$f: \$(stat -c '%U:%G %a' \$f)\"; exit 1; }
+  done
+  [ \$(ls | wc -l) = 5 ]
+  for f in db.dump etc-n8n.tar.gz var-lib-n8n.tar.gz qdrant.snapshot; do
+    sum=\$(sha256sum \$f | cut -d' ' -f1)
+    grep -q \"\$sum\" manifest.json || { echo \"\$f: sha256 not in the manifest\"; exit 1; }
+  done
+  pg_restore -l db.dump | grep -q 'TABLE DATA public e2e_marker'
+  tar -tzf etc-n8n.tar.gz | grep -qx 'etc/n8n/encryption-key'
+  tar -tzf var-lib-n8n.tar.gz | grep -qx 'var/lib/n8n/e2e-marker'
+  tar -tf qdrant.snapshot | grep -q '^e2e-'
+" || fail "the backup folder is not as it should be"
+left="$(x "$main" find /var/lib/qdrant/snapshots -type f)"
+[ -z "$left" ] || fail "files left in /var/lib/qdrant/snapshots: $left"
+[ "$(manifest_status "$main" "$b1")" = complete ] || fail "manifest not complete"
+x "$main" grep -qxF "  \"n8nctlVersion\": \"$version\"," "$DIR/$b1/manifest.json" ||
+  fail "the manifest's n8nctlVersion is not n8c's version $version"
+echo "  ok   $b1: five root:root 600 files in a 700 folder; checksums, dump, archives, snapshot read"
+echo "  ok   the manifest's n8nctlVersion is n8c's version, $version"
+
+# --- 4. status ----------------------------------------------------------------------------------
+phase "4. status passes every check now"
+ctl "$main" status-after-backup status
+grep -v '^OK' <<<"$out" || true
+expect_code "status after a backup" 0
+has "status after a backup" "OK   newest backup              $b1, 0 hours old"
+
+# --- 5. the timer's service ----------------------------------------------------------------------
+phase "5. the backup service that install wrote makes a backup"
+sleep 1
+x "$main" systemctl start n8nctl-backup.service || {
+  x "$main" journalctl -u n8nctl-backup --no-pager | tail -20 >&2
+  fail "n8nctl-backup.service failed"
+}
+b2="$(backups "$main" | tail -1)"
+[ "$b2" != "$b1" ] && [ "$(manifest_status "$main" "$b2")" = complete ] ||
+  fail "the service wrote no complete backup"
+echo "  ok   n8nctl-backup.service wrote $b2"
+
+# --- 6. a failed backup ---------------------------------------------------------------------------
+phase "6. qdrant stopped: the backup fails, stays incomplete, status fails"
+x "$main" systemctl stop qdrant
+sleep 1
+ctl "$main" backup-noqdrant backup
+expect_code "backup without qdrant" 1
+has "backup without qdrant" "ERROR preflight: qdrant is not ready"
+[ "$(backups "$main" | tail -1)" = "$b2" ] || fail "a refused backup left a folder"
+# A failure halfway: qdrant answers its readiness but not the snapshot (stopped mid-run).
+x "$main" systemctl start qdrant
+for _ in $(seq 1 30); do x "$main" curl -sf -o /dev/null http://127.0.0.1:6333/readyz && break || sleep 1; done
+x "$main" sh -c 'mv /var/lib/qdrant/snapshots /var/lib/qdrant/snapshots.e2e && touch /var/lib/qdrant/snapshots'
+sleep 1
+ctl "$main" backup-halfway backup
+x "$main" sh -c 'rm /var/lib/qdrant/snapshots && mv /var/lib/qdrant/snapshots.e2e /var/lib/qdrant/snapshots'
+expect_code "backup that fails halfway" 1
+has "backup that fails halfway" 'ERROR backup failed at "qdrant: qdrant.snapshot"'
+has "backup that fails halfway" "ERROR backup incomplete: "
+i1="$(backups "$main" | tail -1)"
+[ "$(manifest_status "$main" "$i1")" = incomplete ] || fail "no incomplete manifest"
+ctl "$main" status-incomplete status
+expect_code "status with an incomplete newest backup" 1
+has "status with an incomplete newest backup" "FAIL newest backup              $i1 is incomplete"
+
+# --- 7. retention ----------------------------------------------------------------------------------
+phase "7. keep 2: the oldest complete and the incomplete backup go; foreign entries stay"
+x "$main" sh -c "mkdir $DIR/operator-notes && echo x >$DIR/20990101T000000Z_note.txt"
+use_config "$main" config-keep2.yaml
+sleep 1
+ctl "$main" backup3 backup
+expect_code "backup with keep 2" 0
+has "backup with keep 2" "pruned $b1 (more than backup.keep 2)"
+has "backup with keep 2" "pruned $i1 (incomplete)"
+b3="$(backups "$main" | grep -v note | tail -1)"
+[ "$(backups "$main" | grep -v note | paste -sd' ' -)" = "$b2 $b3" ] ||
+  fail "after pruning: $(backups "$main" | paste -sd' ' -)"
+x "$main" test -d "$DIR/operator-notes" && x "$main" test -f "$DIR/20990101T000000Z_note.txt" ||
+  fail "pruning removed a foreign entry"
+use_config "$main" config.yaml
+
+# --- 8. restore -------------------------------------------------------------------------------------
+phase "8. data changed; restore --dry-run, restore without --yes, restore --yes"
+keysum="$(x "$main" e2e-data keysum)"
+x "$main" e2e-data change
+x "$main" e2e-data check >/dev/null 2>&1 && fail "the data did not change"
+before="$(host_state "$main")"
+ctl "$main" restore-dry restore "$b2" --dry-run
+expect_code "restore dry run" 0
+has "restore dry run" "dry run: nothing changed"
+ctl "$main" restore-noyes restore "$b2"
+expect_code "restore without --yes" 2
+[ "$(host_state "$main")" = "$before" ] || fail "a restore that should not run changed the host"
+
+watch_ps "$main"
+ctl "$main" restore restore "$b2" --yes
+stop_ps "$main"
+grep -E '^(run|ERROR|kept|restore|NOTE|FAIL|all checks)' <<<"$out" | cut -c1-140
+expect_code "restore" 0
+has "restore" "restore complete from $b2"
+has "restore" "all checks passed"
+x "$main" e2e-data check || fail "the restored data is not all there"
+[ "$(x "$main" e2e-data keysum)" = "$keysum" ] || fail "the encryption key changed"
+pre="$(x "$main" e2e-data dbs | grep '^n8n_pre_restore_' || true)"
+[ -n "$pre" ] || fail "no n8n_pre_restore_ database"
+x "$main" sh -c 'ls -d /etc/n8n.pre-restore-* /var/lib/n8n.pre-restore-* /var/lib/qdrant/storage.pre-restore-*' >/dev/null ||
+  fail "a folder was not kept aside"
+x "$main" sh -c '! systemctl list-units --all --plain --no-legend | grep -q n8nctl-qdrant-restore' ||
+  fail "the transient qdrant unit is left"
+[ -z "$(x "$main" find /var/lib/qdrant/snapshots -type f)" ] || fail "a file is left in /var/lib/qdrant/snapshots"
+echo "  ok   data back, key unchanged; kept $pre and the folders aside"
+ctl "$main" install-after-restore install --yes
+has "install after restore" "install: 0 steps applied"
+echo "  ok   install afterwards applies nothing"
+
+# --- 9. --db-only --------------------------------------------------------------------------------------
+phase "9. restore --db-only changes only the database"
+sleep 1
+x "$main" sh -c 'echo later >/var/lib/n8n/e2e-later && chown n8n:n8n /var/lib/n8n/e2e-later'
+qstart="$(x "$main" systemctl show -P ActiveEnterTimestamp qdrant)"
+x "$main" e2e-data change 2>/dev/null || true
+ctl "$main" restore-dbonly restore "$b2" --db-only --yes
+expect_code "restore --db-only" 0
+[ "$(x "$main" e2e-data rows)" = 3 ] || fail "--db-only did not bring the rows back"
+x "$main" test -f /var/lib/n8n/e2e-later || fail "--db-only changed /var/lib/n8n"
+x "$main" test ! -f /var/lib/n8n/e2e-marker || fail "--db-only restored /var/lib/n8n"
+[ "$(x "$main" systemctl show -P ActiveEnterTimestamp qdrant)" = "$qstart" ] ||
+  fail "--db-only restarted qdrant"
+echo "  ok   rows back; /var/lib/n8n and qdrant untouched"
+
+# --- 10. refusals ---------------------------------------------------------------------------------------
+phase "10. refusals change nothing"
+copy() { x "$main" sh -c "cp -a $DIR/$b2 $DIR/$1"; }
+refused() {
+  local label=$1 name=$2 want=$3
+  before="$(host_state "$main")"
+  ctl "$main" "$label" restore "$name" --yes
+  expect_code "$label" 1
+  has "$label" "$want"
+  has "$label" "ERROR restore stopped before changing anything"
+  [ "$(host_state "$main")" = "$before" ] || fail "$label: the refused restore changed the host"
+  echo "  ok   $label"
+}
+copy 20200101T000001Z_2.49.9
+x "$main" sed -i 's/"status": "complete"/"status": "incomplete"/' "$DIR/20200101T000001Z_2.49.9/manifest.json"
+refused incomplete 20200101T000001Z_2.49.9 "is incomplete"
+copy 20200101T000002Z_2.49.9
+x "$main" sh -c "printf X | dd of=$DIR/20200101T000002Z_2.49.9/db.dump bs=1 seek=100 conv=notrunc status=none"
+refused changed-byte 20200101T000002Z_2.49.9 "db.dump does not match its sha256 in the manifest"
+copy 20200101T000003Z_2.49.9
+x "$main" sed -i 's/"database": "n8n"/"database": "other"/' "$DIR/20200101T000003Z_2.49.9/manifest.json"
+refused other-database 20200101T000003Z_2.49.9 "holds the database other, the config says n8n"
+copy 20200101T000004Z_2.49.9
+x "$main" sed -i 's/"n8nVersion": "[0-9.]*"/"n8nVersion": "99.0.0"/' "$DIR/20200101T000004Z_2.49.9/manifest.json"
+refused newer-n8n 20200101T000004Z_2.49.9 "is of n8n 99.0.0, newer than the installed"
+refused unknown 20200101T000009Z_2.49.9 "is not a backup in $DIR"
+refused path ../../etc "is not a backup in $DIR"
+
+# --- 11. a failed pg_restore ---------------------------------------------------------------------------
+phase "11. a damaged dump with a matching checksum: pg_restore fails, the database stays"
+copy 20200101T000005Z_2.49.9
+x "$main" sh -c "
+  set -e
+  cd $DIR/20200101T000005Z_2.49.9
+  old=\$(sha256sum db.dump | cut -d' ' -f1)
+  size=\$(stat -c %s db.dump)
+  dd if=/dev/urandom of=db.dump bs=1 seek=\$((size / 2)) count=64 conv=notrunc status=none
+  new=\$(sha256sum db.dump | cut -d' ' -f1)
+  sed -i \"s/\$old/\$new/\" manifest.json
+"
+dbs="$(x "$main" e2e-data dbs)"
+ctl "$main" restore-damaged restore 20200101T000005Z_2.49.9 --db-only --yes
+expect_code "restore of a damaged dump" 1
+has "restore of a damaged dump" "the database n8n is as it was"
+has "restore of a damaged dump" "ERROR nothing was changed; n8n was started again"
+[ "$(x "$main" e2e-data dbs)" = "$dbs" ] || fail "the databases changed"
+[ "$(x "$main" e2e-data rows)" = 3 ] || fail "the live database lost its rows"
+x "$main" systemctl is-active --quiet n8n || fail "n8n is not running"
+echo "  ok   same databases, rows kept, n8n running"
+
+# --- 12. a rebuilt host -----------------------------------------------------------------------------
+phase "12. a freshly installed second host restores the first host's backup"
+other="$tag-other"
+boot other
+ctl "$other" other-install install --yes
+grep -E '^FAIL' <<<"$out" | grep -v 'newest backup' && fail "second install: a check failed"
+docker cp -q "$main:$DIR/$b2" "$work/$b2"
+docker cp -q "$work/$b2" "$other:$DIR/$b2"
+x "$other" sh -c "chown -R root:root $DIR/$b2 && chmod 700 $DIR/$b2 && chmod 600 $DIR/$b2/*"
+[ "$(x "$other" e2e-data keysum)" != "$keysum" ] || fail "the second host has the same key already"
+ctl "$other" other-restore restore "$b2" --yes
+grep -E '^(run|ERROR|restore|FAIL|all checks)' <<<"$out" | cut -c1-140
+expect_code "restore on the second host" 0
+x "$other" e2e-data check || fail "the second host lacks the restored data"
+[ "$(x "$other" e2e-data keysum)" = "$keysum" ] || fail "the second host has another key"
+echo "  ok   the second host runs n8n with the first host's key, database password and data"
+docker rm -f "$other" >/dev/null
+
+# --- 13. secrets ------------------------------------------------------------------------------------
+phase "13. no secret in any log, journal, output or ps line"
+x "$main" /usr/local/sbin/e2e-inspect secrets || fail "secret checks failed (see above)"
+
+phase "e2e:ctl:backup passed on Ubuntu $ubuntu ($arch)"

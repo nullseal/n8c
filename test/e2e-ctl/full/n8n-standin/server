@@ -1,0 +1,19 @@
+// STAND-IN for n8n, used only by the n8c ctl full e2e test. This is NOT n8n.
+// It answers 200 on the health URLs n8c ctl status asks, and 404 on everything else.
+// STANDIN_HOST lets the test make it listen on 0.0.0.0.
+const http = require("node:http");
+
+const host = process.env.STANDIN_HOST || "127.0.0.1";
+const port = Number(process.env.STANDIN_PORT || 5678);
+
+http
+  .createServer((req, res) => {
+    if (req.url === "/healthz/readiness" || req.url === "/healthz") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"status":"ok","standin":"not n8n"}');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  })
+  .listen(port, host, () => console.log(`n8n STAND-IN listening on ${host}:${port}`));
