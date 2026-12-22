@@ -1,12 +1,16 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "./helpers/assert.ts";
+import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
 import { MemoryLogger } from "../../src/ctl/core/log.ts";
 import { LoggingRunner } from "../../src/ctl/core/logging-runner.ts";
 import { STATE_PATH } from "../../src/ctl/core/state.ts";
 import { runSteps } from "../../src/ctl/core/step.ts";
 import {
+  installedQdrantVersion,
   QDRANT_DEFAULT_VERSION,
   QDRANT_SHA256,
+  qdrantAsset,
+  qdrantChecks,
   qdrantInstallSteps,
 } from "../../src/ctl/modules/qdrant.ts";
 import {
@@ -18,7 +22,7 @@ import {
   qdrantEnv,
   qdrantUnit,
 } from "../../src/ctl/templates/qdrant.ts";
-import { ctxFor, EXAMPLE_YAML } from "./helpers/helpers.ts";
+import { ctxFor, EXAMPLE_YAML, exampleConfig } from "./helpers/helpers.ts";
 import {
   BASE,
   installedHost,
@@ -588,4 +592,131 @@ test("discover's qdrant digests are the example config's", () => {
   assertStringIncludes(EXAMPLE_YAML, `  version: ${QDRANT_DEFAULT_VERSION}\n`);
   assertStringIncludes(EXAMPLE_YAML, `  sha256: ${sums.x86_64}\n`);
   assertStringIncludes(EXAMPLE_YAML, `#   ${sums.aarch64}\n`);
+});
+
+test("binary: a qdrant whose --version names no version is refused as an unknown one", async () => {
+  const r = new QdrantHost();
+  r.version = "dev";
+  const s = step(stepsFor(r), "qdrant binary 1.18.1");
+  const why = "qdrant unknown is installed but the config says 1.18.1";
+  await assertRejects(() => s.check(), Error, why);
+  await assertRejects(() => s.apply(), Error, why);
+  assert(!lines(r).some((l) => l.startsWith("curl ")));
+});
+
+test("binary: an odd mktemp path stops the install before the download", async () => {
+  const r = new QdrantHost();
+  const run = r.run.bind(r);
+  r.run = (cmd, args, o) =>
+    cmd === "mktemp"
+      ? Promise.resolve({ code: 0, stdout: "/var/tmp/elsewhere\n", stderr: "" })
+      : run(cmd, args, o);
+  await assertRejects(
+    () => step(stepsFor(r), "qdrant binary 1.18.1").apply(),
+    Error,
+    "mktemp gave an odd path: /var/tmp/elsewhere",
+  );
+  assert(!lines(r).some((l) => l.startsWith("curl -fsSL")));
+});
+
+test("user: a group without the user gets only the user", async () => {
+  const r = new QdrantHost();
+  r.groups.add("qdrant");
+  const s = step(stepsFor(r), "qdrant user");
+  assertEquals(await s.check(), { state: "needed", reason: "user qdrant is missing" });
+  await s.apply();
+  assertEquals(await s.check(), { state: "done" });
+});
+
+test("folders: a file where a folder belongs is refused", async () => {
+  const r = new QdrantHost();
+  r.dirs.set("/etc/qdrant", { mode: 0o750, owner: "root:qdrant" });
+  r.files.set("/var/lib/qdrant", "not a folder");
+  await assertRejects(
+    () => step(stepsFor(r), "qdrant folders").check(),
+    Error,
+    "/var/lib/qdrant exists and is not a folder",
+  );
+});
+
+test("env file and config: a wrong owner or mode is needed again", async () => {
+  const r = await installedHost();
+  r.fileOptions.set(QDRANT_ENV_PATH, { mode: 0o644, owner: "root:qdrant" });
+  r.fileOptions.set(QDRANT_CONFIG_PATH, { mode: 0o644, owner: "root:root" });
+  assertEquals(await step(stepsFor(r), "qdrant env file").check(), {
+    state: "needed",
+    reason: `${QDRANT_ENV_PATH} is root:qdrant 644, want root:root 600`,
+  });
+  assertEquals(await step(stepsFor(r), "qdrant config").check(), {
+    state: "needed",
+    reason: `${QDRANT_CONFIG_PATH} is root:root 644, want root:qdrant 640`,
+  });
+});
+
+test("env file: an env file it may not read is an error, not a missing file", async () => {
+  const r = await installedHost();
+  r.denied.add(QDRANT_ENV_PATH);
+  await assertRejects(
+    () => step(stepsFor(r), "qdrant env file").check(),
+    PermissionDeniedError,
+    "permission denied",
+  );
+});
+
+test("service: a running qdrant that is not enabled gets enabled, not restarted", async () => {
+  const r = await installedHost();
+  r.enabled = false;
+  const s = step(stepsFor(r), "qdrant service");
+  assertEquals(await s.check(), { state: "needed", reason: "qdrant is not enabled" });
+  await s.apply();
+  assertEquals(r.enabled, true);
+  assertEquals(r.starts, 0);
+  assertEquals(await s.check(), { state: "done" });
+});
+
+test("readiness: a missing key file or an API that does not answer is named", async () => {
+  const r = await installedHost();
+  const orig = r.fetch.bind(r);
+  r.fetch = (url, opts) =>
+    url.endsWith("/collections") ? Promise.resolve({ status: 0, body: "reset" }) : orig(url, opts);
+  assertEquals(await step(stepsFor(r), "qdrant readiness").check(), {
+    state: "needed",
+    reason: "qdrant does not answer on http://127.0.0.1:6333",
+  });
+  r.files.delete(QDRANT_KEY_PATH);
+  assertEquals(await step(stepsFor(r), "qdrant readiness").check(), {
+    state: "needed",
+    reason: `${QDRANT_KEY_PATH} is missing`,
+  });
+});
+
+test("readiness: without timings it waits with the defaults and returns once qdrant is ready", async () => {
+  const r = await installedHost();
+  const ctx = ctxFor(r);
+  ctx.cfg.qdrant.sha256 = SUM_AARCH64;
+  await step(qdrantInstallSteps(ctx), "qdrant readiness").apply();
+  assertEquals(r.fetches[0].url, "http://127.0.0.1:6333/readyz");
+});
+
+test("status: qdrant readiness reports an HTTP error as such", async () => {
+  const r = await installedHost();
+  const orig = r.fetch.bind(r);
+  r.fetch = (url, opts) =>
+    url.endsWith("/readyz") ? Promise.resolve({ status: 503, body: "" }) : orig(url, opts);
+  const checks = await qdrantChecks(r, exampleConfig());
+  assertEquals(checks.find((c) => c.name === "qdrant readiness"), {
+    name: "qdrant readiness",
+    ok: false,
+    detail: "HTTP 503",
+  });
+});
+
+test("qdrantAsset and installedQdrantVersion, as discover, backup and restore use them", async () => {
+  assertEquals(qdrantAsset("x86_64"), "qdrant-x86_64-unknown-linux-musl.tar.gz");
+  assertEquals(qdrantAsset("aarch64"), "qdrant-aarch64-unknown-linux-musl.tar.gz");
+  assertEquals(qdrantAsset("riscv64"), undefined);
+  const r = new QdrantHost();
+  assertEquals(await installedQdrantVersion(r), null);
+  r.version = "1.18.1";
+  assertEquals(await installedQdrantVersion(r), "1.18.1");
 });

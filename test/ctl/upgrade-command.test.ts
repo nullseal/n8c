@@ -1,11 +1,11 @@
 import { test } from "node:test";
-import { assert, assertEquals, assertStringIncludes } from "./helpers/assert.ts";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "./helpers/assert.ts";
 import { DEFAULT_CONFIG_PATH } from "../../src/ctl/core/config.ts";
 import { MemoryLogger } from "../../src/ctl/core/log.ts";
 import type { ActionWatch } from "../../src/ctl/core/action.ts";
 import { STATE_PATH } from "../../src/ctl/core/state.ts";
 import type { Step } from "../../src/ctl/core/step.ts";
-import { hostProblems, runUpgrade } from "../../src/ctl/commands/upgrade.ts";
+import { hostProblems, runUpgrade, upgradePreflight } from "../../src/ctl/commands/upgrade.ts";
 import { npmVersionUrl } from "../../src/ctl/modules/system.ts";
 import {
   BIN,
@@ -16,6 +16,7 @@ import {
   KEY,
   PKG,
   PW,
+  READY,
   registryAnswer,
   signalDuring,
   SMTP_PW,
@@ -41,6 +42,8 @@ async function upgrade(
     dryRun?: boolean;
     watch?: ActionWatch;
     steps?: Step[];
+    /** Leave n8nReadyTimeoutMs out, so the run waits its default 30 minutes. */
+    defaultTimeout?: boolean;
   } = {},
 ) {
   const log = new MemoryLogger();
@@ -48,7 +51,7 @@ async function upgrade(
     allowMajor: opts.allowMajor ?? false,
     dryRun: opts.dryRun ?? false,
     version: "0.4.0",
-    n8nReadyTimeoutMs: 50,
+    n8nReadyTimeoutMs: opts.defaultTimeout ? undefined : 50,
     npm: { attempts: 3, retryDelayMs: 1 },
     watch: opts.watch,
     steps: opts.steps ?? [],
@@ -138,7 +141,8 @@ test("an upgrade brings Node.js to the newest release of its major when n8n need
 test("a dry run checks everything, prints the plan and changes nothing", async () => {
   const r = new UpgradeHost();
   const before = new Map(r.files);
-  const res = await upgrade(r, { dryRun: true });
+  // The plan has the default wait of 30 minutes, which a dry run never starts.
+  const res = await upgrade(r, { dryRun: true, defaultTimeout: true });
   assertEquals(res.code, 0, res.lines.join("\n"));
   assertEquals(res.lines, [
     `upgrade n8n ${FROM} -> ${TO}`,
@@ -190,6 +194,16 @@ test("upgrade refuses without root, without n8n of n8c's, or an unreadable packa
   assertEquals(p.length, 1);
   assertStringIncludes(p[0], `cannot read the installed n8n version from ${PKG}`);
   assertStringIncludes(p[0], "n8c ctl rollback");
+
+  const damaged = new UpgradeHost();
+  damaged.files.set(STATE_PATH, "{");
+  assertEquals(await refused(damaged), [`state file ${STATE_PATH} is not valid JSON`]);
+
+  // A failure that is not an Error is shown as it is.
+  const odd = new UpgradeHost();
+  const read = odd.readFile.bind(odd);
+  odd.readFile = (p) => p === STATE_PATH ? Promise.reject("EIO") : read(p);
+  assertEquals(await refused(odd), ["EIO"]);
 });
 
 test("upgrade refuses a config whose n8n.version is not the installed one", async () => {
@@ -220,6 +234,27 @@ test("upgrade refuses the installed version, an older one, and a major without t
   assertEquals(res.code, 0, res.lines.join("\n"));
 });
 
+test("upgrade refuses a target that is not an exact version", async () => {
+  assertEquals(await refused(new UpgradeHost(), { target: "2.50" }), [
+    "2.50 is not an exact version like 2.50.16",
+    `cannot write n8n.version into ${DEFAULT_CONFIG_PATH}: 2.50 is not an exact version like ` +
+    "2.50.16",
+  ]);
+});
+
+test("upgradePreflight cannot compare an installed version that is not exact", async () => {
+  // Only a config built in code gets here: a config file takes exact versions only.
+  const odd = "2.50.0-exp.1";
+  const r = new UpgradeHost();
+  r.files.set(PKG, JSON.stringify({ version: odd, engines: { node: ">=24.0.0" } }));
+  r.responses.set(npmVersionUrl(odd), registryAnswer(odd));
+  const ctx = ctxOn(r);
+  ctx.cfg.n8n.version = odd;
+  const plan = await upgradePreflight(ctx, TO, { allowMajor: false, steps: [] });
+  assertEquals(plan.problems, [`cannot read the installed n8n version "${odd}"`]);
+  assertEquals(plan.from, odd);
+});
+
 test("--allow-major lets a new major through", async () => {
   const r = new UpgradeHost();
   r.responses.set(npmVersionUrl("3.0.1"), registryAnswer("3.0.1"));
@@ -237,6 +272,12 @@ test("upgrade refuses a version the registry does not have or cannot tell", asyn
   const p = await refused(offline);
   assertEquals(p.length, 1);
   assertStringIncludes(p[0], "connection refused");
+});
+
+test("upgrade refuses a host without Node.js", async () => {
+  const r = new UpgradeHost();
+  r.node = null;
+  assertEquals(await refused(r), ["Node.js is not installed; run `n8c ctl install` first"]);
 });
 
 test("upgrade refuses a version that needs another Node.js major", async () => {
@@ -314,6 +355,21 @@ test("upgrade refuses when a backup could not run, the role cannot dump, or disk
   assertStringIncludes(d[0], "/var/tmp");
 });
 
+test("upgrade refuses when it cannot measure the disk, or cannot read the config", async () => {
+  const du = new UpgradeHost();
+  du.on(/^du -sk /, { code: 1, stderr: "du: cannot read directory" });
+  const p = await refused(du);
+  assertEquals(p.length, 1);
+  assertStringIncludes(p[0], "cannot check the free disk: du -sk ");
+  assertStringIncludes(p[0], "du: cannot read directory");
+
+  const config = new UpgradeHost();
+  config.denied.add(DEFAULT_CONFIG_PATH);
+  assertEquals(await refused(config), [
+    `cannot write n8n.version into ${DEFAULT_CONFIG_PATH}: permission denied`,
+  ]);
+});
+
 test("upgrade refuses a config whose version line it cannot edit", async () => {
   const yaml = yamlAt(FROM).replace(`version: ${FROM}`, `version: &v ${FROM}`);
   const p = await refused(new UpgradeHost(FROM, yaml));
@@ -330,6 +386,16 @@ test("a failure at the stop or in the backup changes nothing and starts n8n agai
     "ERROR nothing was changed; n8n was started again",
   ]);
   assertEquals(stop.lastUpgrade(), undefined);
+
+  const down = new UpgradeHost()
+    .on("systemctl stop n8n", { code: 1, stderr: "denied" })
+    .on("systemctl start n8n", { code: 1, stderr: "denied" });
+  res = await upgrade(down);
+  assertEquals(res.code, 1);
+  assertEquals(
+    res.lines.at(-1),
+    "ERROR nothing was changed, but n8n did not start again: run systemctl start n8n",
+  );
 
   const dump = new UpgradeHost().on(/^pg_dump .* -Fc /, { code: 1, stderr: "disk full" });
   res = await upgrade(dump);
@@ -470,4 +536,81 @@ test("a signal during the state record leaves the old n8n, not a stopped one", a
   ]);
   assertEquals(r.lastUpgrade()?.result, "failed");
   assert(r.files.has(BIN));
+});
+
+test("an n8n still migrating after the default 30 minutes is not called a failure", async () => {
+  const r = new UpgradeHost();
+  r.ready = false; // active, no restarts, not answering yet
+  // Each readiness probe moves the clock on by 31 minutes: the default deadline passes at once.
+  const realNow = Date.now;
+  let offset = 0;
+  const fetch = r.fetch.bind(r);
+  r.fetch = (url, opts) => {
+    if (url === READY) offset += 31 * 60_000;
+    return fetch(url, opts);
+  };
+  Date.now = () => realNow() + offset;
+  let res;
+  try {
+    res = await upgrade(r, { defaultTimeout: true });
+  } finally {
+    Date.now = realNow;
+  }
+  assertEquals(res.code, 1);
+  assertStringIncludes(
+    res.lines.at(-1)!,
+    `ERROR n8n ${TO} is installed and still migrating the database: not ready after 30 minutes, `,
+  );
+  assertEquals(r.lastUpgrade()?.result, "running");
+});
+
+test("an upgrade whose result cannot be recorded still completes and says so", async () => {
+  const r = new UpgradeHost();
+  let full = false;
+  const write = r.writeFile.bind(r);
+  r.writeFile = (p, content, opts) =>
+    full && p === STATE_PATH
+      ? Promise.reject(new Error("No space left on device"))
+      : write(p, content, opts);
+  const watch: ActionWatch = {
+    starting(name) {
+      if (name === "n8n: start and wait until ready") full = true;
+    },
+    stopRequested: () => null,
+  };
+  const res = await upgrade(r, { watch });
+  assertEquals(upToStatus(res.lines).slice(-3), [
+    "run   n8n: start and wait until ready",
+    "ERROR could not record the upgrade's result in the state file: No space left on device",
+    `upgrade complete: n8n ${TO} (was ${FROM}); backup ${NAME}`,
+  ]);
+  assertEquals(r.installed(), TO);
+  assertEquals(r.lastUpgrade()?.result, "running");
+});
+
+test("an error from outside the actions propagates and is not reported as a failed upgrade", async () => {
+  const r = new UpgradeHost();
+  const watch: ActionWatch = {
+    starting(name) {
+      if (name === "n8n: stop") throw new Error("the watch broke");
+    },
+    stopRequested: () => null,
+  };
+  const log = new MemoryLogger();
+  await assertRejects(
+    () =>
+      runUpgrade(ctxOn(r, log), TO, {
+        allowMajor: false,
+        dryRun: false,
+        version: "0.4.0",
+        n8nReadyTimeoutMs: 50,
+        watch,
+        steps: [],
+      }),
+    Error,
+    "the watch broke",
+  );
+  assert(!log.lines.some((l) => l.startsWith("ERROR upgrade failed")), log.lines.join("\n"));
+  assertEquals(r.changes(), []);
+  assertEquals(r.lastUpgrade(), undefined);
 });

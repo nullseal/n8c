@@ -1,5 +1,5 @@
 import { test } from "node:test";
-import { assert, assertEquals } from "./helpers/assert.ts";
+import { assert, assertEquals, assertRejects } from "./helpers/assert.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
 import { MemoryLogger } from "../../src/ctl/core/log.ts";
 import type { RunOptions, RunResult } from "../../src/ctl/core/runner.ts";
@@ -7,7 +7,7 @@ import { STATE_PATH } from "../../src/ctl/core/state.ts";
 import { newerVersion, restoreStamp, runRestore } from "../../src/ctl/commands/restore.ts";
 import { scramVerifier } from "../../src/ctl/modules/postgres.ts";
 import { QDRANT_KEY_PATH, QDRANT_STORAGE } from "../../src/ctl/templates/qdrant.ts";
-import { ctxFor } from "./helpers/helpers.ts";
+import { ctxFor, exampleConfig } from "./helpers/helpers.ts";
 
 const DIR = "/var/backups/n8n";
 const NAME = "20261212T023000Z_2.49.9";
@@ -97,6 +97,10 @@ test("restoreStamp and newerVersion", () => {
   assertEquals(newerVersion("2.49.9", "2.49.9"), false);
   assertEquals(newerVersion("2.49.8", "2.49.9"), false);
   assertEquals(newerVersion("10.0.0", "9.9.9"), true);
+  // An unknown version on either side is never "newer".
+  assertEquals(newerVersion("2.50.0", null), false);
+  assertEquals(newerVersion("2.50.0", "unknown"), false);
+  assertEquals(newerVersion("unknown", "2.49.9"), false);
 });
 
 test("a full restore runs every action in order and keeps what it replaced", async () => {
@@ -183,11 +187,29 @@ test("preflight refusals change nothing", async () => {
       (r) => r.files.set(`${DIR}/20261201T023000Z_2.49.9/manifest.json`, manifest()),
       `../etc is not a backup in ${DIR}; complete backups: 20261201T023000Z_2.49.9, ${NAME}`,
     ],
+    [
+      "unknown, nothing complete",
+      (r) => r.files.set(`${F}/manifest.json`, manifest({ status: "incomplete" })),
+      `../etc is not a backup in ${DIR}; complete backups: none`,
+    ],
+    ["no manifest", (r) => r.files.delete(`${F}/manifest.json`), `${F}/manifest.json is missing`],
+    ["root", (r) => r.on("id -u", { stdout: "1000\n" }), "restore must run as root (use sudo)"],
+    [
+      "not n8c's n8n",
+      (r) => r.files.set(STATE_PATH, JSON.stringify({ components: {} })),
+      "n8n was not installed by n8c on this host",
+    ],
+    [
+      "no password",
+      (r) => r.files.delete("/etc/n8n/n8n.env"),
+      "no database password in /etc/n8n/n8n.env; run `n8c ctl install` first",
+    ],
+    ["postgres", (r) => r.on("pg_isready -q", { code: 2 }), "postgres does not accept connections"],
   ];
   for (const [label, change, want] of cases) {
     const r = await host();
     change(r);
-    const res = await restore(r, label === "unknown" ? { name: "../etc" } : {});
+    const res = await restore(r, label.startsWith("unknown") ? { name: "../etc" } : {});
     assertEquals(res.code, 1, label);
     assert(res.lines.includes(`ERROR preflight: ${want}`), `${label}:\n${res.lines.join("\n")}`);
     assertEquals(res.lines.at(-1), "ERROR restore stopped before changing anything", label);
@@ -234,4 +256,80 @@ test("a failed database restore changes nothing and starts n8n again", async () 
   assertEquals(res.code, 1);
   assertEquals(res.lines.at(-1), "ERROR nothing was changed; n8n was started again");
   assertEquals(r.calls.at(-1)!.line, "systemctl start n8n");
+});
+
+test("a database name too long for its pre_restore copy is refused before any change", async () => {
+  const db = `n8n_${"x".repeat(32)}`; // 36 characters; with _pre_restore_ and the stamp, 65
+  const r = await host();
+  r.files.set(`${F}/manifest.json`, manifest({ database: db }));
+  const cfg = exampleConfig();
+  cfg.postgres.database = db;
+  const log = new MemoryLogger();
+  const code = await runRestore(ctxFor(r, log, cfg), NAME, { dbOnly: false, dryRun: false });
+  assertEquals(code, 1);
+  assertEquals(log.lines, [
+    `ERROR preflight: the database name ${db}_pre_restore_${TS} is longer than 63 characters`,
+    "ERROR restore stopped before changing anything",
+  ]);
+  assert(!r.calls.some((c) => /^(systemctl|tar|pg_restore)/.test(c.line)));
+});
+
+test("a --db-only dry run names what earlier restores kept and plans the database only", async () => {
+  const old = "20261201t000000z";
+  const r = await host();
+  r.on(/^psql .*FROM pg_database WHERE datname LIKE /, { stdout: `n8n_pre_restore_${old}\n\n` });
+  r.dirs.set(`/etc/n8n.pre-restore-${old}`, {});
+  r.dirs.set(`${QDRANT_STORAGE}.pre-restore-${old}`, {});
+  const log = new MemoryLogger();
+  // Without a timeout the plan has the default wait; a dry run waits for nothing.
+  const code = await runRestore(ctxFor(r, log), NAME, { dbOnly: true, dryRun: true });
+  assertEquals(code, 0);
+  assertEquals(log.lines, [
+    `NOTE an earlier restore kept the database n8n_pre_restore_${old}`,
+    `NOTE an earlier restore kept /etc/n8n.pre-restore-${old}`,
+    `NOTE an earlier restore kept ${QDRANT_STORAGE}.pre-restore-${old}`,
+    "preflight passed",
+    `restore from ${F} (database only) (dry run)`,
+    "would n8n: stop",
+    `would postgres: keep n8n as n8n_pre_restore_${TS}, restore db.dump into a new n8n`,
+    "would n8n: start and wait until ready",
+    "dry run: nothing changed",
+  ]);
+  assert(!r.calls.some((c) => /^(systemctl|tar|pg_restore)/.test(c.line)));
+});
+
+test("a failed database restore says so when n8n does not start again", async () => {
+  const r = await host();
+  r.on(/^pg_restore -h/, { code: 1, stderr: "ERROR: boom" })
+    .on("systemctl start n8n", { code: 1, stderr: "Job for n8n.service failed" });
+  const res = await restore(r);
+  assertEquals(res.code, 1);
+  assertEquals(
+    res.lines.at(-1),
+    "ERROR nothing was changed, but n8n did not start again: run systemctl start n8n",
+  );
+});
+
+test("an error from outside the actions propagates and is not reported as a failed action", async () => {
+  const r = await host();
+  const log = new MemoryLogger();
+  const watch = {
+    starting(name: string) {
+      if (name === "n8n: stop") throw new Error("the watch broke");
+    },
+    stopRequested: () => null,
+  };
+  await assertRejects(
+    () =>
+      runRestore(ctxFor(r, log), NAME, {
+        dbOnly: false,
+        dryRun: false,
+        n8nReadyTimeoutMs: 50,
+        watch,
+      }),
+    Error,
+    "the watch broke",
+  );
+  assert(!log.lines.some((l) => l.startsWith("ERROR restore failed")), log.lines.join("\n"));
+  assert(!r.calls.some((c) => /^(systemctl|tar|pg_restore)/.test(c.line)));
 });

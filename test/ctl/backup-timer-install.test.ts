@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "./helpers/assert.ts";
+import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
 import { MemoryLogger } from "../../src/ctl/core/log.ts";
 import type { RunOptions, RunResult } from "../../src/ctl/core/runner.ts";
@@ -294,4 +295,38 @@ test("a config path a unit line cannot hold is refused before any unit is writte
     await assertRejects(() => units.apply(), Error, "cannot be named in a systemd unit");
     assertEquals(r.files.has(SERVICE_PATH), false);
   }
+});
+
+test("a schedule systemd-analyze refuses without a message names its exit code", async () => {
+  const r = host().on(/^systemd-analyze calendar /, { code: 1 });
+  const s = step(backupTimerInstallSteps(ctxFor(r)), "backup timer units");
+  await assertRejects(
+    () => s.apply(),
+    Error,
+    "backup.schedule is not a valid systemd OnCalendar value: systemd-analyze exited 1",
+  );
+  assertEquals(r.files.has(TIMER_PATH), false);
+});
+
+test("units step: a unit file it may not read is an error, not a missing unit", async () => {
+  const r = host();
+  r.files.set(SERVICE_PATH, backupService({ configPath: "/etc/n8nctl/config.yaml" }));
+  r.denied.add(SERVICE_PATH);
+  const s = step(backupTimerInstallSteps(ctxFor(r)), "backup timer units");
+  await assertRejects(() => s.check(), PermissionDeniedError, "permission denied");
+});
+
+test("backup directory: apply on a folder that is already right changes nothing", async () => {
+  const r = host();
+  r.dirs.set("/var/backups/n8n", { mode: 0o700, owner: "root:root" });
+  const mkdir = r.mkdir.bind(r);
+  const made: string[] = [];
+  r.mkdir = (path, opts) => {
+    made.push(path);
+    return mkdir(path, opts);
+  };
+  const ctx = ctxFor(r);
+  await step(backupTimerInstallSteps(ctx), "backup directory").apply();
+  assertEquals(made, []);
+  assertEquals(await ctx.state.createdFolder("/var/backups/n8n"), false);
 });

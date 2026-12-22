@@ -17,6 +17,7 @@ import {
   missingHbaRules,
   postgresInstallSteps,
   postgresSteps,
+  rolePasswordStep,
   scramMatches,
   scramVerifier,
   sqlIdent,
@@ -717,4 +718,111 @@ test("login test: the test table is created inside a transaction that is rolled 
     call.opts.stdin,
     "BEGIN;\nCREATE TABLE public.n8nctl_login_test (id int);\nROLLBACK;\n",
   );
+});
+
+test("scramVerifier refuses a password that is not printable ASCII; scramMatches says no", async () => {
+  for (const pw of ["", "two words", "caf\u00e9", "tab\there"]) {
+    await assertRejects(() => scramVerifier(pw), Error, "password must be printable ASCII");
+    assertFalse(await scramMatches(REAL_VERIFIER, pw));
+  }
+});
+
+test("withHbaRules appends to an empty file and to one that ends in a newline", () => {
+  const rules = hbaRules(DB, USER);
+  assertEquals(withHbaRules("", rules), `${rules.join("\n")}\n`);
+  assertEquals(
+    withHbaRules("local all all peer\n", rules),
+    `local all all peer\n${rules.join("\n")}\n`,
+  );
+});
+
+test("role: with a stored password but no running server, the check waits for it", async () => {
+  const { r, ctx } = setup(new FakePg().installPostgres());
+  r.files.set(N8N_ENV_PATH, "DB_POSTGRESDB_PASSWORD=feedc0de\n");
+  r.running = false;
+  assertEquals(await postgresSteps(ctx, FAST)[2].check(), {
+    state: "needed",
+    reason: "postgres is not running yet",
+  });
+  assertFalse(r.calls.some((c) => c.cmd === "psql"));
+});
+
+test("role: a row without a password column counts as another password", async () => {
+  const { r, ctx } = setup(new FakePg().installPostgres());
+  r.files.set(N8N_ENV_PATH, "DB_POSTGRESDB_PASSWORD=feedc0de\n");
+  const run = r.run.bind(r);
+  r.run = (cmd, args, o) =>
+    cmd === "psql" && /FROM pg_authid/.test(args.at(-1) ?? "")
+      ? Promise.resolve({ code: 0, stdout: "1 0\n", stderr: "" })
+      : run(cmd, args, o);
+  assertEquals(await postgresSteps(ctx, FAST)[2].check(), {
+    state: "needed",
+    reason: "role password differs from the stored one",
+  });
+});
+
+test("pg_hba: apply with every rule present writes nothing and does not reload", async () => {
+  const { r, ctx } = setup(new FakePg().installPostgres());
+  const done = withHbaRules(UBUNTU_HBA, hbaRules(DB, USER));
+  r.files.set(HBA, done);
+  await postgresSteps(ctx, FAST)[5].apply();
+  assertEquals(r.files.get(HBA), done);
+  assertFalse(r.files.has(`${HBA}.n8nctl-orig`));
+  assertEquals(r.reloads, 0);
+});
+
+test("pg_hba: without a stat of the file, the copies are postgres:postgres 640", async () => {
+  const { r, ctx } = setup(new FakePg().installPostgres());
+  r.fileOptions.set(HBA, { mode: 0o600, owner: "root:root" });
+  const stat = r.stat.bind(r);
+  r.stat = (path) => path === HBA ? Promise.resolve(null) : stat(path);
+  await postgresSteps(ctx, FAST)[5].apply();
+  const want = { mode: 0o640, owner: "postgres:postgres" };
+  assertEquals(r.fileOptions.get(HBA), want);
+  assertEquals(r.fileOptions.get(`${HBA}.n8nctl-orig`), want);
+  assertEquals(r.files.get(`${HBA}.n8nctl-orig`), UBUNTU_HBA);
+  assertEquals(r.reloads, 1);
+});
+
+test("login test: needed while psql is not installed", async () => {
+  const { r, ctx } = setup();
+  r.files.set(N8N_ENV_PATH, "DB_POSTGRESDB_PASSWORD=feedc0de\n");
+  assertEquals(await postgresSteps(ctx, FAST)[6].check(), {
+    state: "needed",
+    reason: "psql not installed",
+  });
+});
+
+test("login test: apply returns once the role logs in", async () => {
+  const { r, ctx } = setup(new FakePg().installPostgres());
+  r.files.set(N8N_ENV_PATH, "DB_POSTGRESDB_PASSWORD=feedc0de\n");
+  r.roles.set(USER, { login: true, superuser: false, verifier: await scramVerifier("feedc0de") });
+  r.dbs.set(DB, USER);
+  r.files.set(HBA, withHbaRules(UBUNTU_HBA, hbaRules(DB, USER)));
+  await postgresSteps(ctx, FAST)[6].apply();
+  assertEquals(r.calls.filter((c) => c.args.includes("-h")).length, 1);
+});
+
+test("pg_hba: a SHOW hba_file answer that is not a path is an error", async () => {
+  const { r, ctx } = setup(new FakePg().installPostgres());
+  const run = r.run.bind(r);
+  r.run = (cmd, args, o) =>
+    cmd === "psql" && args.at(-1) === "SHOW hba_file"
+      ? Promise.resolve({ code: 0, stdout: "\n", stderr: "" })
+      : run(cmd, args, o);
+  const hba = postgresSteps(ctx, FAST)[5];
+  await assertRejects(() => hba.check(), Error, "SHOW hba_file gave no path: ");
+  await assertRejects(() => hba.apply(), Error, "SHOW hba_file gave no path: ");
+  assertEquals(r.files.get(HBA), UBUNTU_HBA);
+});
+
+test("rolePasswordStep is the role step of install", async () => {
+  const { r, ctx } = setup(new FakePg().installPostgres());
+  r.files.set(N8N_ENV_PATH, "DB_POSTGRESDB_PASSWORD=feedc0de\n");
+  const step = rolePasswordStep(ctx);
+  assertEquals(step.name, "postgres: role n8n_user");
+  assertEquals(await step.check(), { state: "needed", reason: "role missing" });
+  await step.apply();
+  assert(await scramMatches(r.roles.get(USER)!.verifier!, "feedc0de"));
+  assertEquals(await step.check(), { state: "done" });
 });

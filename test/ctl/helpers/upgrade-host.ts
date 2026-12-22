@@ -66,7 +66,8 @@ export function manifestOf(n8nVersion: string, over: Record<string, unknown> = {
  * etc-n8n.tar.gz brings back the env file, and n8n answers ready unless `ready` is false.
  */
 export class UpgradeHost extends FakeRunner {
-  node = "v24.1.0";
+  /** What `node --version` prints; null: there is no Node.js. */
+  node: string | null = "v24.1.0";
   /** What `apt-get install nodejs` brings; null makes apt fail. */
   aptNode: string | null = "v24.11.1";
   /** What npm installs; undefined: the version asked; null: npm fails and changes nothing. */
@@ -159,7 +160,13 @@ export class UpgradeHost extends FakeRunner {
       return Promise.resolve({ code: 0, stdout: "", stderr: "", ...res });
     };
     const out = (p: string) => this.files.set(p, `${cmd} output`);
-    if (line === "node --version") return recorded({ stdout: `${this.node}\n` });
+    if (line === "node --version") {
+      return recorded(
+        this.node === null
+          ? { code: 127, stderr: "node: command not found" }
+          : { stdout: `${this.node}\n` },
+      );
+    }
     if (cmd === "apt-get" && args.includes("install")) {
       if (this.aptNode === null) return recorded({ code: 100, stderr: "E: broken" });
       this.node = this.aptNode;

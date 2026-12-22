@@ -230,7 +230,9 @@ export function restoreDataActions(
     actions.push({
       name: `postgres: password of ${cfg.postgres.user} from the restored /etc/n8n/n8n.env`,
       async run() {
-        await runSteps([rolePasswordStep(ctx)], { dryRun: false, log: { info() {}, error() {} } });
+        const quiet = () => {};
+        const log = { info: quiet, error: quiet };
+        await runSteps([rolePasswordStep(ctx)], { dryRun: false, log });
       },
     });
   }

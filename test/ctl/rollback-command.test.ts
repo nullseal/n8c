@@ -1,9 +1,9 @@
 import { test } from "node:test";
-import { assert, assertEquals, assertStringIncludes } from "./helpers/assert.ts";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "./helpers/assert.ts";
 import type { ActionWatch } from "../../src/ctl/core/action.ts";
 import { DEFAULT_CONFIG_PATH } from "../../src/ctl/core/config.ts";
 import { MemoryLogger } from "../../src/ctl/core/log.ts";
-import type { UpgradeRecord } from "../../src/ctl/core/state.ts";
+import { STATE_PATH, type UpgradeRecord } from "../../src/ctl/core/state.ts";
 import { runRollback } from "../../src/ctl/commands/rollback.ts";
 import { npmVersionUrl } from "../../src/ctl/modules/system.ts";
 import { QDRANT_STORAGE } from "../../src/ctl/templates/qdrant.ts";
@@ -13,6 +13,7 @@ import {
   FROM,
   KEY,
   manifestOf,
+  PKG,
   PW,
   registryAnswer,
   signalDuring,
@@ -121,7 +122,9 @@ test("rollback BACKUP of the installed version only restores the data", async ()
 test("a rollback dry run checks everything and changes nothing", async () => {
   const r = await upgraded();
   const before = new Map(r.files);
-  const res = await rollback(r, { dryRun: true });
+  // No timeout given: the plan has the default wait of 30 minutes, which a dry run never starts.
+  const log = new MemoryLogger();
+  const res = { code: await runRollback(ctxOn(r, log), null, { dryRun: true }), lines: log.lines };
   assertEquals(res.code, 0, res.lines.join("\n"));
   assertEquals(res.lines.slice(0, 7), [
     `rollback to n8n ${FROM} from ${NAME}`,
@@ -163,6 +166,30 @@ test("rollback without BACKUP needs a recorded upgrade whose backup is still the
   ]);
   const notRoot = (await upgraded()).on("id -u", { stdout: "1000\n" });
   assertEquals(await refused(notRoot), ["rollback must run as root (use sudo)"]);
+  const nothing = await upgraded({ record: false });
+  nothing.files.set(`${F}/manifest.json`, manifestOf(FROM, { status: "incomplete" }));
+  assertEquals(await refused(nothing), [
+    "no upgrade is recorded on this host; name the backup to go back to (sudo n8c " +
+    "ctl rollback BACKUP); complete backups: none",
+  ]);
+});
+
+test("rollback without BACKUP reports a state file it cannot read", async () => {
+  const damaged = await upgraded();
+  damaged.files.set(STATE_PATH, "{");
+  assertEquals(await refused(damaged), [`state file ${STATE_PATH} is not valid JSON`]);
+  // A failure that is not an Error is shown as it is.
+  const odd = await upgraded();
+  const read = odd.readFile.bind(odd);
+  odd.readFile = (p) => p === STATE_PATH ? Promise.reject("EIO") : read(p);
+  assertEquals(await refused(odd), ["EIO"]);
+});
+
+test("rollback refuses a backup whose manifest is gone, before it asks npm", async () => {
+  const r = await upgraded();
+  r.files.delete(`${F}/manifest.json`);
+  assertEquals(await refused(r), [`${F}/manifest.json is missing`]);
+  assert(!r.fetchLog.some((f) => f.url.startsWith("https://registry.npmjs.org/")));
 });
 
 test("rollback refuses what restore refuses, checked against the version it installs", async () => {
@@ -285,4 +312,97 @@ test("a signal during the package stops before the data and lists the change", a
     `ERROR   sh -c 'umask 022 && npm install -g n8n@${TO}'`,
     "ERROR   systemctl start n8n",
   ]);
+});
+
+test("rollback puts back the n8n of a backup when the installed package cannot be read", async () => {
+  const r = await upgraded();
+  r.files.delete(PKG);
+  const res = await rollback(r);
+  assertEquals(upToStatus(res.lines).filter((l) => l.startsWith("run")), [
+    "run   n8n: stop",
+    `run   ${NPM}`,
+    `run   ${CONFIG}`,
+    ...DATA_RUNS,
+    "run   n8n: start and wait until ready",
+  ]);
+  assert(res.lines.includes(`rollback complete: n8n ${FROM} from ${NAME}`), res.lines.join("\n"));
+  assertEquals(r.installed(), FROM);
+  assertEquals(r.files.get(DEFAULT_CONFIG_PATH), yamlAt(FROM));
+  assertEquals(r.lastUpgrade(), { ...RECORD, rolledBackAt: "2026-12-13T03:00:00.000Z" });
+});
+
+test("rollback to the installed version reads engines.node from the installed package", async () => {
+  const bare = await new UpgradeHost(FROM).withVerifier();
+  bare.files.set(`${F}/manifest.json`, manifestOf(FROM));
+  for (const f of FILES) bare.files.set(`${F}/${f}`, f);
+  bare.files.set(PKG, JSON.stringify({ version: FROM }));
+  assertEquals(await refused(bare, NAME), [`cannot read engines.node from ${PKG}: it is missing`]);
+
+  // The package read once for its version, then not again (npm replacing it meanwhile).
+  const gone = await new UpgradeHost(FROM).withVerifier();
+  gone.files.set(`${F}/manifest.json`, manifestOf(FROM));
+  for (const f of FILES) gone.files.set(`${F}/${f}`, f);
+  const read = gone.readFile.bind(gone);
+  let reads = 0;
+  gone.readFile = (p) =>
+    p === PKG && ++reads > 1 ? Promise.reject(new Error("input/output error")) : read(p);
+  assertEquals(await refused(gone, NAME), [
+    `cannot read engines.node from ${PKG}: input/output error`,
+  ]);
+});
+
+test("rollback refuses when it cannot check the disk for npm, or Node.js is missing", async () => {
+  const du = await upgraded();
+  du.on(/^du -sk /, { code: 1, stderr: "du: cannot read directory" });
+  const p = await refused(du);
+  assertEquals(p.length, 1);
+  assertStringIncludes(p[0], "cannot check the free disk: du -sk /usr/lib/node_modules/n8n");
+  assertStringIncludes(p[0], "du: cannot read directory");
+
+  const noNode = await upgraded();
+  noNode.node = null;
+  assertEquals(await refused(noNode), ["Node.js is not installed; run `n8c ctl install` first"]);
+});
+
+test("rollback refuses a config file it cannot read", async () => {
+  const r = await upgraded();
+  r.denied.add(DEFAULT_CONFIG_PATH);
+  assertEquals(await refused(r), [
+    `cannot write n8n.version into ${DEFAULT_CONFIG_PATH}: permission denied`,
+  ]);
+});
+
+test("an error from outside the actions propagates and is not reported as a failed rollback", async () => {
+  const r = await upgraded();
+  const watch: ActionWatch = {
+    starting(name) {
+      if (name === "n8n: stop") throw new Error("the watch broke");
+    },
+    stopRequested: () => null,
+  };
+  const log = new MemoryLogger();
+  await assertRejects(
+    () => runRollback(ctxOn(r, log), null, { dryRun: false, n8nReadyTimeoutMs: 50, watch }),
+    Error,
+    "the watch broke",
+  );
+  assert(!log.lines.some((l) => l.startsWith("ERROR rollback failed")), log.lines.join("\n"));
+  assertEquals(r.changes(), []);
+});
+
+test("a rollback that cannot record itself in the state file says so and exits 1", async () => {
+  const r = await upgraded();
+  const write = r.writeFile.bind(r);
+  r.writeFile = (p, content, opts) =>
+    p === STATE_PATH ? Promise.reject(new Error("read-only file system")) : write(p, content, opts);
+  const res = await rollback(r);
+  assertEquals(res.code, 1);
+  const lines = upToStatus(res.lines);
+  assertEquals(lines.slice(lines.indexOf("run   n8n: start and wait until ready") + 1, -4), [
+    "ERROR could not record the rollback in the state file: read-only file system",
+    `rollback complete: n8n ${FROM} from ${NAME}`,
+  ]);
+  assertEquals(r.installed(), FROM);
+  assertEquals(r.lastUpgrade(), RECORD);
+  assert(res.lines.includes("status:"));
 });

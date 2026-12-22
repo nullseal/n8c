@@ -8,6 +8,7 @@ import {
   postgresServerVersion,
   preRestoreName,
   restoreDatabaseAction,
+  schemaDumpCheck,
 } from "../../src/ctl/modules/postgres.ts";
 import { ctxFor, exampleConfig } from "./helpers/helpers.ts";
 
@@ -124,4 +125,51 @@ test("a failed rename changes nothing else", async () => {
     "in use",
   );
   assert(!lines(r).some((l) => l.startsWith("pg_restore") || l.includes("CREATE DATABASE")));
+});
+
+test("databaseSizeBytes refuses an answer that is not a number", async () => {
+  const r = new FakeRunner().on(/^psql .* -c SELECT pg_database_size\('n8n'\)$/, {
+    stdout: "n/a\n",
+  });
+  await assertRejects(() => databaseSizeBytes(r, "n8n"), Error, "no size for the database n8n");
+});
+
+test("the restore reports a failure that is not an Error, and one while putting the old database back", async () => {
+  const failing = (refuse: RegExp, why: string) => {
+    const r = host();
+    const run = r.run.bind(r);
+    r.run = (cmd, args, o) => refuse.test(args.at(-1) ?? "") ? Promise.reject(why) : run(cmd, args, o);
+    return r;
+  };
+  const created = failing(/^CREATE DATABASE /, "create refused");
+  await assertRejects(
+    () => restoreDatabaseAction(ctxFor(created), "/b/db.dump", TS).run(),
+    Error,
+    "create refused; the database n8n is as it was",
+  );
+
+  const both = failing(/^(CREATE|DROP) DATABASE /, "server gone");
+  const e = await assertRejects(() => restoreDatabaseAction(ctxFor(both), "/b/db.dump", TS).run());
+  assertEquals(
+    (e as Error).message,
+    "server gone; then could not put the old database back (server gone): it is kept as " +
+      "n8n_pre_restore_20261220t023000z",
+  );
+});
+
+test("schemaDumpCheck dumps the schema as the n8n role to nowhere, and fails with the reason", async () => {
+  const r = host();
+  await schemaDumpCheck(r, exampleConfig());
+  const dump = r.calls.find((c) => c.cmd === "pg_dump")!;
+  assertEquals(
+    dump.line,
+    "pg_dump -h 127.0.0.1 -p 5432 -U n8n_user -d n8n --schema-only -f /dev/null",
+  );
+  assertEquals(dump.opts.env?.PGPASSWORD, PW);
+  const bad = host().on(/^pg_dump /, { code: 1, stderr: "permission denied for table x" });
+  await assertRejects(
+    () => schemaDumpCheck(bad, exampleConfig()),
+    Error,
+    "permission denied for table x",
+  );
 });

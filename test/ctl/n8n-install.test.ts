@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "./helpers/assert.ts";
 import { N8N_ENV_PATH } from "../../src/ctl/core/db-password.ts";
+import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
 import { MemoryLogger } from "../../src/ctl/core/log.ts";
 import { LoggingRunner } from "../../src/ctl/core/logging-runner.ts";
@@ -692,4 +693,160 @@ test("n8nPackageAction installs the version and names how to put the old one bac
     Error,
     "npm installed n8n 2.49.9, expected 2.50.16",
   );
+});
+
+test("an unreadable or broken package.json stops the package step instead of reinstalling", async () => {
+  const h = await Host.installed();
+  const step = n8nInstallSteps(ctxFor(h), FAST)[2];
+  for (const text of ["{", JSON.stringify({ name: "n8n", version: 3 })]) {
+    h.files.set(PKG, text);
+    await assertRejects(() => step.check(), Error, `${PKG} has no version`);
+    await assertRejects(() => step.apply(), Error, `${PKG} has no version`);
+  }
+  h.files.set(PKG, JSON.stringify({ version: "2.49.9" }));
+  h.denied.add(PKG);
+  await assertRejects(() => step.check(), PermissionDeniedError, "permission denied");
+  assertEquals(h.calls.filter((c) => c.cmd === "sh"), []);
+});
+
+test("a failing npm prefix -g is reported with npm's message", async () => {
+  const h = new Host();
+  const run = h.run.bind(h);
+  h.run = (cmd, args, o) =>
+    cmd === "npm"
+      ? Promise.resolve({ code: 1, stdout: "", stderr: "npm ERR! config broken" })
+      : run(cmd, args, o);
+  const step = n8nInstallSteps(ctxFor(h), FAST)[2];
+  await assertRejects(() => step.check(), Error, "npm prefix -g exited 1: npm ERR! config broken");
+});
+
+test("user step: a user n8n without its group gets only the group", async () => {
+  const h = new Host();
+  h.user = "n8n:x:998:998::/var/lib/n8n:/usr/sbin/nologin";
+  const step = n8nInstallSteps(ctxFor(h), FAST)[0];
+  assertEquals(await step.check(), { state: "needed", reason: "create system group n8n" });
+  await step.apply();
+  assertEquals(h.calls.map((c) => c.line).filter((l) => MUTATING.test(l)), [
+    "groupadd --system n8n",
+  ]);
+  assertEquals(await step.check(), { state: "done" });
+});
+
+test("npm install refuses an odd mktemp path for its cache and runs nothing", async () => {
+  const h = new Host();
+  h.on(/^mktemp -d /, { stdout: "/tmp/elsewhere\n" });
+  const step = n8nInstallSteps(ctxFor(h), FAST)[2];
+  await assertRejects(() => step.apply(), Error, "mktemp gave an odd path: /tmp/elsewhere");
+  assertEquals(h.calls.filter((c) => c.cmd === "sh"), []);
+});
+
+test("npm install that leaves no package or no n8n binary is an error", async () => {
+  const h = new Host();
+  const run = h.run.bind(h);
+  h.run = async (cmd, args, o) => {
+    const res = await run(cmd, args, o);
+    if (cmd === "sh") h.files.delete(PKG);
+    return res;
+  };
+  const step = n8nInstallSteps(ctxFor(h), FAST)[2];
+  await assertRejects(() => step.apply(), Error, "npm installed n8n nothing, expected 2.49.9");
+
+  const noBin = new Host();
+  const runNoBin = noBin.run.bind(noBin);
+  noBin.run = async (cmd, args, o) => {
+    const res = await runNoBin(cmd, args, o);
+    if (cmd === "sh") noBin.files.delete(BIN);
+    return res;
+  };
+  await assertRejects(
+    () => n8nInstallSteps(ctxFor(noBin), FAST)[2].apply(),
+    Error,
+    `n8n installed but ${BIN} is missing`,
+  );
+  // The npm cache goes either way.
+  assertEquals([...noBin.files.keys()].filter((k) => k.startsWith(NPM_CACHE)), []);
+});
+
+test("env file: n8n.smtp without an smtpPassword in the operator secrets is needed, and refused", async () => {
+  const h = await Host.installed();
+  h.files.delete(OPERATOR_SECRETS_PATH);
+  const step = n8nInstallSteps(ctxFor(h), FAST)[4];
+  const why = `n8n.smtp is set but ${OPERATOR_SECRETS_PATH} has no smtpPassword`;
+  assertEquals(await step.check(), { state: "needed", reason: `write ${N8N_ENV_PATH} (${why})` });
+  const before = h.files.get(N8N_ENV_PATH);
+  await assertRejects(() => step.apply(), Error, why);
+  assertEquals(h.files.get(N8N_ENV_PATH), before);
+});
+
+test("unit step: apply refuses to write a unit whose n8n binary is missing", async () => {
+  const h = new Host();
+  const step = n8nInstallSteps(ctxFor(h), FAST)[5];
+  await assertRejects(() => step.apply(), Error, `${BIN} is missing`);
+  assertEquals(h.files.has(UNIT_PATH), false);
+});
+
+test("waitForN8n: a unit that restarted, but fewer times than allowed, times out as restarting", async () => {
+  const h = await Host.installed();
+  h.responses.delete(READY);
+  const wait = () =>
+    assertRejects(
+      () => waitForN8n(ctxFor(h), { readyTimeoutMs: 20, readyIntervalMs: 1 }),
+      N8nNotReady,
+    );
+  h.activeState = "activating";
+  h.subState = "auto-restart";
+  h.nRestarts = 1;
+  const once = await wait();
+  assertEquals(once.kind, "restarting");
+  assertEquals(
+    once.message,
+    "n8n is not ready after 0 s and keeps restarting (1 restarts); see `journalctl -u n8n`",
+  );
+  // Restarted before, running again now: still a restart loop, not a slow first start.
+  h.activeState = "active";
+  h.subState = "running";
+  h.nRestarts = 2;
+  assertEquals((await wait()).kind, "restarting");
+});
+
+test("waitForN8n: a unit systemctl cannot show, or shows without NRestarts, is named as unknown", async () => {
+  const h = await Host.installed();
+  h.responses.delete(READY);
+  const run = h.run.bind(h);
+  let show: RunResult = { code: 1, stdout: "", stderr: "Failed to connect to bus" };
+  h.run = (cmd, args, o) =>
+    cmd === "systemctl" && args[0] === "show" ? Promise.resolve(show) : run(cmd, args, o);
+  const opts = { readyTimeoutMs: 20, readyIntervalMs: 1 };
+  const unknown = await assertRejects(() => waitForN8n(ctxFor(h), opts), N8nNotReady);
+  assertEquals(unknown.kind, "timeout");
+  assertStringIncludes(unknown.message, "the unit is unknown.");
+  // The service step reads the same properties: nothing known means start it.
+  assertEquals((await n8nInstallSteps(ctxFor(h), FAST)[6].check()).state, "needed");
+
+  show = { code: 0, stdout: "ActiveState=activating\nSubState=auto-restart\n", stderr: "" };
+  const loop = await assertRejects(() => waitForN8n(ctxFor(h), opts), N8nNotReady);
+  assertEquals(loop.kind, "restarting");
+  assertStringIncludes(loop.message, "keeps restarting (? restarts)");
+});
+
+test("user step: a failing getent is an error, not a missing user", async () => {
+  const h = new Host();
+  const run = h.run.bind(h);
+  h.run = (cmd, args, o) =>
+    [cmd, ...args].join(" ") === "getent passwd n8n"
+      ? Promise.resolve({ code: 1, stdout: "", stderr: "getent: broken nsswitch" })
+      : run(cmd, args, o);
+  const step = n8nInstallSteps(ctxFor(h), FAST)[0];
+  await assertRejects(() => step.check(), Error, "getent passwd n8n exited 1: getent: broken nsswitch");
+  assertEquals(h.calls.map((c) => c.line).filter((l) => MUTATING.test(l)), []);
+});
+
+test("env file: needed while the encryption key is missing", async () => {
+  const h = new Host();
+  const step = n8nInstallSteps(ctxFor(h), FAST)[4];
+  assertEquals(await step.check(), {
+    state: "needed",
+    reason: `write ${N8N_ENV_PATH} (${N8N_KEY_PATH} is missing)`,
+  });
+  await assertRejects(() => step.apply(), Error, `${N8N_KEY_PATH} is missing`);
 });

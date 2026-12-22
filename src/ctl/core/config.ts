@@ -238,7 +238,8 @@ export class ConfigError extends Error {
 export function parseConfig(text: string): Config {
   let raw: unknown;
   try {
-    raw = parse(text);
+    // Merge keys (`<<: *anchor`) as n8nctl read them; YAML 1.2 alone keeps `<<` as a key.
+    raw = parse(text, { merge: true });
   } catch (e) {
     const line = /line (\d+)/.exec(e instanceof Error ? e.message : "");
     throw new ConfigError([line ? `not valid YAML at line ${line[1]}` : "not valid YAML"]);

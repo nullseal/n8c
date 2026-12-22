@@ -434,3 +434,71 @@ test("valueProblem checks one value against the schema at its path", () => {
   assertEquals(valueProblem(["backup", "directory"], "/var/backups") !== null, true);
   assertThrows(() => valueProblem(["n8n", "nope"], 1), Error, "no config key n8n.nope");
 });
+
+test("a merge key merges the anchored map, as n8nctl read it; the block's own keys win", () => {
+  const sum = "4df4cdfa9db20fcb49b470b35d0d001a9c4ec7ac28bfb3df4f24545524271e67";
+  const written = EXAMPLE_YAML.replace("  # webUi:\n", "  webUi:\n")
+    .replace("  #   version: 0.2.12\n", "    version: 0.2.12\n")
+    .replace(`  #   sha256: ${WEB_UI_SUM}\n`, `    sha256: ${WEB_UI_SUM}\n`);
+  const merged = written
+    .replace(
+      "  memoryHigh: 2G # systemd MemoryHigh for the n8n service\n" +
+        "  memoryMax: 2500M # systemd MemoryMax for the n8n service\n",
+      "  <<: [{ memoryHigh: 2G }, { memoryHigh: 1G, memoryMax: 2500M }]\n",
+    )
+    .replace(
+      /^qdrant:\n[\s\S]*?\n\n/m,
+      [
+        "qdrant:",
+        "  <<: &release",
+        "    version: 1.18.1",
+        `    sha256: ${sum}`,
+        "  httpPort: 6333",
+        "  grpcPort: 6334",
+        "  webUi:",
+        "    <<: *release",
+        "    version: 0.2.12",
+        `    sha256: ${WEB_UI_SUM}`,
+        "",
+        "",
+      ].join("\n"),
+    );
+  assert(!merged.includes("memoryHigh: 2G #") && merged.includes("<<: *release"), merged);
+  const cfg = parseConfig(merged);
+  assertEquals(cfg, parseConfig(written));
+  assertEquals(cfg.n8n.memoryHigh, "2G");
+  assertEquals(cfg.qdrant.webUi, { version: "0.2.12", sha256: WEB_UI_SUM });
+
+  // A quoted "<<" is a plain key, which the schema refuses; nothing merges.
+  assertEquals(problems(merged.replace("  <<: [{", "  '<<': [{")), [
+    "n8n.memoryHigh: Required",
+    "n8n.memoryMax: Required",
+    "n8n: Unrecognized key(s) in object: '<<'",
+  ]);
+});
+
+test("a merge of something else than a map, or an alias of no anchor, is not valid YAML", () => {
+  assertEquals(problems(EXAMPLE_YAML.replace("  port: 5678\n", "  <<: leakvalue\n")), [
+    "not valid YAML",
+  ]);
+  assertEquals(problems(EXAMPLE_YAML.replace("port: 5678", "port: *leakvalue")), [
+    "not valid YAML",
+  ]);
+});
+
+test("a file that is not a mapping is refused at (root)", () => {
+  assertEquals(problems(""), ["(root): Expected object, received null"]);
+  assertEquals(problems("- n8n\n"), ["(root): Expected object, received array"]);
+});
+
+test("isIPAddress is false for what a URL refuses as an address", () => {
+  for (const h of [":::", "[1:2]", "999999999999", "1..2"]) assert(!isIPAddress(h), h);
+});
+
+test("valueProblem refuses a path that goes on past a value", () => {
+  assertThrows(
+    () => valueProblem(["n8n", "version", "major"], 2),
+    Error,
+    "no config key n8n.version.major",
+  );
+});

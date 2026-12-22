@@ -1,15 +1,18 @@
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "./helpers/assert.ts";
+import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
 import type { RunOptions, RunResult } from "../../src/ctl/core/runner.ts";
 import { STATE_PATH } from "../../src/ctl/core/state.ts";
 import { runSteps, type Step } from "../../src/ctl/core/step.ts";
 import { MemoryLogger } from "../../src/ctl/core/log.ts";
 import {
+  foreignVhostProblem,
   IPV6_PROBE,
   NGINX_DEFAULT_LINK,
   NGINX_VHOST,
   NGINX_VHOST_LINK,
+  nginxChecks,
   nginxInstallSteps,
 } from "../../src/ctl/modules/nginx.ts";
 import { nginxVhost } from "../../src/ctl/templates/nginx.ts";
@@ -646,4 +649,86 @@ test("a run that dies between a vhost change and the reload leaves the reload ow
 
 test("without the nginx block there are no nginx steps", () => {
   assertEquals(nginxInstallSteps(ctxFor(host(), new MemoryLogger(), noNginxConfig())), []);
+});
+
+test("without IPv6 a failed download is reported, not worked around", async () => {
+  // apt fails before dpkg touches nginx: not installed, so not the IPv6 start failure.
+  const r = host();
+  r.files.delete(IPV6_PROBE);
+  const run = r.run.bind(r);
+  r.run = (cmd, args, o) => {
+    const line = [cmd, ...args].join(" ");
+    if (line !== APT_INSTALL) return run(cmd, args, o);
+    r.calls.push({ cmd, args, opts: o ?? {}, line });
+    return Promise.resolve({ code: 100, stdout: "", stderr: "E: Failed to fetch nginx\n" });
+  };
+  await assertRejects(
+    () => step(nginxInstallSteps(ctxFor(r), { apt: NO_WAIT }), "install nginx").apply(),
+    Error,
+    "E: Failed to fetch nginx",
+  );
+  assertEquals(lines(r).filter((l) => l === APT_INSTALL).length, 3);
+  assert(lines(r).includes("dpkg-query -W -f=${Status} nginx"));
+  assertEquals(lines(r).some((l) => l.startsWith("rm ")), false);
+});
+
+test("vhost step: a vhost file it may not read is an error, not a missing vhost", async () => {
+  const r = await installed();
+  r.denied.add(NGINX_VHOST);
+  await assertRejects(
+    () => step(nginxInstallSteps(ctxFor(r)), "nginx vhost n8n").check(),
+    PermissionDeniedError,
+    "permission denied",
+  );
+});
+
+test("a failed nginx -t with a missing link puts the vhost back and removes the new link", async () => {
+  const r = await installed();
+  const before = r.files.get(NGINX_VHOST);
+  r.links.delete(NGINX_VHOST_LINK);
+  const ctx = ctxFor(r);
+  ctx.cfg.nginx!.certificate = "/etc/ssl/certs/missing.crt";
+  r.nginxTest = { code: 1, stderr: NGINX_T_FAILED };
+  await assertRejects(
+    () => step(nginxInstallSteps(ctx), "nginx vhost n8n").apply(),
+    Error,
+    "(restored the previous vhost)",
+  );
+  assertEquals(r.files.get(NGINX_VHOST), before);
+  assertEquals(r.links.has(NGINX_VHOST_LINK), false);
+  assertEquals(lines(r).filter((l) => /^(ln|rm|nginx)/.test(l)), [
+    `ln -s ${NGINX_VHOST} ${NGINX_VHOST_LINK}`,
+    "nginx -t",
+    `rm -f ${NGINX_VHOST_LINK}`,
+  ]);
+});
+
+test("nginx running step: an active nginx that is not enabled is needed", async () => {
+  const r = await installed();
+  r.enabled = false;
+  const s = step(nginxInstallSteps(ctxFor(r)), "nginx running");
+  assertEquals(await s.check(), { state: "needed", reason: "nginx is active, not enabled" });
+  await s.apply();
+  assertEquals(await s.check(), { state: "done" });
+});
+
+test("foreignVhostProblem: only a sites-enabled/n8n that is not n8c's link is a problem", async () => {
+  const r = host();
+  assertEquals(await foreignVhostProblem(r), null);
+  r.links.set(NGINX_VHOST_LINK, NGINX_VHOST);
+  assertEquals(await foreignVhostProblem(r), null);
+  r.links.set(NGINX_VHOST_LINK, "/etc/nginx/sites-available/other");
+  assertEquals(
+    await foreignVhostProblem(r),
+    `${NGINX_VHOST_LINK} exists and is not n8c's link to ${NGINX_VHOST}; n8c will not replace it`,
+  );
+});
+
+test("nginxChecks: the version from nginx -v and the service state", async () => {
+  const r = await installed();
+  r.on("nginx -v", { stderr: "nginx version: nginx/1.24.0 (Ubuntu)\n" });
+  assertEquals(await nginxChecks(r), [
+    { name: "nginx version", ok: true, detail: "nginx version: nginx/1.24.0 (Ubuntu)" },
+    { name: "service nginx", ok: true, detail: "active, enabled, 0 restarts" },
+  ]);
 });

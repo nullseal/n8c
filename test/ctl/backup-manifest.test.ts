@@ -1,7 +1,9 @@
 import { test } from "node:test";
-import { assertEquals, assertRejects } from "./helpers/assert.ts";
+import { assertEquals, assertRejects, assertThrows } from "./helpers/assert.ts";
+import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
 import {
+  backupChecks,
   backupFolderName,
   listBackups,
   type Manifest,
@@ -9,8 +11,10 @@ import {
   pruneList,
   readManifest,
 } from "../../src/ctl/modules/backup.ts";
+import { exampleConfig } from "./helpers/helpers.ts";
 
 const DIR = "/var/backups/n8n";
+const SHA = "a".repeat(64);
 
 export function manifest(over: Partial<Manifest> = {}): Manifest {
   return {
@@ -113,4 +117,98 @@ test("pruneList never deletes the folder just written", () => {
   // An older-named folder written last (clock went back) still survives, and counts.
   const list = [b(1, "complete"), b(2, "complete"), b(3, "complete")];
   assertEquals(pruneList(list, 1, b(1, null).name), [b(2, null).name, b(3, null).name]);
+});
+
+test("parseManifest names each malformed field", () => {
+  const bad: [string, string][] = [
+    ["null", "not an object"],
+    ["[]", "not an object"],
+    ["3", "not an object"],
+    [JSON.stringify({ ...manifest(), n8nRunning: "yes" }), "bad n8nRunning"],
+    [JSON.stringify({ ...manifest(), files: undefined }), "bad files"],
+    [JSON.stringify({ ...manifest(), files: null }), "bad files"],
+    [JSON.stringify({ ...manifest(), files: [] }), "bad files"],
+    [JSON.stringify({ ...manifest(), files: { "x.tar": { size: 1, sha256: SHA } } }), "bad files entry x.tar"],
+    [JSON.stringify({ ...manifest(), qdrantCollections: "docs" }), "bad qdrantCollections"],
+    [JSON.stringify({ ...manifest(), qdrantCollections: ["docs", 2] }), "bad qdrantCollections"],
+    [JSON.stringify({ ...manifest(), warnings: null }), "bad warnings"],
+  ];
+  for (const [text, why] of bad) {
+    assertThrows(() => parseManifest(text), Error, why);
+  }
+  const files = { "db.dump": { size: 7, sha256: SHA } };
+  assertEquals(parseManifest(JSON.stringify(manifest({ files }))).files, files);
+});
+
+test("readManifest passes on an error other than a missing file", async () => {
+  const r = new FakeRunner();
+  r.files.set(`${DIR}/x/manifest.json`, JSON.stringify(manifest()));
+  r.denied.add(DIR);
+  await assertRejects(() => readManifest(r, `${DIR}/x`), PermissionDeniedError, "permission denied");
+});
+
+test("readManifest names the file and the reason for a broken manifest", async () => {
+  const r = new FakeRunner();
+  r.files.set(`${DIR}/x/manifest.json`, JSON.stringify({ ...manifest(), formatVersion: 9 }));
+  await assertRejects(
+    () => readManifest(r, `${DIR}/x`),
+    Error,
+    `${DIR}/x/manifest.json: unknown formatVersion 9`,
+  );
+});
+
+const cfg = exampleConfig();
+const NOW = new Date("2026-12-13T08:30:00Z");
+const NEWEST = `${DIR}/20261213T023000Z_2.49.9`;
+
+test("newest backup: broken, incomplete, undated, then a complete one", async () => {
+  const r = new FakeRunner();
+  const newest = async () => (await backupChecks(r, cfg, NOW))[0].detail;
+  r.files.set(`${NEWEST}/manifest.json`, "{");
+  assertEquals(await newest(), "20261213T023000Z_2.49.9 has no readable manifest");
+  r.files.set(`${NEWEST}/manifest.json`, JSON.stringify(manifest({ status: "incomplete" })));
+  assertEquals(await newest(), "20261213T023000Z_2.49.9 is incomplete");
+  r.files.set(`${NEWEST}/manifest.json`, JSON.stringify({ status: "complete", createdAt: "soon" }));
+  assertEquals((await backupChecks(r, cfg, NOW))[0], {
+    name: "newest backup",
+    ok: false,
+    detail: "20261213T023000Z_2.49.9 has no readable manifest",
+  });
+  r.files.set(`${NEWEST}/manifest.json`, JSON.stringify(manifest()));
+  assertEquals((await backupChecks(r, cfg, NOW))[0], {
+    name: "newest backup",
+    ok: true,
+    detail: "20261213T023000Z_2.49.9, 6 hours old",
+  });
+});
+
+test("newest backup: a folder it cannot list is reported, whatever was thrown", async () => {
+  const r = new FakeRunner();
+  r.denied.add(DIR);
+  assertEquals((await backupChecks(r, cfg, NOW))[0], {
+    name: "newest backup",
+    ok: false,
+    detail: "cannot check: permission denied",
+  });
+  r.listDir = () => Promise.reject("listing refused");
+  assertEquals((await backupChecks(r, cfg, NOW))[0], {
+    name: "newest backup",
+    ok: false,
+    detail: "cannot check: listing refused",
+  });
+});
+
+test("backup timer check: only an enabled timer counts, not a static one", async () => {
+  const r = new FakeRunner().on("systemctl is-enabled n8nctl-backup.timer", { stdout: "static\n" });
+  assertEquals((await backupChecks(r, cfg, NOW))[1], {
+    name: "backup timer",
+    ok: false,
+    detail: "not enabled",
+  });
+  r.on("systemctl is-enabled n8nctl-backup.timer", { stdout: "enabled\n" });
+  assertEquals((await backupChecks(r, cfg, NOW))[1], {
+    name: "backup timer",
+    ok: true,
+    detail: "enabled",
+  });
 });
