@@ -39,7 +39,7 @@ function manifest(over: Record<string, unknown> = {}) {
 }
 
 /** The question whether the live database is there. */
-const EXISTS = /^psql .*SELECT 1 FROM pg_database WHERE datname = 'n8n'$/;
+const EXISTS = /^psql .*SELECT 1 FROM pg_database WHERE datname = '\w+'$/;
 
 /** Unpacking etc-n8n.tar.gz brings back the env file, as the real archive would. */
 class RestoreHost extends FakeRunner {

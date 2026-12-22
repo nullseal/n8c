@@ -16,6 +16,7 @@ import {
 import { installedN8nVersion, waitForN8n } from "../modules/n8n.ts";
 import { restoreN8nFilesActions } from "../modules/n8n-backup.ts";
 import {
+  databaseExists,
   databaseSizeBytes,
   preRestoreName,
   restoreDatabaseAction,
@@ -140,6 +141,14 @@ export async function restorePreflight(
   }
   if ((await runner.run("pg_isready", ["-q"])).code !== 0) {
     problems.push("postgres does not accept connections");
+  } else if (!(await databaseExists(runner, cfg.postgres.database))) {
+    // Stopped first: install starts a stopped n8n afresh, but gives up on one that kept crashing.
+    problems.push(
+      `the database ${cfg.postgres.database} is missing, and a restore needs one to put aside; run ` +
+        "`systemctl stop n8n`, then `n8c ctl install`, which creates it empty and starts n8n on " +
+        "it, then restore again right away",
+    );
+    notes.push(...await leftovers(ctx));
   }
   if (problems.length > 0) return { problems, notes, manifest };
 

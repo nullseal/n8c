@@ -389,12 +389,7 @@ function schemaStep(ctx: InstallContext): Step {
     async check() {
       const down = await notRunning(runner);
       if (down) return down;
-      const exists = await adminQuery(
-        runner,
-        "postgres",
-        `SELECT 1 FROM pg_database WHERE datname = ${sqlLiteral(database)}`,
-      );
-      if (exists === "") return needed("database missing");
+      if (!(await databaseExists(runner, database))) return needed("database missing");
       const ok = await adminQuery(
         runner,
         database,
@@ -572,6 +567,12 @@ export async function postgresChecks(runner: Runner): Promise<CheckItem[]> {
 }
 
 // --- backup and restore -------------------------------------------------------------------
+
+/** Whether the server has the database, asked as the `postgres` system user. */
+export async function databaseExists(runner: Runner, database: string): Promise<boolean> {
+  const sql = `SELECT 1 FROM pg_database WHERE datname = ${sqlLiteral(database)}`;
+  return await adminQuery(runner, "postgres", sql) !== "";
+}
 
 /** Size of a database in bytes, asked as the `postgres` system user. */
 export async function databaseSizeBytes(runner: Runner, database: string): Promise<number> {

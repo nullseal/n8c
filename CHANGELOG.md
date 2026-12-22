@@ -78,6 +78,8 @@
 - The commands that a failed `restore` or `rollback` prints may be run twice. Each line that deletes or
   renames acts only while the kept copy is there; a second round used to delete what the first one had put
   back. They also quote the names of the database and its user, so names such as `order` and `user` work.
+- `restore` and `rollback` refuse, before they change anything, when the live database is missing (exit 1),
+  and say to run `systemctl stop n8n` and `install` first. They ended with an error of `psql` and exit 2.
 
 ### Known limits
 

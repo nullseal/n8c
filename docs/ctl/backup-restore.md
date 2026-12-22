@@ -146,9 +146,9 @@ cannot decrypt the credentials in the restored database. Restore such a backup w
 It refuses, before it changes anything, a backup that is incomplete, has a file whose size or
 sha256 differs from the manifest, holds another database than `postgres.database`, or was made by a
 newer n8n (or, without `--db-only`, a newer qdrant) than the installed one. It also refuses when a
-file is missing, `/etc/n8n/n8n.env` holds no database password, Postgres is down, or there is not
-enough free disk. A backup of an older n8n
-is allowed, with a `NOTE`: n8n migrates the database when it starts.
+file is missing, `/etc/n8n/n8n.env` holds no database password, Postgres is down, the live database is
+missing (section 8), or there is not enough free disk. A backup of an older n8n is allowed,
+with a `NOTE`: n8n migrates the database when it starts.
 
 Nothing is deleted. At the end it prints one `kept` line for each thing it renamed aside, with the
 command that removes it. Check n8n first (log in, open a workflow, run a credential test), then
@@ -230,6 +230,7 @@ timer's unit instead: `sudo systemctl start n8nctl-backup.service`.
 | `FAIL newest backup ... <name>, N hours old` | No backup for 48 hours: the timer is not running, or it keeps failing |
 | `ERROR preflight: <name> is not a backup in <dir>; complete backups: ...` | Use one of the names listed |
 | `ERROR preflight: ... does not match its sha256 in the manifest` | The file changed or the copy is broken; use another backup |
+| `ERROR preflight: the database <name> is missing, ...` | Run `sudo systemctl stop n8n`, then `sudo n8c ctl install`: it creates the database, empty, and starts n8n on it. Restore right after that: until then n8n shows its owner setup page. If a `NOTE` names a database an earlier restore kept, that is the old data |
 
 ## 9. Known limits
 
