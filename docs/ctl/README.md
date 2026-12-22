@@ -6,7 +6,8 @@ as root on that host. The rest of n8c manages what lives inside n8n (workflows, 
 from a laptop or CI; `ctl` manages the host itself. The two do not overlap.
 
 `n8c ctl` is n8nctl 0.5.1, moved into n8c. It keeps n8nctl's steps, checks, files, exit codes and host
-paths. Only the tool's name in its messages changed.
+paths. The tool's name in its messages changed, and the fixes that the
+[changelog](../../CHANGELOG.md) lists under "Fixed compared with n8nctl 0.5.1".
 
 The guides, in the order of work:
 
@@ -145,6 +146,10 @@ The backup timer and the guides depend on these codes. n8c's own commands exit 1
 `another n8c ctl run holds the lock (pid N)`, exit 1. The kernel drops the lock when the run ends, so
 a crashed run leaves no stale lock. A dry run takes no lock.
 
+After a `restore` or `rollback` that was cut off or failed half-way, none of them runs until the host
+is put back. Each prints what happened and the commands to run, and exits 1; so do their dry runs. n8n
+does not start meanwhile ([backup-restore.md](backup-restore.md), section 4).
+
 Each real run writes its log to `/var/log/n8nctl/<time>-<command>.log`, readable by root only: the
 console lines plus every command it ran and its exit code. Never stdin, environment values or file
 contents, which is where secrets travel.
@@ -192,7 +197,8 @@ binary is n8c's.
 | `/etc/n8nctl/config.yaml` | The config |
 | `/etc/n8nctl/secrets.yaml` | The SMTP password (root 600) |
 | `/var/lib/n8nctl/state.json` | What `n8c ctl` installed, the folders it created and the last upgrade (root 600) |
-| `/var/lib/n8nctl/pending/` | Restarts and reloads a run still owes a service, so that the next run does them |
+| `/var/lib/n8nctl/pending/` | Restarts and reloads a run still owes a service, so that the next run does them. `restore` there is the record of an unfinished restore or rollback |
+| `/etc/systemd/system/n8n.service.d/n8nctl-restore.conf` | Only during a restore or rollback, and after an unfinished one: keeps n8n from starting |
 | `/var/log/n8nctl/` | One log per run that changes the host |
 | `/run/n8nctl.lock` | The host-wide lock; it holds the pid of the run that has it |
 | `/etc/systemd/system/n8nctl-backup.service` | One backup: `ExecStart=/usr/local/bin/n8c ctl backup --config <path>` |
@@ -228,6 +234,26 @@ own work from software it must not take over; a host that n8nctl installed reads
   end-to-end suites run the binary.
 - The npm package carries the `ctl` code too, which is of no use on a laptop.
 - No test runs on a real server. The end-to-end suites run in containers.
+- A second `rollback` without a name restores the same backup again. Its `NOTE` says that what n8n
+  stored since that backup is lost.
+- The commands that messages name, such as `sudo n8c ctl rollback` after a failed upgrade, leave out
+  `--config`. Add it when your config is not at the default path.
+- A backup run by hand and killed while qdrant writes its snapshot can leave the snapshot in
+  `/var/lib/qdrant/snapshots`.
+- When the installed n8n's version cannot be read, `restore` skips the check that the backup is not of
+  a newer n8n.
+- The disk estimate of a backup counts `/etc/n8n` or `/var/lib/n8n` as 0 when it is a symbolic link.
+- With the `nginx` block, a second `install` removes any symbolic link at
+  `/etc/nginx/sites-enabled/default`, also one of yours.
+- The same port for two services, or 5432 for n8n or qdrant, is not refused before `install` starts.
+- `discover` puts values of the host into the config's comments as they are, so terminal escape
+  characters in them reach the screen.
+- `discover` runs `nginx -T`, which creates nginx's log files when they are missing.
+- `upgrade` and `rollback` replace a `config.yaml` that is a symbolic link with a file.
+- Supply chain: n8n is pinned by its version only, and its dependencies are not pinned; npm runs their
+  install scripts as root. `npm run build:server` does not check the Deno runtime it downloads, and
+  `SHA256SUMS` is not signed.
+- `npm run e2e:ctl:full` ignores `UBUNTU` and always runs on Ubuntu 24.04.
 
 ## Tests
 

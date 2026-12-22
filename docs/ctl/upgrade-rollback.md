@@ -145,7 +145,7 @@ lacks. It never changes Node.js.
 
 What it does, in order:
 
-1. `n8n: stop`.
+1. `n8n: stop`. From here to step 5 n8n cannot start, also after a reboot.
 2. `n8n: npm install -g n8n@<version>`: only when the installed version differs. It runs before any
    data is touched, because it is the step that needs the network.
 3. `config: n8n.version <version> in /etc/n8nctl/config.yaml`: only when it differs.
@@ -159,6 +159,10 @@ hold a full second copy. Then run `sudo n8c ctl install --dry-run`; it should sh
 A failed rollback prints what a failed restore prints: either
 `nothing was changed; n8n was started again`, or the steps that finished and the commands that put
 them back, in order. The line for the config is a comment that says which value to put back.
+
+A rollback that failed after a change, or that a reboot or `kill -9` cut off, keeps n8n from starting
+until the host is put back, and `n8c ctl` refuses other runs meanwhile and prints the commands to run:
+see the end of section 4 of [backup-restore.md](backup-restore.md).
 
 ## 4. The rollback point and retention
 
@@ -214,6 +218,7 @@ Keep the output and the log `/var/log/n8nctl/<time>-<command>.log` of any failed
 | `ERROR preflight: no upgrade is recorded on this host; name the backup to go back to …` | Name a backup: `sudo n8c ctl rollback <name>` |
 | `ERROR preflight: <name> is of n8n X, newer than the installed Y; to move to a newer n8n, run \`n8c ctl upgrade X\`` | `rollback` only goes back |
 | `ERROR rollback failed at "<step>": …` | As a failed restore: run the printed commands in order |
+| `ERROR the rollback to <name>, started at <time>, has not finished; …` | A rollback was cut off or failed, and the host was not put back. Do what the lines below it say |
 
 After an upgrade that ended in `still migrating`, the state file says the upgrade is `running`
 until the next one; `rollback` without a name still takes its backup.

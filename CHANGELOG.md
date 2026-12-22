@@ -15,8 +15,8 @@
 - `n8c ctl`, the root tool for the Ubuntu host n8n runs on, ported from n8nctl 0.5.1. Its commands are
   `install`, `status`, `backup`, `restore`, `upgrade`, `rollback` and `discover`. It runs n8n from npm
   under systemd, with Postgres, optionally qdrant with its Web UI, optionally nginx, and nightly backups. It
-  keeps n8nctl's steps, checks, files, messages and exit codes (0, 1, 2); only the tool's name in messages
-  changed. `n8c mcp` does not expose it. Guide: [docs/ctl/README.md](docs/ctl/README.md).
+  keeps n8nctl's steps, checks, files, messages and exit codes (0, 1, 2), apart from the tool's name in
+  messages and the fixes below. `n8c mcp` does not expose it. Guide: [docs/ctl/README.md](docs/ctl/README.md).
 - `npm run build:server` builds the server binary with `deno compile`: `dist-server/n8c-linux-x86_64`,
   `dist-server/n8c-linux-aarch64` and `dist-server/SHA256SUMS`. It carries its own runtime, so the host needs
   no Node.js. Install it as `/usr/local/bin/n8c`. The npm package does not include it.
@@ -63,6 +63,16 @@
 - `/swapfile` is readable by root only from the moment it exists.
 - A missing `/etc/n8n/encryption-key` is put back from `/etc/n8n/n8n.env`. `install` used to make a new key
   and overwrite the old one there.
+- A reboot, a power cut or `kill -9` in the middle of `restore` or `rollback` no longer lets n8n start on
+  the new, empty database, where it shows its owner setup page. From the stop of n8n until its data is in
+  place, n8n cannot start, also after a reboot (`Assertion failed on job for n8n.service.`): a drop-in,
+  `/etc/systemd/system/n8n.service.d/n8nctl-restore.conf`, checks for the run's record,
+  `/var/lib/n8nctl/pending/restore`. Both go when the run ends well or changed nothing.
+- After a `restore` or `rollback` that was cut off or failed half-way, `install`, `backup`, `restore`,
+  `upgrade` and `rollback` change nothing and exit 1, their dry runs too. They say which run it was, what it
+  kept, and the commands that put the host back; `status` fails with `unfinished restore`. The nightly
+  backup stops as well until then. `install` used to start n8n, and a second `restore` ran over the first.
+  The commands a failed run prints now include the one that lets n8n start again.
 - Retention counts and deletes only folders named exactly like a backup, the names `restore` takes. A copy
   such as `20261221T023000Z_2.49.9-copy` stays, where it used to count as a backup and be deleted; `status`
   no longer takes it for the newest backup.

@@ -2,7 +2,8 @@
 
 `n8c ctl` is n8nctl, moved into n8c. n8c 0.8.0's `ctl` does what n8nctl 0.5.1 does: the same
 steps and checks, the same files with the same modes, owners and contents, the same exit codes.
-Only the tool's name in its messages changes, from `n8nctl` to `n8c`.
+The tool's name in its messages changes, from `n8nctl` to `n8c`, and so does what the
+[changelog](../../CHANGELOG.md) lists under "Fixed compared with n8nctl 0.5.1".
 
 On a host that n8nctl installed, the switch changes two things:
 

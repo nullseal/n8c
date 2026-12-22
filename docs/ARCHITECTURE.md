@@ -1215,7 +1215,7 @@ flowchart TD
     F --> D["postgres: db.dump (pg_dump -Fc as the n8n role,<br/>read back with pg_restore -l)"]
     D --> T["n8n files: etc-n8n.tar.gz, var-lib-n8n.tar.gz"]
     T --> Q["qdrant: qdrant.snapshot through the API,<br/>checked against qdrant's sha256"]
-    Q --> M["manifest: size and sha256 of each file, complete"]
+    Q --> M["manifest: size and sha256 of each file; flush<br/>them to disk; complete"]
     M --> P["retention: keep the newest backup.keep complete backups<br/>and the last upgrade's backup; prune the rest<br/>and every incomplete one"]
     F & D & T & Q -->|"a failure"| INC(["exit 1: the backup stays incomplete;<br/>the next good backup prunes it"])
 ```
@@ -1245,6 +1245,10 @@ flowchart TD
 
 - `upgrade`, `restore` and `rollback` hold a `RunGuard` from before the lock to the end: SIGHUP is
   ignored, and SIGINT or SIGTERM stops the run before the next action, with the report of a failure.
+- `restore` and `rollback` keep n8n from starting from its stop until right before its start: a marker
+  in `/var/lib/n8nctl/pending/` and a drop-in of `n8n.service` that asserts its absence. After a run
+  that was cut off or failed half-way the marker stays: `mutating` then runs no command, and prints how
+  to put the host back.
 - An n8n still migrating when the wait ends is reported as such, and the state stays `running`.
 
-**Source:** `src/ctl/main.ts` (`parseCommandLine`, `run`, `mutating`, `locked`, `runCtl`), `src/server.ts`, `src/cli.ts` (`runCli`), `src/ctl/commands/install.ts` (`installSteps`, `preflight`, `runInstall`), `src/ctl/commands/backup.ts` (`backupPreflight`, `backupActions`, `runBackup`), `src/ctl/commands/upgrade.ts` (`upgradePreflight`, `runUpgrade`), `src/ctl/commands/rollback.ts` (`rollbackPreflight`, `runRollback`), `src/ctl/commands/restore.ts` (`restoreDataActions`, `runRestore`), `src/ctl/core/step.ts` (`runSteps`), `src/ctl/core/action.ts` (`runActions`), `src/ctl/core/interrupt.ts` (`RunGuard`), `src/ctl/core/lock.ts` (`acquireLock`), `src/ctl/core/state.ts`, `src/ctl/core/runner.ts`, `src/ctl/core/real-runner.ts`, `src/ctl/core/fake-runner.ts`, `src/ctl/core/logging-runner.ts`, `src/ctl/modules/*.ts` (`*InstallSteps`), `src/ctl/modules/backup.ts` (`pruneList`).
+**Source:** `src/ctl/main.ts` (`parseCommandLine`, `run`, `mutating`, `locked`, `runCtl`), `src/server.ts`, `src/cli.ts` (`runCli`), `src/ctl/commands/install.ts` (`installSteps`, `preflight`, `runInstall`), `src/ctl/commands/backup.ts` (`backupPreflight`, `backupActions`, `runBackup`), `src/ctl/commands/upgrade.ts` (`upgradePreflight`, `runUpgrade`), `src/ctl/commands/rollback.ts` (`rollbackPreflight`, `runRollback`), `src/ctl/commands/restore.ts` (`restoreDataActions`, `runRestore`), `src/ctl/core/step.ts` (`runSteps`), `src/ctl/core/action.ts` (`runActions`), `src/ctl/core/interrupt.ts` (`RunGuard`), `src/ctl/core/lock.ts` (`acquireLock`), `src/ctl/core/unfinished.ts`, `src/ctl/core/state.ts`, `src/ctl/core/runner.ts`, `src/ctl/core/real-runner.ts`, `src/ctl/core/fake-runner.ts`, `src/ctl/core/logging-runner.ts`, `src/ctl/modules/*.ts` (`*InstallSteps`), `src/ctl/modules/backup.ts` (`pruneList`).
