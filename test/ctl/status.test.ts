@@ -321,3 +321,15 @@ test("newest backup ignores a file with a backup-like name", async () => {
     detail: "20261213T023000Z_2.49.9, 9 hours old",
   });
 });
+
+test("a check group that throws something other than an Error names that value", async () => {
+  const r = healthyRunner();
+  const run = r.run.bind(r);
+  r.run = (cmd, args, opts) => cmd === "ss" ? Promise.reject("spawn failed") : run(cmd, args, opts);
+  const lines: string[] = [];
+  assertEquals(await runStatus(r, cfg, { json: true, now: NOW }, (l) => lines.push(l)), 1);
+  assertEquals(
+    JSON.parse(lines[0]).checks.find((c: { name: string }) => c.name === "ports").detail,
+    "cannot check: spawn failed",
+  );
+});

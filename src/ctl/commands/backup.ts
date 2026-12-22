@@ -271,7 +271,8 @@ export async function runBackup(
       code = 1;
     }
   }
-  const total = Object.values(manifest.files).reduce((n, f) => n + (f?.size ?? 0), 0);
+  // Every file has its entry here: the last action set them all, or the run returned 1.
+  const total = Object.values(manifest.files).reduce((n, f) => n + f!.size, 0);
   log.info(`backup complete: ${name}, ${Math.ceil(total / 1048576)} MB`);
   return code;
 }
