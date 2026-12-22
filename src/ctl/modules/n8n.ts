@@ -138,7 +138,9 @@ const NOT_FOUND = 127;
  */
 async function npmReady(runner: Runner): Promise<boolean> {
   const args = ["prefix", "-g"];
-  const res = await runner.run("npm", args, { env: NPM_ENV });
+  // Checks and dry runs ask this too: without it npm writes a log file in root's home each time.
+  const env = { ...NPM_ENV, npm_config_logs_max: "0" };
+  const res = await runner.run("npm", args, { env });
   if (res.code === NOT_FOUND) return false;
   if (res.code !== 0) throw new Error(failure("npm", args, res));
   const prefix = res.stdout.trim().replace(/\/+$/, "");

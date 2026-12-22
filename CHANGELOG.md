@@ -53,6 +53,7 @@
   disk. It held only the link, and still said `complete`.
 - `restore` takes a complete backup named `<time>_unknown`, which `backup` writes when it cannot read n8n's
   version. It refused the name, although retention counted that backup as one to keep.
+- `--dry-run` no longer makes npm write a log file into `/root/.npm/_logs`.
 
 ### Known limits
 

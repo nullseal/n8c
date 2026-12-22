@@ -850,3 +850,12 @@ test("env file: needed while the encryption key is missing", async () => {
   });
   await assertRejects(() => step.apply(), Error, `${N8N_KEY_PATH} is missing`);
 });
+
+test("the checks of a dry run ask npm for its prefix without npm writing a log file", async () => {
+  // npm writes ~/.npm/_logs/<time>-debug-0.log on every run, `npm prefix -g` included.
+  const r = new Host();
+  const step = n8nInstallSteps(ctxFor(r), FAST).find((s) => s.name === "n8n package")!;
+  await step.check();
+  const prefix = r.calls.filter((c) => c.line === "npm prefix -g");
+  assertEquals(prefix.map((c) => c.opts.env?.npm_config_logs_max), ["0"]);
+});
