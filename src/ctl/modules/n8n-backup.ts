@@ -24,7 +24,9 @@ export async function archiveN8nFiles(
   const warnings: string[] = [];
   for (const [name, path] of N8N_ARCHIVES) {
     const file = `${folder}/${name}`;
-    const args = ["-czf", file, "-C", "/", path];
+    // `/.`: the folder's content, also where the folder is a symlink to another disk; tar would
+    // store only the link.
+    const args = ["-czf", file, "-C", "/", `${path}/.`];
     const res = await runner.run("tar", args, { timeoutMs: LONG_TIMEOUT_MS });
     const changedWhileRunning = res.code === 1 && !res.timedOut && n8nRunning &&
       path === "var/lib/n8n";

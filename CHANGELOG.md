@@ -49,6 +49,8 @@
   stopped, and the report lists that step as `(part of it)` with its commands.
 - The commands that a failed `restore` or `rollback` prints stop n8n and qdrant before they replace the
   data of a service that may run, and put the database role's password back when the run changed it.
+- A backup holds the contents of `/etc/n8n` and `/var/lib/n8n` when the folder is a symlink to another
+  disk. It held only the link, and still said `complete`.
 
 ### Known limits
 

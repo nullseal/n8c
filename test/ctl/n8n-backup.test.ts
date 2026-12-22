@@ -1,6 +1,10 @@
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "./helpers/assert.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
+import { RealRunner } from "../../src/ctl/core/real-runner.ts";
 import { archiveN8nFiles, restoreN8nFilesActions } from "../../src/ctl/modules/n8n-backup.ts";
 import { ctxFor } from "./helpers/helpers.ts";
 
@@ -16,11 +20,11 @@ test("archiveN8nFiles writes two root-only archives with relative names, then li
   const r = host();
   assertEquals(await archiveN8nFiles(r, F, true), []);
   assertEquals(lines(r), [
-    `tar -czf ${F}/etc-n8n.tar.gz -C / etc/n8n`,
+    `tar -czf ${F}/etc-n8n.tar.gz -C / etc/n8n/.`,
     `chmod 600 ${F}/etc-n8n.tar.gz`,
     `chown root:root ${F}/etc-n8n.tar.gz`,
     `tar -tzf ${F}/etc-n8n.tar.gz`,
-    `tar -czf ${F}/var-lib-n8n.tar.gz -C / var/lib/n8n`,
+    `tar -czf ${F}/var-lib-n8n.tar.gz -C / var/lib/n8n/.`,
     `chmod 600 ${F}/var-lib-n8n.tar.gz`,
     `chown root:root ${F}/var-lib-n8n.tar.gz`,
     `tar -tzf ${F}/var-lib-n8n.tar.gz`,
@@ -28,7 +32,7 @@ test("archiveN8nFiles writes two root-only archives with relative names, then li
 });
 
 test("a file that changed while a running n8n was archived is a warning, not a failure", async () => {
-  const r = host().on(`tar -czf ${F}/var-lib-n8n.tar.gz -C / var/lib/n8n`, {
+  const r = host().on(`tar -czf ${F}/var-lib-n8n.tar.gz -C / var/lib/n8n/.`, {
     code: 1,
     stderr: "tar: var/lib/n8n/n8nEventLog.log: file changed as we read it",
   });
@@ -79,6 +83,27 @@ test("a failed unpack removes what it wrote and puts the folder back", async () 
   await assertRejects(() => etc.run(), Error, "/etc/n8n is as it was");
   assertEquals(r.files.get("/etc/n8n/n8n.env"), "current");
   assert(!r.dirs.has(`/etc/n8n.pre-restore-${TS}`));
+});
+
+test("the archives hold a folder's contents, also where the folder is a symlink to another disk", async () => {
+  const root = await mkdtemp(join(tmpdir(), "n8c-ctl-"));
+  await mkdir(`${root}/disk`);
+  await mkdir(`${root}/var/lib`, { recursive: true });
+  await mkdir(`${root}/etc/n8n`, { recursive: true });
+  await writeFile(`${root}/disk/config`, "{}");
+  await symlink(`${root}/disk`, `${root}/var/lib/n8n`);
+  const real = new RealRunner();
+  const r = host();
+  // The real tar, with the test's folder for /.
+  r.run = (cmd, args) =>
+    cmd === "tar"
+      ? real.run(cmd, args.map((a) => a === "/" ? root : a))
+      : Promise.resolve({ code: 0, stdout: "", stderr: "" });
+  await archiveN8nFiles(r, root, false);
+  await mkdir(`${root}/out`);
+  await real.run("tar", ["-xzpf", `${root}/var-lib-n8n.tar.gz`, "-C", `${root}/out`]);
+  assertEquals(await readFile(`${root}/out/var/lib/n8n/config`, "utf8"), "{}");
+  await rm(root, { recursive: true, force: true });
 });
 
 test("what a failed unpack left, where there was no folder before, is reported when it stays", async () => {
