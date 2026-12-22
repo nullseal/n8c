@@ -362,6 +362,35 @@ test("API key: an existing key is kept; only its owner and mode are fixed", asyn
   ]);
 });
 
+test("API key: a lost key file comes back from the env file, never as a new key", async () => {
+  const r = await installedHost();
+  const key = r.files.get(QDRANT_KEY_PATH)!;
+  const env = r.files.get(QDRANT_ENV_PATH);
+  const starts = r.starts;
+  await r.remove(QDRANT_KEY_PATH);
+  const s = step(stepsFor(r), "qdrant API key");
+  assertEquals(await s.check(), {
+    state: "needed",
+    reason: `put ${QDRANT_KEY_PATH} back from ${QDRANT_ENV_PATH}`,
+  });
+  const log = new MemoryLogger();
+  await runSteps(stepsFor(r), { dryRun: false, log });
+  assertEquals(r.files.get(QDRANT_KEY_PATH), key);
+  assertEquals(r.fileOptions.get(QDRANT_KEY_PATH), { mode: 0o640, owner: "root:qdrant" });
+  assertEquals(r.files.get(QDRANT_ENV_PATH), env);
+  assertEquals(r.starts, starts, "qdrant keeps running");
+  assert(!log.lines.join("\n").includes(key.trim()));
+});
+
+test("API key: an env file without a key gives no key back", async () => {
+  for (const env of ["# no key here\n", "QDRANT__SERVICE__API_KEY=\n", "QDRANT__SERVICE__API_KEY= \n"]) {
+    const r = new QdrantHost();
+    r.files.set(QDRANT_ENV_PATH, env);
+    await step(stepsFor(r), "qdrant API key").apply();
+    assert(/^[0-9a-f]{64}\n$/.test(r.files.get(QDRANT_KEY_PATH)!), JSON.stringify(env));
+  }
+});
+
 test("env file: needs the key; written root 600 with the key; rewritten when the key differs", async () => {
   const r = new QdrantHost();
   const s = step(stepsFor(r), "qdrant env file");
