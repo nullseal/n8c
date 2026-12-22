@@ -235,7 +235,9 @@ run_status runuser -u e2euser --
 echo "== as a non-root user"
 echo "$out"
 [ "$code" -eq 1 ] || fail "non-root: status exited $code, want 1"
-grep -qF "FAIL $(printf '%-26s' "newest backup") cannot check: Permission denied" <<<"$out" ||
+# The error text is Node's (EACCES: permission denied, readdir ...), where Deno's said
+# "Permission denied (os error 13)".
+grep -qiE "^FAIL $(printf '%-26s' "newest backup") cannot check: .*permission denied" <<<"$out" ||
   fail "non-root: newest backup should fail with permission denied"
 grep -qF "OK   $(printf '%-26s' "backup timer") enabled" <<<"$out" ||
   fail "non-root: backup timer should still be checked"
