@@ -74,3 +74,12 @@ test("an action that throws something other than an Error is named with what it 
   );
   assertEquals(e.message.includes("plain text"), true);
 });
+
+test("a failed action that left its change in place is in `partly`, any other is not", async () => {
+  const failed = async (leftChanged?: boolean) => {
+    const a: Action = { name: "a", leftChanged, run: () => Promise.reject(new Error("no")) };
+    const run = () => runActions([a], { dryRun: false, log: new MemoryLogger() });
+    return (await assertRejects(run, ActionError)).partly === a;
+  };
+  assertEquals([await failed(true), await failed(false), await failed()], [true, false, false]);
+});

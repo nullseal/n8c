@@ -129,7 +129,7 @@ test("restoreQdrantActions: stop, storage aside, load through a transient unit, 
   assertEquals(r.dirs.get(QDRANT_STORAGE), { mode: 0o750, owner: "qdrant:qdrant" });
   assert(r.dirs.has(`${QDRANT_STORAGE}.pre-restore-${TS}`));
   assert(!r.files.has(copy), "the copy is removed");
-  assertEquals(actions.map((a) => a.undo !== undefined), [true, true, false, false]);
+  assertEquals(actions.map((a) => a.undo !== undefined), [true, true, false, true]);
 });
 
 test("a load that never shows the collections stops the transient unit and fails", async () => {
@@ -232,4 +232,20 @@ test("a qdrant that does not get ready after the restore fails the start", async
     "qdrant did not become ready after the restore; see journalctl -u qdrant",
   );
   assertEquals(lines(r), ["systemctl start qdrant"]);
+});
+
+test("a storage folder that cannot be put back is left aside and said so", async () => {
+  const r = new NoMkdirRunner().on(/^systemctl /);
+  r.dirs.set(QDRANT_STORAGE, { mode: 0o750, owner: "qdrant:qdrant" });
+  const rename = r.rename.bind(r);
+  r.rename = (from, to) =>
+    to === QDRANT_STORAGE ? Promise.reject(new Error("rename refused")) : rename(from, to);
+  const keep = restoreQdrantActions(ctxFor(r), FILE, ["docs"], TS, { intervalMs: 1 })[1];
+  await assertRejects(
+    () => keep.run(),
+    Error,
+    `no space left on device; then could not put ${QDRANT_STORAGE} back (rename refused): it is ` +
+      `kept as ${QDRANT_STORAGE}.pre-restore-${TS}`,
+  );
+  assertEquals(keep.leftChanged, true);
 });

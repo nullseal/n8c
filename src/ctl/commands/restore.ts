@@ -18,6 +18,7 @@ import {
   databaseSizeBytes,
   preRestoreName,
   restoreDatabaseAction,
+  rolePasswordLine,
   rolePasswordStep,
 } from "../modules/postgres.ts";
 import { installedQdrantVersion } from "../modules/qdrant.ts";
@@ -202,6 +203,9 @@ export function stopN8nAction(ctx: InstallContext): Action {
 export function startN8nAction(ctx: InstallContext, readyTimeoutMs: number): Action {
   return {
     name: N8N_START,
+    // An n8n that did not get ready may still run; its data must not be replaced under it.
+    undo: ["systemctl stop n8n"],
+    leftChanged: true,
     async run() {
       await runChecked(ctx.runner, "systemctl", ["start", "n8n"]);
       await waitForN8n(ctx, { readyTimeoutMs, readyIntervalMs: 5000 });
@@ -221,7 +225,8 @@ export function restoreDataActions(
   opts: { dbOnly: boolean },
 ): Action[] {
   const { cfg } = ctx;
-  const actions: Action[] = [restoreDatabaseAction(ctx, `${folder}/db.dump`, ts)];
+  const database = restoreDatabaseAction(ctx, `${folder}/db.dump`, ts);
+  const actions: Action[] = [database];
   if (!opts.dbOnly) {
     actions.push(...restoreN8nFilesActions(ctx, folder, ts));
     actions.push(
@@ -232,7 +237,14 @@ export function restoreDataActions(
       async run() {
         const quiet = () => {};
         const log = { info: quiet, error: quiet };
-        await runSteps([rolePasswordStep(ctx)], { dryRun: false, log });
+        const step = rolePasswordStep(ctx);
+        const apply = () => {
+          // The undo lines run in reverse, and this one needs the old env file back: it goes after
+          // the database's, which come after the env file's.
+          database.undo = [...database.undo!, rolePasswordLine(cfg)];
+          return step.apply();
+        };
+        await runSteps([{ ...step, apply }], { dryRun: false, log });
       },
     });
   }
@@ -260,8 +272,8 @@ export async function keptLines(
 
 /**
  * The lines after a restore or rollback stopped at an action: when only n8n was stopped, that
- * nothing changed and n8n started again; otherwise the actions in `changed` and, in reverse
- * order, the lines that put them back.
+ * nothing changed and n8n started again; otherwise the actions in `changed`, the failed one when it
+ * left its change in place, and, in reverse order, the lines that put them back.
  */
 export async function reportRestoreFailure(
   ctx: InstallContext,
@@ -271,7 +283,8 @@ export async function reportRestoreFailure(
 ): Promise<void> {
   const { runner, log } = ctx;
   log.error(`${what} failed at "${e.action}": ${e.detail}`);
-  if (changed.every((a) => a.name === N8N_STOP) && e.action !== N8N_START) {
+  const { partly } = e;
+  if (changed.every((a) => a.name === N8N_STOP) && !partly && e.action !== N8N_START) {
     const start = await runner.run("systemctl", ["start", "n8n"]);
     log.error(
       start.code === 0
@@ -282,7 +295,8 @@ export async function reportRestoreFailure(
   }
   log.error("changed so far:");
   for (const a of changed) log.error(`  ${a.name}`);
-  const undo = [...changed].reverse().flatMap((a) => a.undo ?? []);
+  if (partly) log.error(`  ${partly.name} (part of it)`);
+  const undo = [...changed, ...(partly ? [partly] : [])].reverse().flatMap((a) => a.undo ?? []);
   if (undo.length > 0) {
     log.error("to put the host back as it was, run as root, in this order:");
     for (const l of undo) log.error(`  ${l}`);

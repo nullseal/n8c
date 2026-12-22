@@ -3,7 +3,12 @@ import { aptInstall, packageInstalled } from "../core/apt.ts";
 import { type CheckItem, item } from "../core/check.ts";
 import { type Config, reservedPostgresName } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
-import { ensureDbPassword, readDbPassword } from "../core/db-password.ts";
+import {
+  DB_PASSWORD_KEY,
+  ensureDbPassword,
+  N8N_ENV_PATH,
+  readDbPassword,
+} from "../core/db-password.ts";
 import { LONG_TIMEOUT_MS } from "../core/disk.ts";
 import { failure, runChecked } from "../core/exec.ts";
 import { COMMAND_NOT_FOUND, type Runner, type RunResult } from "../core/runner.ts";
@@ -664,7 +669,8 @@ async function terminateSessions(runner: Runner, database: string): Promise<void
  * (the pg_hba rules of install name the database, so the n8n role can only restore into that
  * name) and `pg_restore --single-transaction --exit-on-error --no-owner --no-acl` fills it as the
  * n8n role. If pg_restore fails, the new database is dropped and the old one renamed back,
- * so the database is as it was.
+ * so the database is as it was. When that fails too (Postgres went away), the action counts as
+ * changed (`leftChanged`): n8n must not start on what is there.
  */
 export function restoreDatabaseAction(ctx: InstallContext, file: string, ts: string): Action {
   const { runner, cfg } = ctx;
@@ -679,7 +685,7 @@ export function restoreDatabaseAction(ctx: InstallContext, file: string, ts: str
       `ALTER DATABASE ${sqlIdent(aside)} RENAME TO ${sqlIdent(database)}`,
     );
   };
-  return {
+  const action: Action = {
     name: `postgres: keep ${database} as ${aside}, restore db.dump into a new ${database}`,
     undo: [
       psqlLine(`DROP DATABASE IF EXISTS ${database}`),
@@ -723,6 +729,7 @@ export function restoreDatabaseAction(ctx: InstallContext, file: string, ts: str
         try {
           await putBack();
         } catch (e2) {
+          action.leftChanged = true;
           throw new Error(
             `${why}; then could not put the old database back (${
               e2 instanceof Error ? e2.message : String(e2)
@@ -733,6 +740,16 @@ export function restoreDatabaseAction(ctx: InstallContext, file: string, ts: str
       }
     },
   };
+  return action;
+}
+
+/**
+ * The shell line that sets the role's password to the one in /etc/n8n/n8n.env, for an operator who
+ * put the env file back by hand. The password goes through the pipe, never into a command line.
+ */
+export function rolePasswordLine(cfg: Config): string {
+  return `sed -n "s/^${DB_PASSWORD_KEY}=\\(.*\\)/ALTER ROLE ${cfg.postgres.user} PASSWORD '\\1';/p" ` +
+    `${N8N_ENV_PATH} | runuser -u postgres -- psql`;
 }
 
 /**

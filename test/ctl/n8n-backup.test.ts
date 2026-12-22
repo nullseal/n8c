@@ -80,3 +80,16 @@ test("a failed unpack removes what it wrote and puts the folder back", async () 
   assertEquals(r.files.get("/etc/n8n/n8n.env"), "current");
   assert(!r.dirs.has(`/etc/n8n.pre-restore-${TS}`));
 });
+
+test("what a failed unpack left, where there was no folder before, is reported when it stays", async () => {
+  const r = host().on(/^tar -xzpf .*etc-n8n/, { code: 2, stderr: "unexpected EOF" });
+  const run = r.run.bind(r);
+  r.run = (cmd, args, opts) => {
+    r.files.set("/etc/n8n/n8n.env", "half");
+    return run(cmd, args, opts);
+  };
+  r.remove = () => Promise.reject(new Error("busy"));
+  const [etc] = restoreN8nFilesActions(ctxFor(r), F, TS);
+  await assertRejects(() => etc.run(), Error, "then could not remove /etc/n8n (busy)");
+  assertEquals([etc.leftChanged, etc.undo], [true, ["rm -rf /etc/n8n"]]);
+});

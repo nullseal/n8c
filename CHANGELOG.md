@@ -44,6 +44,11 @@
 
 - A config in which an alias points at an anchor around it (`n8n: &x` with `self: *x` inside) no longer
   ends with "Maximum call stack size exceeded"; `ctl` reports the config's problems and exits 2.
+- `restore` and `rollback` no longer say `nothing was changed` and start n8n when a failed step could not
+  put the old database or folder back (Postgres went away during `pg_restore`, for example). n8n stays
+  stopped, and the report lists that step as `(part of it)` with its commands.
+- The commands that a failed `restore` or `rollback` prints stop n8n and qdrant before they replace the
+  data of a service that may run, and put the database role's password back when the run changed it.
 
 ### Known limits
 

@@ -9,18 +9,29 @@ export interface Action {
   name: string;
   run(): Promise<void>;
   undo?: string[];
+  /**
+   * What a `run` that throws may leave changed: true from the start for an action that never puts
+   * its change back (a service start), or set by a `run` whose own clean-up failed. The action's
+   * `undo` then belongs to the report, although the action did not finish.
+   */
+  leftChanged?: boolean;
 }
 
-/** A run stopped at `action`; `done` lists the actions that finished, `cause` what it threw. */
+/**
+ * A run stopped at `action`; `done` lists the actions that finished, `cause` what it threw, `partly`
+ * the action itself when it ran and left its change in place.
+ */
 export class ActionError extends Error {
   readonly action: string;
   readonly detail: string;
   readonly done: Action[];
-  constructor(action: string, detail: string, done: Action[], cause?: unknown) {
+  readonly partly?: Action;
+  constructor(action: string, detail: string, done: Action[], cause?: unknown, partly?: Action) {
     super(`${action}: ${detail}`, cause === undefined ? undefined : { cause });
     this.action = action;
     this.detail = detail;
     this.done = done;
+    this.partly = partly;
     this.name = "ActionError";
   }
 }
@@ -58,7 +69,8 @@ export async function runActions(
     try {
       await a.run();
     } catch (e) {
-      throw new ActionError(a.name, e instanceof Error ? e.message : String(e), done, e);
+      const detail = e instanceof Error ? e.message : String(e);
+      throw new ActionError(a.name, detail, done, e, a.leftChanged ? a : undefined);
     }
     done.push(a);
   }

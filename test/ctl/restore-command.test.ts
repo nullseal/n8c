@@ -1,5 +1,5 @@
 import { test } from "node:test";
-import { assert, assertEquals, assertRejects } from "./helpers/assert.ts";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "./helpers/assert.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
 import { MemoryLogger } from "../../src/ctl/core/log.ts";
 import type { RunOptions, RunResult } from "../../src/ctl/core/runner.ts";
@@ -332,4 +332,96 @@ test("an error from outside the actions propagates and is not reported as a fail
   );
   assert(!log.lines.some((l) => l.startsWith("ERROR restore failed")), log.lines.join("\n"));
   assert(!r.calls.some((c) => /^(systemctl|tar|pg_restore)/.test(c.line)));
+});
+
+/** The lines of a failed restore after its first `ERROR restore failed at` line. */
+const report = (lines: string[]) =>
+  lines.slice(lines.findIndex((l) => l.startsWith("ERROR restore failed at")) + 1);
+
+test("a database that could not be put back is reported, and n8n is not started on it", async () => {
+  // As when Postgres is killed while pg_restore runs and is still recovering.
+  const r = await host();
+  r.on(/^pg_restore -h/, { code: 1, stderr: "server closed the connection" })
+    .on(/DROP DATABASE IF EXISTS "n8n"$/, { code: 2, stderr: "in recovery mode" });
+  const res = await restore(r);
+  assertEquals(res.code, 1);
+  assertEquals(report(res.lines), [
+    "ERROR changed so far:",
+    "ERROR   n8n: stop",
+    `ERROR   postgres: keep n8n as n8n_pre_restore_${TS}, restore db.dump into a new n8n (part of it)`,
+    "ERROR to put the host back as it was, run as root, in this order:",
+    'ERROR   runuser -u postgres -- psql -c "DROP DATABASE IF EXISTS n8n"',
+    `ERROR   runuser -u postgres -- psql -c "ALTER DATABASE n8n_pre_restore_${TS} RENAME TO n8n"`,
+    "ERROR   systemctl start n8n",
+  ]);
+  assert(!r.calls.some((c) => c.line === "systemctl start n8n"), "n8n stays stopped");
+});
+
+test("an n8n folder that could not be put back is in the report with its undo lines", async () => {
+  const r = await host();
+  r.on(/^tar -xzpf .*etc-n8n/, { code: 2, stderr: "unexpected EOF" });
+  const rename = r.rename.bind(r);
+  r.rename = (from, to) =>
+    to === "/etc/n8n" ? Promise.reject(new Error("rename refused")) : rename(from, to);
+  const res = await restore(r);
+  assertEquals(res.code, 1);
+  assertStringIncludes(
+    res.lines.find((l) => l.startsWith("ERROR restore failed at"))!,
+    `unexpected EOF; then could not put /etc/n8n back (rename refused): it is kept as ` +
+      `/etc/n8n.pre-restore-${TS}`,
+  );
+  const lines = report(res.lines);
+  assertEquals(lines.slice(lines.indexOf("ERROR to put the host back as it was, run as root, in this order:") + 1, -3), [
+    "ERROR   rm -rf /etc/n8n",
+    `ERROR   mv /etc/n8n.pre-restore-${TS} /etc/n8n`,
+  ]);
+});
+
+test("when n8n does not start, the undo lines stop n8n and qdrant before they replace their data", async () => {
+  const r = await host();
+  r.responses.set("http://127.0.0.1:5678/healthz/readiness", { status: 503, body: "" });
+  r.on(/^systemctl show n8n /, { stdout: "ActiveState=active\nSubState=running\nNRestarts=0\n" });
+  const res = await restore(r);
+  assertEquals(res.code, 1);
+  const lines = report(res.lines);
+  assertEquals(lines.slice(lines.indexOf("ERROR to put the host back as it was, run as root, in this order:") + 1), [
+    "ERROR   systemctl stop n8n",
+    "ERROR   systemctl stop qdrant",
+    `ERROR   rm -rf ${QDRANT_STORAGE}`,
+    `ERROR   mv ${QDRANT_STORAGE}.pre-restore-${TS} ${QDRANT_STORAGE}`,
+    "ERROR   systemctl start qdrant",
+    "ERROR   rm -rf /var/lib/n8n",
+    `ERROR   mv /var/lib/n8n.pre-restore-${TS} /var/lib/n8n`,
+    "ERROR   rm -rf /etc/n8n",
+    `ERROR   mv /etc/n8n.pre-restore-${TS} /etc/n8n`,
+    'ERROR   runuser -u postgres -- psql -c "DROP DATABASE IF EXISTS n8n"',
+    `ERROR   runuser -u postgres -- psql -c "ALTER DATABASE n8n_pre_restore_${TS} RENAME TO n8n"`,
+    "ERROR   systemctl start n8n",
+  ]);
+});
+
+test("a changed role password has an undo line, after the env file is back and without the password", async () => {
+  // A rebuilt server: the role has the new server's password, the backup's env file the old one.
+  const r = await host();
+  r.on(/^psql .*FROM pg_authid/, { stdout: `1 0 ${await scramVerifier("5eed".repeat(8))}\n` });
+  const run = r.run.bind(r);
+  r.run = async (cmd, args, opts) => {
+    if (opts?.stdin?.includes("ALTER ROLE")) {
+      r.on(/^psql .*FROM pg_authid/, { stdout: `1 0 ${await scramVerifier(PW)}\n` });
+    }
+    return await run(cmd, args, opts);
+  };
+  r.on("systemctl start n8n", { code: 1, stderr: "Job for n8n.service failed" });
+  const res = await restore(r);
+  assertEquals(res.code, 1);
+  const lines = report(res.lines);
+  assertEquals(lines.slice(-5), [
+    `ERROR   mv /etc/n8n.pre-restore-${TS} /etc/n8n`,
+    'ERROR   runuser -u postgres -- psql -c "DROP DATABASE IF EXISTS n8n"',
+    `ERROR   runuser -u postgres -- psql -c "ALTER DATABASE n8n_pre_restore_${TS} RENAME TO n8n"`,
+    "ERROR   sed -n \"s/^DB_POSTGRESDB_PASSWORD=\\(.*\\)/ALTER ROLE n8n_user PASSWORD '\\1';/p\" " +
+      "/etc/n8n/n8n.env | runuser -u postgres -- psql",
+    "ERROR   systemctl start n8n",
+  ]);
+  assert(lines.every((l) => !l.includes(PW)));
 });

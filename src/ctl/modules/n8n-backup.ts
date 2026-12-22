@@ -40,7 +40,7 @@ export async function archiveN8nFiles(
 /**
  * One action per n8n folder: rename it to `<path>.pre-restore-<ts>` (when it exists), then unpack
  * its archive from `folder` into /. A failed unpack removes what it wrote and renames the folder
- * back. n8n must be stopped.
+ * back; when that fails too, the action counts as changed (`leftChanged`). n8n must be stopped.
  */
 export function restoreN8nFilesActions(ctx: InstallContext, folder: string, ts: string): Action[] {
   const { runner } = ctx;
@@ -60,9 +60,20 @@ export function restoreN8nFilesActions(ctx: InstallContext, folder: string, ts: 
           });
         } catch (e) {
           // Put the folder back as it was, so the failed action leaves nothing to undo.
-          await runner.remove(path).catch(() => {});
-          if (existed) await runner.rename(aside, path);
-          throw new Error(`${(e as Error).message}; ${path} is as it was`);
+          const why = (e as Error).message;
+          try {
+            if (await runner.exists(path)) await runner.remove(path);
+            if (existed) await runner.rename(aside, path);
+          } catch (e2) {
+            action.leftChanged = true;
+            const reason = (e2 as Error).message;
+            throw new Error(
+              existed
+                ? `${why}; then could not put ${path} back (${reason}): it is kept as ${aside}`
+                : `${why}; then could not remove ${path} (${reason})`,
+            );
+          }
+          throw new Error(`${why}; ${path} is as it was`);
         }
       },
     };
