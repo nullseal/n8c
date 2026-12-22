@@ -234,6 +234,52 @@ test("the command line reads like n8nctl's: values, booleans, short flags and --
   assertEquals(parsed(["status", "-"]).args._, ["status", "-"]);
 });
 
+test("--h and --y are help and yes, as in @std/cli", () => {
+  assertEquals(parseCommandLine(["status", "--h"]), parseCommandLine(["status", "--help"]));
+  assertEquals(parseCommandLine(["install", "--y"]).args.yes, true);
+  assertEquals(parseCommandLine(["status", "--h=false"]).args.help, false);
+  const no = parseCommandLine(["install", "--y", "false"]);
+  assertEquals(no, { args: { ...parseCommandLine(["install"]).args }, unknown: null });
+});
+
+test("a value written onto a short flag counts as @std/cli's value would: false when empty or zero", async () => {
+  const yes = (arg: string) => parseCommandLine(["install", arg]).args.yes;
+  for (const arg of ["-y=1", "-y=false", "-y=x", "-y-", "-y.5", "-y12"]) assertEquals(yes(arg), true, arg);
+  for (const arg of ["-y0", "-y=0", "-y=", "-y=-0", "-y00", "-y=0e5"]) assertEquals(yes(arg), false, arg);
+  // A value on the first flag of a group belongs to it: -hy=false is help with the value "y=false".
+  assertEquals(parseCommandLine(["install", "-hy=false"]).args, {
+    ...parseCommandLine(["install"]).args,
+    help: true,
+  });
+  assertEquals(parseCommandLine(["install", "-hy0"]).args.yes, false);
+  assertEquals(parseCommandLine(["install", "-yh.0"]).args.help, false);
+  assertEquals(parseCommandLine(["status", "-x=1"]).unknown, "-x=1");
+  // The run then goes on as with no -y.
+  assertEquals((await run(["install", "-y0"])).lines, ["config: config file not found: /etc/n8nctl/config.yaml"]);
+});
+
+test("the last short flag of a group takes a following true or false", () => {
+  const empty = parseCommandLine(["install"]).args;
+  assertEquals(parseCommandLine(["install", "-y", "false"]).args, empty);
+  assertEquals(parseCommandLine(["install", "-hy", "false"]).args, { ...empty, help: true });
+  assertEquals(parseCommandLine(["install", "-yh", "false"]).args, { ...empty, yes: true });
+  assertEquals(parseCommandLine(["install", "-y", "true"]).args, { ...empty, yes: true });
+  assertEquals(parseCommandLine(["restore", "-y", "x"]).args, { ...empty, _: ["restore", "x"], yes: true });
+  assertEquals(parseCommandLine(["status", "-x", "false"]).unknown, "-x");
+});
+
+test("arguments read as numbers, as @std/cli gives them; after -- they stay as written", () => {
+  assertEquals(parseCommandLine(["restore", "007"]).args._, ["restore", "7"]);
+  assertEquals(parseCommandLine(["restore", "--", "007"]).args._, ["restore", "007"]);
+  assertEquals(parseCommandLine(["restore", "--", "-y", "--"]).args, {
+    ...parseCommandLine(["restore", "-y=0"]).args,
+    _: ["restore", "-y", "--"],
+  });
+  assertEquals(parseCommandLine(["status", "--no-json"]).unknown, "--no-json");
+  assertEquals(parseCommandLine(["status", "--config", "true"]).args.config, "true");
+  assertEquals(parseCommandLine(["status", "--config", ""]).args.config, "");
+});
+
 test("readLineFrom reads one line from a stream, without its line end", async () => {
   const one = new PassThrough();
   const line = readLineFrom(one);
