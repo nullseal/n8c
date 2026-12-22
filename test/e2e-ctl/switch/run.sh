@@ -8,7 +8,7 @@
 # after a failure).
 #
 # N8NCTL_BIN names an n8nctl 0.5.1 binary for this machine's CPU. Build it from n8nctl's
-# repository (n8n-setup), outside this one:
+# repository, outside this one:
 #   DENORT_BIN=<denort of this CPU> deno compile -A --target x86_64-unknown-linux-gnu \
 #     --output /tmp/n8nctl-0.5.1/n8nctl src/main.ts
 #
