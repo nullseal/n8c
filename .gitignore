@@ -13,3 +13,4 @@ n8c-scratch.mjs
 docs/plans/
 coverage/
 dist-server
+n8c.sqlite
