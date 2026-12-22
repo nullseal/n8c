@@ -89,6 +89,20 @@ async function restore(
   return { code, lines: log.lines };
 }
 
+/** The undo lines of a folder: each acts only while the kept copy is there. */
+const folderBack = (path: string) => [
+  `ERROR   [ ! -e ${path}.pre-restore-${TS} ] || rm -rf ${path}`,
+  `ERROR   [ ! -e ${path}.pre-restore-${TS} ] || mv -T ${path}.pre-restore-${TS} ${path}`,
+];
+/** An undo line that runs `sql` (quotes escaped for the shell) only while the kept database is there. */
+const whenKept = (sql: string, db: string) =>
+  `ERROR   printf '%s\\n' "SELECT '${sql}' WHERE EXISTS (SELECT FROM pg_database WHERE ` +
+  `datname = '${db}_pre_restore_${TS}') \\gexec" | runuser -u postgres -- psql -X -v ON_ERROR_STOP=1`;
+const databaseBack = (db = "n8n") => [
+  whenKept(`DROP DATABASE IF EXISTS \\"${db}\\"`, db),
+  whenKept(`ALTER DATABASE \\"${db}_pre_restore_${TS}\\" RENAME TO \\"${db}\\"`, db),
+];
+
 const upToStatus = (lines: string[]) => lines.slice(0, lines.indexOf("status:"));
 
 test("restoreStamp and newerVersion", () => {
@@ -240,10 +254,8 @@ test("a failure after changes prints what changed and the undo lines in reverse"
     `ERROR   postgres: keep n8n as n8n_pre_restore_${TS}, restore db.dump into a new n8n`,
     `ERROR   n8n files: keep /etc/n8n as /etc/n8n.pre-restore-${TS}, unpack etc-n8n.tar.gz`,
     "ERROR to put the host back as it was, run as root, in this order:",
-    "ERROR   rm -rf /etc/n8n",
-    `ERROR   mv /etc/n8n.pre-restore-${TS} /etc/n8n`,
-    'ERROR   runuser -u postgres -- psql -c "DROP DATABASE IF EXISTS n8n"',
-    `ERROR   runuser -u postgres -- psql -c "ALTER DATABASE n8n_pre_restore_${TS} RENAME TO n8n"`,
+    ...folderBack("/etc/n8n"),
+    ...databaseBack(),
     "ERROR   systemctl start n8n",
   ]);
   assert(r.files.has("/var/lib/n8n/config"), "the failed unpack put /var/lib/n8n back");
@@ -350,8 +362,7 @@ test("a database that could not be put back is reported, and n8n is not started 
     "ERROR   n8n: stop",
     `ERROR   postgres: keep n8n as n8n_pre_restore_${TS}, restore db.dump into a new n8n (part of it)`,
     "ERROR to put the host back as it was, run as root, in this order:",
-    'ERROR   runuser -u postgres -- psql -c "DROP DATABASE IF EXISTS n8n"',
-    `ERROR   runuser -u postgres -- psql -c "ALTER DATABASE n8n_pre_restore_${TS} RENAME TO n8n"`,
+    ...databaseBack(),
     "ERROR   systemctl start n8n",
   ]);
   assert(!r.calls.some((c) => c.line === "systemctl start n8n"), "n8n stays stopped");
@@ -372,8 +383,7 @@ test("an n8n folder that could not be put back is in the report with its undo li
   );
   const lines = report(res.lines);
   assertEquals(lines.slice(lines.indexOf("ERROR to put the host back as it was, run as root, in this order:") + 1, -3), [
-    "ERROR   rm -rf /etc/n8n",
-    `ERROR   mv /etc/n8n.pre-restore-${TS} /etc/n8n`,
+    ...folderBack("/etc/n8n"),
   ]);
 });
 
@@ -387,15 +397,11 @@ test("when n8n does not start, the undo lines stop n8n and qdrant before they re
   assertEquals(lines.slice(lines.indexOf("ERROR to put the host back as it was, run as root, in this order:") + 1), [
     "ERROR   systemctl stop n8n",
     "ERROR   systemctl stop qdrant",
-    `ERROR   rm -rf ${QDRANT_STORAGE}`,
-    `ERROR   mv ${QDRANT_STORAGE}.pre-restore-${TS} ${QDRANT_STORAGE}`,
+    ...folderBack(QDRANT_STORAGE),
     "ERROR   systemctl start qdrant",
-    "ERROR   rm -rf /var/lib/n8n",
-    `ERROR   mv /var/lib/n8n.pre-restore-${TS} /var/lib/n8n`,
-    "ERROR   rm -rf /etc/n8n",
-    `ERROR   mv /etc/n8n.pre-restore-${TS} /etc/n8n`,
-    'ERROR   runuser -u postgres -- psql -c "DROP DATABASE IF EXISTS n8n"',
-    `ERROR   runuser -u postgres -- psql -c "ALTER DATABASE n8n_pre_restore_${TS} RENAME TO n8n"`,
+    ...folderBack("/var/lib/n8n"),
+    ...folderBack("/etc/n8n"),
+    ...databaseBack(),
     "ERROR   systemctl start n8n",
   ]);
 });
@@ -416,14 +422,34 @@ test("a changed role password has an undo line, after the env file is back and w
   assertEquals(res.code, 1);
   const lines = report(res.lines);
   assertEquals(lines.slice(-5), [
-    `ERROR   mv /etc/n8n.pre-restore-${TS} /etc/n8n`,
-    'ERROR   runuser -u postgres -- psql -c "DROP DATABASE IF EXISTS n8n"',
-    `ERROR   runuser -u postgres -- psql -c "ALTER DATABASE n8n_pre_restore_${TS} RENAME TO n8n"`,
-    "ERROR   sed -n \"s/^DB_POSTGRESDB_PASSWORD=\\(.*\\)/ALTER ROLE n8n_user PASSWORD '\\1';/p\" " +
+    folderBack("/etc/n8n")[1],
+    ...databaseBack(),
+    "ERROR   sed -n \"s/^DB_POSTGRESDB_PASSWORD=\\(.*\\)/ALTER ROLE \\\"n8n_user\\\" PASSWORD '\\1';/p\" " +
       "/etc/n8n/n8n.env | runuser -u postgres -- psql",
     "ERROR   systemctl start n8n",
   ]);
   assert(lines.every((l) => !l.includes(PW)));
+});
+
+test("a failed restore quotes a database and a user named like an SQL keyword in what it prints", async () => {
+  const cfg = exampleConfig();
+  cfg.postgres.database = "order";
+  cfg.postgres.user = "user";
+  const r = await host();
+  r.files.set(`${F}/manifest.json`, manifest({ database: "order" }));
+  r.on(/^psql .*FROM pg_authid/, { stdout: `1 0 ${await scramVerifier("5eed".repeat(8))}\n` });
+  const run = r.run.bind(r);
+  r.run = async (cmd, args, opts) => {
+    if (opts?.stdin?.includes("ALTER ROLE")) {
+      r.on(/^psql .*FROM pg_authid/, { stdout: `1 0 ${await scramVerifier(PW)}\n` });
+    }
+    return await run(cmd, args, opts);
+  };
+  r.on("systemctl start n8n", { code: 1, stderr: "Job for n8n.service failed" });
+  const log = new MemoryLogger();
+  await runRestore(ctxFor(r, log, cfg), NAME, { dbOnly: false, dryRun: false });
+  for (const l of databaseBack("order")) assert(log.lines.includes(l), l);
+  assert(log.lines.some((l) => l.includes('ALTER ROLE \\"user\\" PASSWORD')), log.lines.join("\n"));
 });
 
 test("a complete backup of an n8n whose version was unreadable restores like any other", async () => {

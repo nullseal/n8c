@@ -1,8 +1,9 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { assert, assertEquals, assertRejects } from "./helpers/assert.ts";
+import { putBackLines } from "../../src/ctl/core/action.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
 import { RealRunner } from "../../src/ctl/core/real-runner.ts";
 import { archiveN8nFiles, restoreN8nFilesActions } from "../../src/ctl/modules/n8n-backup.ts";
@@ -63,17 +64,39 @@ test("restore renames each folder aside, then unpacks its archive", async () => 
   assert(r.dirs.has(`/etc/n8n.pre-restore-${TS}`));
   assert(r.dirs.has(`/var/lib/n8n.pre-restore-${TS}`));
   assertEquals(actions[0].undo, [
-    "rm -rf /etc/n8n",
-    `mv /etc/n8n.pre-restore-${TS} /etc/n8n`,
+    `[ ! -e /etc/n8n.pre-restore-${TS} ] || rm -rf /etc/n8n`,
+    `[ ! -e /etc/n8n.pre-restore-${TS} ] || mv -T /etc/n8n.pre-restore-${TS} /etc/n8n`,
   ]);
 });
+
+/** With no kept copy there is nothing a line could be guarded by, so it is a comment. */
+const NO_COPY = "# /etc/n8n was not there before; delete it by hand if you do not want it";
 
 test("a folder that is missing is not renamed; the archive is still unpacked", async () => {
   const r = host();
   const actions = restoreN8nFilesActions(ctxFor(r), F, TS);
   for (const a of actions) await a.run();
   assertEquals(lines(r).length, 2);
-  assertEquals(actions[0].undo, ["rm -rf /etc/n8n"]);
+  assertEquals(actions[0].undo, [NO_COPY]);
+});
+
+test("a folder's undo lines, run twice in a shell, put the kept copy back and leave it there", async () => {
+  const root = await mkdtemp(join(tmpdir(), "n8c-ctl-"));
+  const [path, aside] = [`${root}/n8n`, `${root}/n8n.pre-restore-${TS}`];
+  const real = new RealRunner();
+  await mkdir(path);
+  await writeFile(`${path}/restored`, "");
+  await mkdir(aside);
+  await writeFile(`${aside}/old`, "");
+  for (let round = 1; round <= 2; round++) {
+    for (const line of putBackLines(path, aside)) {
+      const res = await real.run("sh", ["-c", line]);
+      assertEquals([res.code, res.stderr], [0, ""], line);
+    }
+    assertEquals(await readdir(root), ["n8n"]);
+    assertEquals(await readdir(path), ["old"]);
+  }
+  await rm(root, { recursive: true, force: true });
 });
 
 test("a failed unpack removes what it wrote and puts the folder back", async () => {
@@ -116,5 +139,5 @@ test("what a failed unpack left, where there was no folder before, is reported w
   r.remove = () => Promise.reject(new Error("busy"));
   const [etc] = restoreN8nFilesActions(ctxFor(r), F, TS);
   await assertRejects(() => etc.run(), Error, "then could not remove /etc/n8n (busy)");
-  assertEquals([etc.leftChanged, etc.undo], [true, ["rm -rf /etc/n8n"]]);
+  assertEquals([etc.leftChanged, etc.undo], [true, [NO_COPY]]);
 });
