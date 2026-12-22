@@ -322,6 +322,18 @@ function dearmor(text: string): Uint8Array {
   }
 }
 
+/**
+ * Exactly one armoured public key block and nothing else. apt looks for the block in its own way
+ * (the first line that starts with `-----BEGIN`, to the first that starts with `-----END`), so in
+ * any other file it could trust another key than the one `primaryKeyFingerprints` reads.
+ */
+const ONE_KEY_BLOCK = new RegExp(
+  "^-----BEGIN PGP PUBLIC KEY BLOCK-----\\n" +
+    "(?:[A-Za-z]+: [^\\r\\n]*\\n)*\\n" + // armour headers, then a blank line
+    "(?:[A-Za-z0-9+/]+={0,2}\\n)+(?:=[A-Za-z0-9+/]{4}\\n)?" + // the key, then its checksum
+    "-----END PGP PUBLIC KEY BLOCK-----\\n*$",
+);
+
 /** Fingerprints (upper-case hex) of the primary public keys in an armoured key block. */
 export async function primaryKeyFingerprints(armoured: string): Promise<string[]> {
   const bytes = dearmor(armoured);
@@ -455,6 +467,7 @@ function nodeStep(ctx: InstallContext, apt: AptOptions): Step {
     let fingerprints: string[];
     try {
       fingerprints = await primaryKeyFingerprints(key.body);
+      if (!ONE_KEY_BLOCK.test(key.body)) throw new Error("not one plain armoured key block");
     } catch (e) {
       throw new Error(
         `the NodeSource key from ${NODESOURCE_KEY_URL} is unreadable: ${(e as Error).message}`,

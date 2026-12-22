@@ -874,3 +874,30 @@ test("nodeUpdateAction fails when node is gone after the install", async () => {
     "node is missing after installing nodejs",
   );
 });
+
+test("node apply refuses a key file that apt would read another key from", async () => {
+  // apt reads the first block that starts with "-----BEGIN", up to the first "-----END",
+  // whatever follows on those lines; so the block checked here must be all there is.
+  const block = fakeKey().replaceAll("BLOCK-----", "BLOCK-----#");
+  const real = NODESOURCE_KEY;
+  const bodies = [
+    `${block}${real}`,
+    `${real}${block}`,
+    `${real}${fakeKey()}`,
+    `some text\n${real}`,
+    real.replace("\n\n", "\n \n"),
+    real.replace("\n=wh5k", "\n =AAAA\n=wh5k"),
+    real.replaceAll("\n", "\r\n"),
+  ];
+  for (const body of bodies) {
+    const { r } = simHost();
+    r.responses.set(NODESOURCE_KEY_URL, { status: 200, body });
+    await assertRejects(
+      () => systemInstallSteps(ctxFor(r), APT)[1].apply(),
+      Error,
+      `the NodeSource key from ${NODESOURCE_KEY_URL} is unreadable: `,
+    );
+    assertFalse(r.files.has(NODESOURCE_KEYRING));
+    assertFalse(r.files.has(NODESOURCE_LIST));
+  }
+});
