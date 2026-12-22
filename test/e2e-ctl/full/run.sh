@@ -31,10 +31,19 @@ fail() {
 # --- unit tests on Linux, on Deno ------------------------------------------------------------
 # The same Deno as the server binary. Type checking is tsc's job: Deno's own check is stricter
 # than n8c's settings. cli-ctl.test.ts starts the npm entry with Node.js and skips itself on
-# Deno, so it is left out here; no other test may be skipped.
+# Deno, so it is left out here. A few tests hook node:fs or flock in ways only Node.js follows and
+# skip themselves on Deno (DENO_ONLY_SKIPS below); no other test may be skipped. The container may
+# make a mount namespace (SYS_ADMIN, no seccomp or AppArmor filter), as root on a Linux host can:
+# a real-runner test hides /etc with one.
+DENO_ONLY_SKIPS="a flock that cannot be run is the runtime's own error
+a lock file removed while it is held reports pid 0
+mkdir refuses a path that something else turned into a file in the meantime
+readRegularFile neither follows nor waits on what replaced the file after its lstat
+readRegularFile gives up on a read that takes longer than its time limit"
 echo "== ctl unit tests in denoland/deno:2.9.9"
 set +e
 unit="$(docker run --rm -e NO_COLOR=1 -v "$PWD":/app:ro -w /app \
+  --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
   -v n8c-ctl-e2e-deno-cache:/deno-dir denoland/deno:2.9.9 \
   deno test -A --no-check --ignore=test/ctl/cli-ctl.test.ts test/ctl 2>&1)"
 code=$?
@@ -46,7 +55,10 @@ echo "$summary"
   fail "unit tests failed in the Linux container"
 }
 grep -qE '^ok \| [0-9]+ passed \| 0 failed' <<<"$summary" || fail "unexpected unit summary"
-! grep -qE 'ignored|filtered out' <<<"$summary" || fail "unit tests were skipped: $summary"
+! grep -q 'filtered out' <<<"$summary" || fail "unit tests were filtered out: $summary"
+skipped="$(sed -n 's/ \.\.\. ignored ([0-9a-zµ]*)$//p' <<<"$unit" | sort)"
+unexpected="$(comm -23 <(echo "$skipped") <(echo "$DENO_ONLY_SKIPS" | sort) | grep . || true)"
+[ -z "$unexpected" ] || fail "unit tests were skipped on Deno: $unexpected"
 
 # --- build and boot -------------------------------------------------------------------------
 cp -R test/e2e-ctl/full/. "$ctx/"
