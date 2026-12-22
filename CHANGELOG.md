@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.8.0
+
+### Upgrading from 0.7.0: what you will notice
+
+- **Nothing changes for n8c's own commands.** `n8c ctl` is new; `n8c --help` lists it with one line.
+- **Two new dependencies:** `yaml` (YAML 1.2, for the `ctl` config) and `zod` (its schema). Neither has
+  dependencies of its own.
+- **A host that n8nctl 0.5.1 installed** moves to `n8c ctl` with one step, the backup timer's command line:
+  see [docs/ctl/switch-from-n8nctl.md](docs/ctl/switch-from-n8nctl.md).
+
+### Added
+
+- `n8c ctl`, the root tool for the Ubuntu host n8n runs on, ported from n8nctl 0.5.1. Its commands are
+  `install`, `status`, `backup`, `restore`, `upgrade`, `rollback` and `discover`. It runs n8n from npm
+  under systemd, with Postgres, optionally qdrant with its Web UI, optionally nginx, and nightly backups. It
+  keeps n8nctl's steps, checks, files, messages and exit codes (0, 1, 2); only the tool's name in messages
+  changed. `n8c mcp` does not expose it. Guide: [docs/ctl/README.md](docs/ctl/README.md).
+- `npm run build:server` builds the server binary with `deno compile`: `dist-server/n8c-linux-x86_64`,
+  `dist-server/n8c-linux-aarch64` and `dist-server/SHA256SUMS`. It carries its own runtime, so the host needs
+  no Node.js. Install it as `/usr/local/bin/n8c`. The npm package does not include it.
+- `install`, `restore`, `upgrade` and `rollback` run only from the server binary. On Node.js they refuse,
+  with exit 2, because `install` and `upgrade` manage the host's Node.js; `--dry-run` works there.
+  `status`, `backup` and `discover` run either way.
+- Guides in [docs/ctl/](docs/ctl/): install, backup and restore, upgrade and rollback, discover, and the
+  switch from n8nctl. `docs/ARCHITECTURE.md` gets diagram 19.
+- End-to-end suites in Docker: `npm run e2e:ctl`, `e2e:ctl:full`, `e2e:ctl:install`, `e2e:ctl:backup`,
+  `e2e:ctl:upgrade` and `e2e:ctl:switch`.
+
+### Changed from n8nctl 0.5.1
+
+- The host keeps n8nctl's names: `/etc/n8nctl`, `/var/lib/n8nctl`, `/var/log/n8nctl`, `/run/n8nctl.lock`,
+  the `n8nctl-backup` units, `Managed by n8nctl` in the files `install` writes, and the manifest field
+  `n8nctlVersion`, which now holds n8c's version. Only the binary path and the backup service's `ExecStart`
+  (`/usr/local/bin/n8c ctl backup --config <path>`) change.
+- The config is read by the `yaml` package, as YAML 1.2, and some numbers read differently from n8nctl: an
+  unquoted `010` is 10, not 8, and `0b101` and `1_000` are strings. An unquoted date is kept as a string, where n8nctl refused it. Quote such values to be
+  sure.
+- `n8c ctl` refuses n8c's own options (`-e`, `--allow-shell-env`, `--pipe`, `--debug`) before `ctl`, with
+  exit 2.
+
+### Known limits
+
+- On the host, `ctl` runs on Deno's Node.js compatibility layer; its unit tests run on Node.js. The
+  end-to-end suites run the server binary.
+- The server binary is about 150 MB and carries all of n8c. The npm package carries the `ctl` code too.
+- The other limits of `ctl` are in [docs/ctl/README.md](docs/ctl/README.md#known-limits).
+
 ## 0.7.0
 
 ### Upgrading from 0.6.0: what you will notice

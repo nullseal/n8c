@@ -41,8 +41,8 @@ version since n8c 0.8.0, n8nctl's before. The name stays so that every backup re
 
 ## 2. The first backup and the timer
 
-1. A dry run. It checks root, the backup folder, Postgres, qdrant and free disk, and lists what it
-   would do. Expected last line: `dry run: nothing written`.
+1. A dry run. It checks root, that n8n is n8c's, the backup folder (root:root 700), Postgres,
+   qdrant and free disk, and lists what it would do. Expected last line: `dry run: nothing written`.
 
 ```bash
 sudo n8c ctl backup --dry-run
@@ -77,7 +77,8 @@ incomplete, or when it is older than 48 hours.
 ## 3. Retention and disk space
 
 After a complete backup, `backup` keeps the newest `backup.keep` complete backups. It deletes the
-older ones and every incomplete one, each with a `pruned <name> (...)` line. It never deletes the
+older ones and every incomplete one (a folder named like a backup whose manifest is missing or
+unreadable counts as incomplete), each with a `pruned <name> (...)` line. It never deletes the
 backup it just wrote, and never anything in the folder whose name is not a backup's.
 
 The backup of the last `upgrade` is the rollback point ([upgrade-rollback.md](upgrade-rollback.md)).
@@ -85,8 +86,9 @@ It stays even beyond `backup.keep`, until the next upgrade names another, with t
 `kept <name> (the backup of the last upgrade; rollback uses it)`. So there is at most one backup
 more than `backup.keep`.
 
-`backup.keep` complete backups stay on the disk, plus one being written. Look at the size of the
-first backup, and choose `keep` so that `keep + 1` backups fit with room to spare:
+`backup.keep` complete backups stay on the disk, plus the rollback point of the last upgrade, plus
+one being written. Look at the size of the first backup, and choose `keep` so that `keep + 2`
+backups fit with room to spare:
 
 ```bash
 sudo du -sh /var/backups/n8n/*
@@ -114,7 +116,8 @@ database name, the versions and free disk, and changes nothing:
 sudo n8c ctl restore <name> --dry-run
 ```
 
-Then run it. Without `--yes` it shows the plan again and asks `Proceed? [y/N]`.
+Then run it. Without `--yes` it shows the plan again and asks `Proceed? [y/N]`. Without a terminal
+it needs `--yes` (exit 2).
 
 ```bash
 sudo n8c ctl restore <name>
@@ -130,14 +133,16 @@ What it does, in order:
 4. Stops qdrant, renames `/var/lib/qdrant/storage` to `storage.pre-restore-<time>`, loads the
    snapshot into an empty storage, and starts qdrant.
 5. Sets the n8n database role's password to the one in the restored `/etc/n8n/n8n.env`.
-6. Starts n8n, waits until it is ready (up to 15 minutes: an older backup means migrations), and
-   prints the status report.
+6. Starts n8n, waits until it is ready (up to 15 minutes: an older backup means migrations), prints
+   `restore complete from <name>` and the `kept` lines below, and then the status report.
 
 `--db-only` does steps 1, 2 and 6 only: `/etc/n8n`, `/var/lib/n8n` and qdrant stay as they are.
 
 It refuses, before it changes anything, a backup that is incomplete, has a file whose size or
 sha256 differs from the manifest, holds another database than `postgres.database`, or was made by a
-newer n8n (or, without `--db-only`, a newer qdrant) than the installed one. A backup of an older n8n
+newer n8n (or, without `--db-only`, a newer qdrant) than the installed one. It also refuses when a
+file is missing, `/etc/n8n/n8n.env` holds no database password, Postgres is down, or there is not
+enough free disk. A backup of an older n8n
 is allowed, with a `NOTE`: n8n migrates the database when it starts.
 
 Nothing is deleted. At the end it prints one `kept` line for each thing it renamed aside, with the
@@ -198,6 +203,10 @@ sha256 values let `restore --dry-run` prove that the copy is whole.
 Ctrl-C stops it between two steps, with the same report as a failure. See section 6 of
 [upgrade-rollback.md](upgrade-rollback.md).
 
+`backup` run by hand does not survive a dropped connection: the hangup ends it and leaves an
+incomplete backup, which the next good backup deletes. Run it in `tmux` or `screen`, or start the
+timer's unit instead: `sudo systemctl start n8nctl-backup.service`.
+
 ## 8. If something fails
 
 | Message | Meaning |
@@ -206,7 +215,7 @@ Ctrl-C stops it between two steps, with the same report as a failure. See sectio
 | `ERROR preflight: postgres does not accept connections` | Postgres is down |
 | `ERROR preflight: not enough free disk on <mount> for a backup: needs about N MB ...` | Free space, or lower `backup.keep` |
 | `ERROR preflight: <dir> (backup.directory) does not exist; run ...` | Run `sudo n8c ctl install` first |
-| `ERROR backup failed at "<step>": ...` then `ERROR backup incomplete: <folder>` | That backup is incomplete; the next good backup deletes it |
+| `ERROR backup failed at "<step>": ...`, then `ERROR backup incomplete: <folder>` once a step had finished | That backup is incomplete; the next good backup deletes it |
 | `backup: another n8c ctl run holds the lock (pid N)` | Another run (often `install`) is going on; the timer tries again the next night |
 | `FAIL newest backup ... <name> is incomplete` | The last backup failed; see its log and the journal of `n8nctl-backup` |
 | `FAIL newest backup ... <name>, N hours old` | No backup for 48 hours: the timer is not running, or it keeps failing |

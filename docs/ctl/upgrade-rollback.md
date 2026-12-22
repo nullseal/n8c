@@ -185,10 +185,10 @@ sudo tail -f /var/log/n8nctl/<time>-upgrade.log
 The run is over when the log shows the status report, or an `ERROR` report. Until then a second
 run is refused with `another n8c ctl run holds the lock (pid N)`.
 
-Ctrl-C (or `kill`) before the first step ends the run at once, exit 1:
-`SIGINT: stopped before changing anything`.
-During the steps it prints `stopping after "<step>" finishes; the host is left consistent`, lets
-that step finish, and stops before the next one. The report is that of a failure at the next step
+Ctrl-C (or `kill`) before the first step, the `Proceed?` question included, ends the run at once,
+exit 1: `ERROR SIGINT: stopped before changing anything` (`SIGTERM` for `kill`).
+During the steps it prints `ERROR stopping after "<step>" finishes; the host is left consistent`,
+lets that step finish, and stops before the next one. The report is that of a failure at the next step
 (section 7), with the reason `stopped by SIGINT before this action`. A second Ctrl-C repeats the
 line; it does not cut the step short.
 

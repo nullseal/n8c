@@ -552,6 +552,7 @@ n8c drop <generation...>                Delete generation versions from history 
 n8c db export [-o db.n8c-backup]        Dump all n8c collections (records + indexes) to a file   [MongoDB only]
 n8c db import [file]                    Recreate + re-import collections from a backup file       [MongoDB only]
 n8c mcp                                 Start an MCP (stdio) server exposing the loop as agent tools
+n8c ctl <command> ...                   Install and operate the n8n server this runs on, as root (see Server: n8c ctl)
 ```
 
 **MongoDB-only commands.** `db export` / `db import` work on the MongoDB backend only. On the SQLite
@@ -1095,6 +1096,18 @@ type stripping:
   supported baseline (`engines.node >= 22.18`).
 - **Node 22.6 – 22.17** — works only with the `--experimental-strip-types` flag.
 - **Node < 22.6** — not supported.
+
+## Server: `n8c ctl`
+
+`n8c ctl` installs and operates the server n8n runs on: one Ubuntu 22.04 or 24.04 host, with n8n from
+npm under systemd, Postgres, qdrant, optionally nginx, and nightly backups. Its commands are `install`,
+`status`, `backup`, `restore`, `upgrade`, `rollback` and `discover`. It runs as root on that host, from
+the server binary that `npm run build:server` builds, and never takes over software it did not install.
+It is n8nctl 0.5.1, moved into n8c. `ctl` has its own options and exit codes (0, 1, 2), and `n8c mcp`
+does not expose it.
+
+[docs/ctl/README.md](docs/ctl/README.md) is its guide, with install, backup and restore, upgrade and
+rollback, discover, and switching a host from n8nctl.
 
 ## Architecture
 

@@ -14,7 +14,8 @@ There are two setups. Pick one.
 
 ## 1. Before you start
 
-- Ubuntu 22.04 or 24.04, on x86_64 or aarch64. Anything else is refused.
+- Ubuntu 22.04 or 24.04, on x86_64 or aarch64 (the only binaries built). Preflight refuses any
+  other system.
 - Root access (`sudo`). `install` and `install --dry-run` both need root.
 - A DNS name `<domain>`, lowercase, with a dot. Setup A: it points at your proxy. Setup B: it points
   at this server.
@@ -32,7 +33,9 @@ There are two setups. Pick one.
   - `github.com` (the qdrant release, and the qdrant Web UI release with the `qdrant.webUi`
     block). GitHub redirects downloads to its own file hosts, so the firewall must allow those
     too.
-- Free disk: about 4 GB. n8n alone is about 3 GB installed.
+- Free disk: about 6 GB, plus the swap file (`system.swapSize`). n8n alone is about 3 GB installed,
+  and npm needs about 1.5 GB more in `/var/tmp` while it installs. `install` does not check free
+  space.
 - Nothing installed yet: no Postgres, no Node.js of another major, no qdrant or n8n, and nothing
   listening on ports 5432, 5678, 6333 or 6334. Setup B also needs no nginx and nothing on ports 80
   and 443; setup A does not look at nginx or those ports. If anything is in the way, `install`
@@ -180,8 +183,9 @@ Notes:
   folder that does not exist yet is simplest.
 - `systemd-analyze` checks the schedule in the last steps, after everything is installed. Check it
   first: `systemd-analyze calendar "*-*-* 02:30:00"`.
-- Config errors print one line per problem, `config: <key>: <message>`, and exit 2. The messages
-  name keys, never values.
+- Config errors print one line per problem, mostly `config: <key>: <message>` (or
+  `config: not valid YAML at line <N>`, `config: config file not found: <path>`), and exit 2. The
+  messages name keys, never values.
 - If `n8c ctl` installed nginx earlier (setup B) and you remove the `nginx` block later, `install`
   does not remove or change that nginx. It prints `note: n8c installed nginx on this host earlier,
   but the config has no nginx block; ...`, and `status` stops checking nginx. Stop or remove it
@@ -238,7 +242,8 @@ must therefore send `X-Forwarded-Proto: https` and the original `Host`.
 ### a. The server block for your proxy
 
 This is the server block `install` writes in setup B, changed for a proxy on another host: it
-proxies to `http://<private IP>:5678` and sends `X-Forwarded-Proto https`. n8c's install test
+proxies to `http://<private IP>:5678`, sends `X-Forwarded-Proto https`, and leaves out `http2` and
+the log lines. n8c's install test
 (`npm run e2e:ctl:install`) runs this exact text in a second container, with its own names, address
 and a self-signed certificate, and reaches n8n through it, websocket included.
 
@@ -393,7 +398,9 @@ OK   backup timer               enabled
 all checks passed, 1 warning
 ```
 
-The exit code is 0. The `WARN` is expected. Now run `status` on its own.
+The exit code is 0. The `WARN` is expected; with `listenAddress: 0.0.0.0` a second one, `WARN n8n
+listen address`, follows, and the last line says `2 warnings`. Any `FAIL` ends the run with
+`ERROR install finished, but the status report has failures`, exit 1. Now run `status` on its own.
 
 ```bash
 sudo n8c ctl status
@@ -448,14 +455,15 @@ What `install` does with the block, in this order:
   sha256 before it unpacks anything. On a mismatch it stops there: the download is deleted, no file
   is unpacked, qdrant is not restarted. It refuses an archive with an absolute path, a `..` part, a
   symlink, or anything outside its `dist/` folder. It installs `unzip` with apt if it is missing. It
-  unpacks into a new folder next to the target, makes every file root's and world-readable (folders
-  755, files 644), then renames it to `/usr/local/share/qdrant-web-ui/0.2.12`.
+  installs `curl` too when it is missing. It unpacks into a new folder next to the target, makes
+  every file root's and world-readable (folders 755, files 644 unless executable), then renames it to `/usr/local/share/qdrant-web-ui/0.2.12`.
 - `qdrant config`: adds `enable_static_content: true` and
   `static_content_dir: /usr/local/share/qdrant-web-ui/0.2.12` to `/etc/qdrant/config.yaml`.
-- `qdrant service`: restarts qdrant, once. n8n, Postgres and nginx are not restarted.
-- `qdrant web ui served`: checks that `http://127.0.0.1:<httpPort>/dashboard/` answers 200. After
-  a change of `webUi.version` it then removes the folder of the earlier version that `n8c ctl`
-  installed. Other folders in `/usr/local/share/qdrant-web-ui` are left alone, and a folder for the
+- `qdrant service`: restarts a running qdrant, once. n8n, Postgres and nginx are not restarted.
+- `qdrant readiness`: waits until qdrant is ready.
+- `qdrant web ui served`: checks that `http://127.0.0.1:<httpPort>/dashboard/` answers 200. Then it
+  removes the folders of other versions that `n8c ctl` installed, for example after a change of
+  `webUi.version`, and any half-unpacked folder it left. Other folders in `/usr/local/share/qdrant-web-ui` are left alone, and a folder for the
   configured version that `n8c ctl` did not create is refused, never replaced.
 
 qdrant still listens on 127.0.0.1 only and still needs the API key for its data. Only `/dashboard`
@@ -490,13 +498,16 @@ anything`. Exit 1, nothing changed. Fix every problem listed, then run again.
 | `install must run as root (use sudo)` | Not root. Preflight stops there |
 | `nginx.certificate not found: <path>` / `nginx.certificateKey not found: <path>` | Setup B: the file is missing or not a regular file |
 | `<path> must be owned by root with mode 600 ...` | `secrets.yaml` has another owner or mode; the message gives the `chown` and `chmod` |
-| `n8n.smtp is set but <path> has no smtpPassword ...`, `not valid YAML`, `unknown key`, `smtpPassword ...` | The secrets file is missing or wrong (section 3) |
+| `n8n.smtp is set but <path> has no smtpPassword ...`, or `/etc/n8nctl/secrets.yaml: ...` (not valid YAML, unknown key, `smtpPassword ...`) | The secrets file is missing or wrong (section 3) |
 | `port <N> (<component>) is in use, but n8c did not install <component>` | Something else listens on that port |
 | `<component> is already on this host (<where>), but n8c did not install it` | Postgres, qdrant, n8n or (setup B) nginx is there already. There is no flag to take it over |
-| `n8n <version> is installed but the config says ...` (or qdrant, or a Node.js major) | Another version is installed. `install` never changes it |
+| `n8n <version> is installed but the config says ...` (or qdrant) | Another version is installed. `install` never changes it |
+| `Node.js <version> is installed, but n8n <version> needs Node.js <N> ...` | A Node.js of another major. `install` does not replace an existing Node.js |
+| `n8n <version> is not in the npm registry` | With a Node.js installed, preflight asks the registry which Node.js the n8n version needs |
 | `/etc/nginx/sites-enabled/n8n exists and is not n8c's link ...` | Setup B: a foreign nginx site |
 | `<dir> exists, is ... and was not created by n8c ...` | The backup folder exists with another owner or mode |
 | `cannot check ports in use: ...` | `ss` is missing or failed |
+| `cannot check what n8c installed: ...` | The state file `/var/lib/n8nctl/state.json` cannot be read |
 
 A failed step prints `ERROR install failed at step "<step>": <detail>`, exit 1. Earlier steps stay
 installed. Fix the cause and run the same command again: steps already done are skipped.

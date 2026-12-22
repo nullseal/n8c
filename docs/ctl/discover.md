@@ -38,7 +38,8 @@ Without `--output` it prints the config. It never overwrites a file. If the file
 with `discover: <path> exists; discover never overwrites a file: remove it or pick another path`,
 exit 1. It writes the file under a temporary name in the same folder and links it to the path you
 named, so a file that appears while it runs is not overwritten either. That needs a file system
-with hard links, such as ext4 or XFS.
+with hard links, such as ext4 or XFS. On one without them (vfat, some network mounts) discover
+stops with `error: …`, exit 2: write to a folder on ext4 or XFS instead.
 
 The file has a header, then the config. Under `What discover found here:`, the header lists how n8n
 runs: as a systemd unit, in a container, or as a plain process. It also lists what `n8c ctl` does
@@ -62,13 +63,13 @@ Where each value comes from:
 | Config value | Read from |
 | --- | --- |
 | `n8n.version` | `package.json` of the running n8n's package. Looked up in npm's global folder beside its `node`, in `/usr/lib` or `/usr/local/lib`, and in its working folder. In a container, the container's files are read |
-| `n8n.domain` | `N8N_HOST`, else the host of `N8N_EDITOR_BASE_URL`, `N8N_WEBHOOK_URL` or `WEBHOOK_URL`, else `server_name` of the nginx server that proxies to n8n. `localhost` and IP addresses are skipped, with a comment that says so |
+| `n8n.domain` | `N8N_HOST`, else the host of `N8N_EDITOR_BASE_URL`, `N8N_WEBHOOK_URL` or `WEBHOOK_URL`, else `server_name` of the nginx server that proxies to n8n. IP addresses, and `localhost` in `N8N_HOST`, are skipped with a comment that says so; `localhost` in a URL is skipped silently |
 | `n8n.port` | `N8N_PORT`, else 5678, n8n's default. The comment says `(ss)` when `ss` shows n8n listening on that port |
 | `n8n.listenAddress` | 127.0.0.1 with an nginx block; otherwise the IPv4 address n8n listens on. An n8n that listens on all interfaces gets a `check` |
-| `n8n.memoryHigh`, `memoryMax` | `MemoryHigh` and `MemoryMax` of n8n's systemd unit. When a limit is not set, or n8n is not under systemd, a suggestion: half and five eighths of the RAM, at most `4G` and `5G`, never below what n8n uses now, and `memoryMax` never below `memoryHigh` |
+| `n8n.memoryHigh`, `memoryMax` | `MemoryHigh` and `MemoryMax` of n8n's systemd unit. When a limit is not set, or n8n is not under systemd, a suggestion: half and five eighths of the RAM, at most `4G` and `5G`. `memoryHigh` is raised to the next whole GiB above what n8n uses now, and `memoryMax` to at least 1 GiB above that; `memoryMax` is never below `memoryHigh`. Without `/proc/meminfo` the values are left open |
 | `n8n.smtp` | `N8N_SMTP_HOST`, `N8N_SMTP_PORT`, `N8N_SMTP_USER`, `N8N_SMTP_SENDER` and `N8N_SMTP_SSL`. Left out when `N8N_EMAIL_MODE` is not `smtp` |
 | `postgres.database`, `user` | `DB_POSTGRESDB_DATABASE` and `DB_POSTGRESDB_USER`, else n8n's defaults (`n8n`, `postgres`). On SQLite: `n8c ctl`'s defaults, with a `check` |
-| `qdrant` | The running qdrant's answer to `GET /` (its version; no API key needed) and its ports. `sha256` comes from n8c's own list of digests (qdrant 1.18.1). For another version the comment gives the download URL whose sha256 to put there |
+| `qdrant` | The running qdrant's answer to `GET /` (its version; no API key needed) and its ports. `sha256` comes from n8c's own list of digests (qdrant 1.18.1). For another version the comment gives the download URL whose sha256 to put there. When no qdrant answers: version 1.18.1 and ports 6333 and 6334, with a `check` |
 | `nginx` | The server that proxies to n8n's port: `ssl_certificate`, `ssl_certificate_key` and `client_max_body_size` (from the server, else from the http block). When several servers proxy to n8n, the one named like n8n's domain. Left out, with a comment, when no nginx proxies to n8n |
 | `system.swapSize` | The active swap (`/proc/swaps`) |
 | `backup` | `n8c ctl`'s defaults, with a `check` |
@@ -76,13 +77,14 @@ Where each value comes from:
 n8n's settings are read from the environment of the running process (`/proc/<pid>/environ`) and
 from the `.env` file in its working folder, which n8n reads at start. The environment wins when both
 set a value. The `.env` is read only when it is a regular file of at most 1 MiB; a link, a FIFO, a
-device, a larger file, or one that changes while it is read is not read at all, and the header says
+device, a larger file, or one that is replaced while it is read is not read at all, and the header says
 so. The database password, the encryption key and the SMTP password show up only as "is set":
 discover never writes their values, in the file or on the screen.
 
 Every command discover runs (`id`, `uname`, `ps`, `ss`, `readlink`, `nginx -T`, `systemctl show`)
-is stopped after 10 seconds. discover goes on without that command's answer and names it in the
-header. Only a stuck `id -u` stops discover, with exit 1.
+is stopped after 10 seconds, and so is a read of the `.env` or `package.json`. `systemctl show` runs
+only when n8n runs in a systemd unit. qdrant gets 3 seconds to answer. discover goes on without that
+answer and names what it missed in the header. Only a stuck `id -u` stops discover, with exit 1.
 
 ## 3. Complete the config and use it
 
@@ -183,7 +185,7 @@ sudo systemctl start n8n
 | `No running n8n was found …` in the header, with `n8n.version` open | n8n is not running. Start it and run discover again, or fill in the n8n values |
 | `n8n <version> is installed in <path> but does not run; …` | Start n8n and run discover again: its settings are read from the running process |
 | `n8n runs in queue mode here …` | `n8c ctl` runs n8n as one process. The values are those of the main process |
-| `n8n runs in a container` in the header | The values the process shows were read. The ports the container publishes were not: check `n8n.port` and `n8n.listenAddress` |
+| `n8n <version> runs in a container (pid <pid>)` in the header | The values the process shows were read. The ports the container publishes were not: check `n8n.port` and `n8n.listenAddress` |
 | `` `<command>` did not finish within 10 seconds and was stopped; … `` in the header | The values that command shows were not read: check the values the comments mark |
 | `<path>, which n8n reads at start, is a symbolic link; discover did not read it, …` (or `is a FIFO`, `is larger than 1 MiB`, …) | Look at that file. Fill in or check the values it sets by hand |
 | `discover could not read all of nginx's config (…)` | Check the nginx values against `nginx -T`. The list in brackets says what was not read |
