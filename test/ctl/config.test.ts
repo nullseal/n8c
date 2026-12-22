@@ -502,3 +502,20 @@ test("valueProblem refuses a path that goes on past a value", () => {
     "no config key n8n.version.major",
   );
 });
+
+test("an alias of an anchor around it is a config error, not a crash", () => {
+  assertEquals(problems(EXAMPLE_YAML.replace("n8n:\n", "n8n: &self\n").replace(
+    "  port: 5678",
+    "  again: *self\n  port: 5678",
+  )), ["n8n: Unrecognized key(s) in object: 'again'"]);
+  // The smtp block is the n8n block itself: its keys are checked once, as smtp's.
+  const smtpIsN8n = problems(
+    EXAMPLE_YAML.replace("n8n:\n", "n8n: &self\n").replace(/  smtp:.*\n(    .*\n)+/, "  smtp: *self\n"),
+  );
+  assertEquals(smtpIsN8n.includes("n8n.smtp.host: Required"), true, smtpIsN8n.join("\n"));
+  // A FILL IN beside the cycle is still found and named.
+  assertEquals(problems(
+    EXAMPLE_YAML.replace("n8n:\n", "n8n: &self\n").replace("  port: 5678", "  again: *self\n  port: 5678")
+      .replace("domain: n8n.example.com", 'domain: "FILL IN"'),
+  ), ["n8n.domain: still FILL IN; put the value in (the comment above it says what)"]);
+});

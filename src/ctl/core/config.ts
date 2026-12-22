@@ -187,12 +187,16 @@ export type Config = z.infer<typeof ConfigSchema>;
  */
 export const FILL_IN = "FILL IN";
 
-/** The paths of every FILL_IN value in a parsed YAML document, in document order. */
-function fillInPaths(value: unknown, path: string[] = []): string[] {
+/**
+ * The paths of every FILL_IN value in a parsed YAML document, in document order. An alias of
+ * an anchor around it (`n8n: &x { self: *x }`) makes the document a cycle; a map already on
+ * the path is not walked again.
+ */
+function fillInPaths(value: unknown, path: string[] = [], above: object[] = []): string[] {
   if (value === FILL_IN) return [path.join(".")];
-  if (value === null || typeof value !== "object") return [];
+  if (value === null || typeof value !== "object" || above.includes(value)) return [];
   return Object.entries(value as Record<string, unknown>).flatMap(([key, v]) =>
-    fillInPaths(v, [...path, key])
+    fillInPaths(v, [...path, key], [...above, value])
   );
 }
 
