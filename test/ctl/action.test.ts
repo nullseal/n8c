@@ -65,3 +65,12 @@ test("a stop request ends the run before the next action", async () => {
   assertEquals(e.detail, "stopped by SIGINT before this action");
   assertEquals(e.done.map((a) => a.name), ["one", "two"]);
 });
+
+test("an action that throws something other than an Error is named with what it threw", async () => {
+  const thrower: Action = { name: "odd", undo: [], run: () => Promise.reject("plain text") };
+  const e = await assertRejects(
+    () => runActions([thrower], { dryRun: false, log: new MemoryLogger() }),
+    ActionError,
+  );
+  assertEquals(e.message.includes("plain text"), true);
+});

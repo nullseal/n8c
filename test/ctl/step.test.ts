@@ -108,3 +108,16 @@ test("a check error after apply is a StepError naming the step", async () => {
   );
   assertEquals(err.message, "probe: gone");
 });
+
+test("a check that throws something other than an Error is a StepError with its text", async () => {
+  const bad: Step = {
+    name: "probe",
+    check: () => Promise.reject("no reason given"),
+    apply: () => Promise.resolve(),
+  };
+  const err = await assertRejects(
+    () => runSteps([bad], { dryRun: false, log: new MemoryLogger() }),
+    StepError,
+  );
+  assertEquals(err.message, "probe: no reason given");
+});

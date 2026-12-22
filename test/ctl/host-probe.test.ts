@@ -141,3 +141,22 @@ test("memorySuggestion stops at 4G and 5G, reached at 8 GiB of RAM", () => {
     uncapped: { high: "16G", max: "20G" },
   });
 });
+
+test("parseSsProcesses skips short lines and local addresses without a usable port", () => {
+  const text = [
+    "LISTEN 0 511",
+    "LISTEN 0 511 noport 0.0.0.0:*",
+    "LISTEN 0 511 127.0.0.1:http 0.0.0.0:*",
+    "LISTEN 0 511 127.0.0.1:0 0.0.0.0:*",
+    "LISTEN 0 511 127.0.0.1:80 0.0.0.0:*",
+  ].join("\n");
+  assertEquals(parseSsProcesses(text), [{ address: "127.0.0.1", port: 80, pids: [] }]);
+});
+
+test("unitOfCgroup without a v2 or systemd line finds no unit", () => {
+  assertEquals(unitOfCgroup("12:pids:/system.slice/n8n.service\n"), {
+    unit: null,
+    container: false,
+  });
+  assertEquals(unitOfCgroup(""), { unit: null, container: false });
+});

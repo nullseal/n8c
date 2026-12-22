@@ -91,3 +91,21 @@ test("an unreadable lastUpgrade is an error, not a missing record", async () => 
   r.files.set(STATE_PATH, JSON.stringify({ components: {}, lastUpgrade: { from: 1 } }));
   await assertRejects(() => openState(r).lastUpgrade(), Error, "unreadable lastUpgrade");
 });
+
+test("a lastUpgrade that is not an object, or is a list, is unreadable", async () => {
+  for (const last of ["complete", null, [], 7]) {
+    const r = new FakeRunner();
+    r.files.set(STATE_PATH, JSON.stringify({ components: {}, lastUpgrade: last }));
+    await assertRejects(() => openState(r).lastUpgrade(), Error, "unreadable lastUpgrade");
+  }
+});
+
+test("a state file in the root folder is saved there", async () => {
+  const r = new FakeRunner();
+  const s = openState(r, "/state.json");
+  await s.record("postgres", T1);
+  assertEquals(await s.has("postgres"), true);
+  assertEquals(JSON.parse(r.files.get("/state.json")!).components.postgres, {
+    installedAt: T1.toISOString(),
+  });
+});

@@ -41,3 +41,15 @@ test("an env file without the password is an error, not overwritten", async () =
   );
   assertEquals(r.files.get(N8N_ENV_PATH), "N8N_HOST=x\n");
 });
+
+test("an empty password counts as none; an env file it may not read is an error", async () => {
+  const r = new FakeRunner();
+  r.files.set(N8N_ENV_PATH, `${DB_PASSWORD_KEY}=\n`);
+  assertEquals(await readDbPassword(r), null);
+  r.files.set(N8N_ENV_PATH, `${DB_PASSWORD_KEY}=""\n`);
+  assertEquals(await readDbPassword(r), null);
+  r.denied.add(N8N_ENV_PATH);
+  await assertRejects(() => readDbPassword(r), Error, "permission denied");
+  await assertRejects(() => ensureDbPassword(r), Error, "permission denied");
+  assertEquals(r.files.get(N8N_ENV_PATH), `${DB_PASSWORD_KEY}=""\n`);
+});
