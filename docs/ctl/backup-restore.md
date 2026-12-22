@@ -79,7 +79,9 @@ incomplete, or when it is older than 48 hours.
 After a complete backup, `backup` keeps the newest `backup.keep` complete backups. It deletes the
 older ones and every incomplete one (a folder named like a backup whose manifest is missing or
 unreadable counts as incomplete), each with a `pruned <name> (...)` line. It never deletes the
-backup it just wrote, and never anything in the folder whose name is not a backup's.
+backup it just wrote, and never anything in the folder whose name is not exactly a backup's
+(`<time>_<n8n version>`). A copy you name `<backup>-copy` is neither counted nor deleted, and
+`status` and `restore` do not take it for a backup either.
 
 The backup of the last `upgrade` is the rollback point ([upgrade-rollback.md](upgrade-rollback.md)).
 It stays even beyond `backup.keep`, until the next upgrade names another, with the line

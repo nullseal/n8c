@@ -63,6 +63,9 @@
 - `/swapfile` is readable by root only from the moment it exists.
 - A missing `/etc/n8n/encryption-key` is put back from `/etc/n8n/n8n.env`. `install` used to make a new key
   and overwrite the old one there.
+- Retention counts and deletes only folders named exactly like a backup, the names `restore` takes. A copy
+  such as `20261221T023000Z_2.49.9-copy` stays, where it used to count as a backup and be deleted; `status`
+  no longer takes it for the newest backup.
 
 ### Known limits
 

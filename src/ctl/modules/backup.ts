@@ -11,8 +11,12 @@ import { NotFoundError } from "../core/errors.ts";
 export const BACKUP_TIMER = "n8nctl-backup.timer";
 export const BACKUP_SERVICE = "n8nctl-backup.service";
 
-/** Backup folders are named <UTC timestamp>_<n8n version>; anything else is ignored. */
-export const BACKUP_NAME = /^\d{8}T\d{6}Z_/;
+/**
+ * A backup folder name as `backup` writes it: <UTC timestamp>_<n8n version>, where `unknown` stands
+ * for the version of an n8n whose package.json could not be read. Restore takes nothing else, and
+ * retention and status ignore anything else, such as an operator's copy with a suffix.
+ */
+export const BACKUP_NAME = /^\d{8}T\d{6}Z_(\d+\.\d+\.\d+|unknown)$/;
 
 /** The data files of a backup, besides manifest.json. */
 export const BACKUP_FILES = [

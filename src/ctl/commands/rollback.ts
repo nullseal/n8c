@@ -1,7 +1,7 @@
 import { type Action, ActionError, type ActionWatch, runActions } from "../core/action.ts";
 import { ConfigEditError, setN8nVersion, writeN8nVersion } from "../core/config-edit.ts";
 import type { InstallContext } from "../core/context.ts";
-import { listBackups, type Manifest, readManifest } from "../modules/backup.ts";
+import { BACKUP_NAME, listBackups, type Manifest, readManifest } from "../modules/backup.ts";
 import {
   installedN8nVersion,
   N8N_PACKAGE_JSON,
@@ -17,7 +17,6 @@ import {
 } from "../modules/system.ts";
 import { isRoot } from "./backup.ts";
 import {
-  BACKUP_NAME,
   keptLines,
   newerVersion,
   reportRestoreFailure,
