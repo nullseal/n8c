@@ -4,9 +4,9 @@
 // the binary carries Deno's runtime. tsc checks the types; deno compile runs with --no-check.
 //
 // Each binary is compiled into a temporary folder under dist-server/ under its final file name
-// (deno compile embeds the output file name, so the same source gives the same bytes), checked,
-// and renamed into place only when every binary of the run passed. A failed run changes nothing
-// under the final names. The check reads the ELF header: with DENORT_BIN set, deno compile once
+// (deno compile embeds the output file's name, not its folder, so the same source gives the same
+// bytes), checked, and renamed into place only when every binary of the run passed. A failed run
+// changes nothing under the final names. The check reads the ELF header: with DENORT_BIN set, deno compile once
 // wrote an x86_64 file named aarch64. The binary for this machine's architecture must also print
 // package.json's version.
 //
@@ -14,6 +14,11 @@
 //   npm run build:server -- --arch x86_64     one architecture; SHA256SUMS lists only it
 //   DENORT_BIN_X86_64=<denort> DENORT_BIN_AARCH64=<denort> npm run build:server
 //                                             local runtimes, one per architecture
+//   DENORT_BIN=<denort> npm run build:server -- --arch aarch64
+//                                             deno compile's own variable: it embeds that runtime
+//                                             for any --target, so it is refused for two arches
+//
+// Exit codes: 0 built, 1 a step or check failed, 2 wrong arguments or variables.
 //
 // The pure parts (arguments, runtimes, ELF check, SHA256SUMS text) are exported for
 // test/build-server.test.ts; importing this file builds nothing.
@@ -209,18 +214,27 @@ interface RunResult {
 // The deno child of a build in progress, and its temporary folder: a signal removes both.
 const active: { child?: ChildProcess; tmp?: string } = {};
 
-function run(command: string, args: string[], opts: { cwd: string; env: Record<string, string | undefined> }): Promise<RunResult> {
+// Runs a command and collects its output. With timeoutMs, a command still running then is killed
+// and reported as timed out.
+function run(
+  command: string,
+  args: string[],
+  opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs?: number },
+): Promise<RunResult> {
   return new Promise((resolve) => {
     let output = '';
+    let error: Error | undefined;
     const child = spawn(command, args, { cwd: opts.cwd, env: opts.env, stdio: ['ignore', 'pipe', 'pipe'] });
     active.child = child;
-    const timer = setTimeout(() => child.kill('SIGKILL'), command === opts.env.__N8C_NO_TIMEOUT ? 0 : 0);
-    clearTimeout(timer);
+    const timer = opts.timeoutMs === undefined ? undefined : setTimeout(() => {
+      error = new Error(`timed out after ${opts.timeoutMs! / 1000} s`);
+      child.kill('SIGKILL');
+    }, opts.timeoutMs);
     child.stdout.on('data', (d) => { output += d; });
     child.stderr.on('data', (d) => { output += d; });
-    let error: Error | undefined;
-    child.on('error', (e) => { error = e; });
+    child.on('error', (e) => { error ??= e; });
     child.on('close', (code, signal) => {
+      if (timer) clearTimeout(timer);
       active.child = undefined;
       resolve({ code, signal, output, error });
     });
@@ -313,7 +327,7 @@ export async function build(plan: BuildPlan): Promise<Built[]> {
       }
       if (arch === plan.runnable) {
         for (const args of [['--version'], ['ctl', '--version']]) {
-          const v = await run(path, args, { cwd: tmp, env: plan.env });
+          const v = await run(path, args, { cwd: tmp, env: plan.env, timeoutMs: RUN_TIMEOUT_MS });
           const said = v.output.trim();
           if (v.error || v.code !== 0) throw failed(`${name} ${args.join(' ')}`, v);
           if (said !== version) throw new Error(`${name} ${args.join(' ')} prints ${JSON.stringify(said)}, not ${version}`);
