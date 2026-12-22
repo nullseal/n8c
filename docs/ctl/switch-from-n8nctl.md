@@ -3,7 +3,8 @@
 `n8c ctl` is n8nctl, moved into n8c. n8c 0.8.0's `ctl` does what n8nctl 0.5.1 does: the same
 steps and checks, the same files with the same modes, owners and contents, the same exit codes.
 The tool's name in its messages changes, from `n8nctl` to `n8c`, and so does what the
-[changelog](../../CHANGELOG.md) lists under "Fixed compared with n8nctl 0.5.1".
+[changelog](../../CHANGELOG.md) lists under "Fixed compared with n8nctl 0.5.1". Section 7 lists
+what you can see of that on the host.
 
 On a host that n8nctl installed, the switch changes two things:
 
@@ -15,7 +16,7 @@ Everything else stays: `/etc/n8nctl/config.yaml` and `secrets.yaml`, the state f
 `/var/lib/n8nctl/state.json` (same file, same format, so nothing on the host is taken for foreign),
 the logs in `/var/log/n8nctl`, the lock `/run/n8nctl.lock`, the unit names `n8nctl-backup.service`
 and `n8nctl-backup.timer`, the backup folder and every backup in it. The files that `install`
-writes keep the line `Managed by n8nctl`.
+writes keep their headers (`Managed by n8nctl`, `Written by n8nctl install`).
 
 ## 1. Start from n8nctl 0.5.1
 
@@ -36,6 +37,10 @@ sudo install -m 755 -o root -g root /tmp/n8nctl-linux-x86_64 /usr/local/bin/n8nc
 ```bash
 sudo n8nctl install --dry-run
 ```
+
+If it lists `n8n encryption key` or `qdrant API key` because the file is missing, do not run
+`n8nctl install`: it would make a new key and write it over the old one in the env file.
+`n8c ctl install` puts the lost key back from the env file (section 4).
 
 A host that n8nctl installed before 0.4.0 has the digest of qdrant's gnu build in `qdrant.sha256`.
 Its installed qdrant stays as it is: only its version is checked. Put in the digest of the musl
@@ -94,9 +99,19 @@ dry run: 1 steps would run, <N> already done
 
 `<N>` is the number of steps that `sudo n8nctl install --dry-run` showed as done.
 
+Two other steps may be listed, and `install` may run them:
+
+- `put ... back from ...` for `n8n encryption key` or `qdrant API key`: the key file is gone, and
+  `n8c ctl` restores it from the env file.
+- A step with `systemd has not read the current <file>`: it runs `daemon-reload`.
+
 If it lists any other step, stop and do not run `install`: the host does not match the config. Run
 `sudo n8nctl install --dry-run` with the old binary. It must list 0 steps; if it does not, the host
 is not on 0.5.1 or the config was edited. Fix that first.
+
+A `WARN /etc/n8n/encryption-key holds ...` line before the steps is new in `n8c ctl`: n8n has been
+running with another key than that file holds ([install.md](install.md), section 8). `install`
+changes neither.
 
 ## 5. Switch
 
@@ -149,7 +164,32 @@ The backups that n8nctl 0.3.0 to 0.5.1 made stay in `backup.directory`. They cou
 the backups n8c makes have the same field with n8c's version. The last upgrade that n8nctl recorded
 in the state file stays the rollback point.
 
-## 7. The old binary
+## 7. What differs from n8nctl 0.5.1 on the host
+
+Besides the tool's name in messages (`n8c ctl ...`, `n8c supports ...`):
+
+- During a `restore` or `rollback`, and after one that did not finish, there is a drop-in,
+  `/etc/systemd/system/n8n.service.d/n8nctl-restore.conf`, and a record,
+  `/var/lib/n8nctl/pending/restore`. n8n does not start while both are there
+  (`Assertion failed on job for n8n.service.`). `install`, `backup`, the nightly one included,
+  `restore`, `upgrade` and `rollback` then stop with exit 1 and print what to do, and `status` has a
+  line `FAIL unfinished restore`.
+- The commands that a failed `restore` or `rollback` prints are longer: they may be run twice, quote
+  the database's names and end by letting n8n start. A report can list a step as `(part of it)`.
+- `restore` and `rollback` refuse when the live database is missing.
+- The names in the two n8n archives of a new backup are `etc/n8n/./...` and `var/lib/n8n/./...`, and a
+  folder that is a symbolic link is archived with its contents.
+- Only folders named `<time>_<version>` or `<time>_unknown` are backups. Retention no longer counts or
+  deletes another folder that starts with a time, such as a copy with a suffix.
+- The run log shows `sync` calls: a backup is flushed to disk before it says complete.
+- `install` can show new step reasons (`put ... back from ...`, `systemd has not read the current
+  <file>`), refuse or warn about an encryption key with a backslash, a quote at its start or a line
+  break, stop at a qdrant folder that is a symbolic link with the wrong owner or mode, and refuse a
+  NodeSource key file that holds more than the one key.
+- `restore` takes a backup named `<time>_unknown`.
+- A `--dry-run` leaves no npm log file in `/root/.npm/_logs`.
+
+## 8. The old binary
 
 `/usr/local/bin/n8nctl` stays until you remove it. Nothing runs it after the switch. Do not run
 `n8nctl install` again: it would write its own `ExecStart` back into the backup service. Once the
@@ -162,13 +202,16 @@ sudo rm /usr/local/bin/n8nctl
 No `n8nctl` command or alias is installed by `n8c ctl`. Scripts of your own that call `n8nctl`
 need `n8c ctl` instead, for example `n8c ctl status` for `n8nctl status`.
 
-## 8. Going back
+## 9. Going back
 
 While `/usr/local/bin/n8nctl` is still there, `sudo n8nctl install` writes n8nctl's `ExecStart`
 back, and n8nctl 0.5.1 runs the host again. Backups that n8c made carry n8c's version in their
 manifest; restoring them with n8nctl 0.5.1 is not tested.
 
-## 9. Known limits
+Finish an unfinished restore or rollback before you go back: n8nctl does not know its record, and n8n
+does not start while it is there.
+
+## 10. Known limits
 
 - `npm run e2e:ctl:switch` checks the switch in a container: a host installed by the n8nctl 0.5.1
   binary, with a backup, then n8c. No test switches a real server.

@@ -101,7 +101,7 @@ n8c's options (`-e`, `--allow-shell-env`, `--pipe`, `--debug`) go with n8c's own
 | Command | What it does |
 | --- | --- |
 | `install` | Preflight, then every install step not yet done, then the status report |
-| `status` | One line per check: services, versions, ports, memory caps, disk, swap, the newest backup. Changes nothing |
+| `status` | One line per check: services, versions, ports, memory caps, disk, swap, the newest backup, and an unfinished restore or rollback. Changes nothing |
 | `backup` | Writes a backup into `backup.directory`, then deletes the backups beyond `backup.keep` |
 | `restore BACKUP` | Puts back the database, n8n's files and qdrant from a backup. `BACKUP` is a folder name in `backup.directory`, not a path |
 | `upgrade VERSION` | Stops n8n, makes a backup, installs n8n `VERSION` and writes it into the config |
@@ -133,7 +133,7 @@ runs it as it is.
 | Code | Meaning |
 | --- | --- |
 | 0 | Success. For `status`: every check passed. For a dry run: the plan was made |
-| 1 | A check or step failed: a failed status check, a preflight refusal, a failed step, a declined question, the lock held by another run, or not root |
+| 1 | A check or step failed: a failed status check, a preflight refusal, a failed step, a declined question, the lock held by another run, an unfinished restore or rollback, or not root |
 | 2 | A usage, config or unexpected error, printed as one line without a stack trace. Also: no terminal without `--yes`, and the refusal on Node.js |
 
 The backup timer and the guides depend on these codes. n8c's own commands exit 1 on any error;
@@ -211,7 +211,8 @@ binary is n8c's.
 | `/swapfile` | The swap file, unless `system.swapSize` is `0` |
 | `backup.directory` | The backups, root:root 700 |
 
-The files `install` writes keep the line `Managed by n8nctl`. The state file lets `install` tell its
+The files `install` writes keep n8nctl's name in their header (`Managed by n8nctl` or
+`Written by n8nctl install`); `n8n.service` has no header. The state file lets `install` tell its
 own work from software it must not take over; a host that n8nctl installed reads the same way
 ([switch-from-n8nctl.md](switch-from-n8nctl.md)).
 
@@ -230,8 +231,8 @@ own work from software it must not take over; a host that n8nctl installed reads
 - `discover` reads what a running process shows; it does not move data
   ([discover.md](discover.md), section 6).
 - The server binary is about 125 MB and carries all of n8c, although only `ctl` runs there. On the
-  host, `ctl` runs on Deno's Node.js compatibility layer, while its unit tests run on Node.js; the
-  end-to-end suites run the binary.
+  host, `ctl` runs on Deno's Node.js compatibility layer. The unit tests run on Node.js, and
+  `npm run e2e:ctl:full` runs them on Deno too; the end-to-end suites run the binary.
 - The npm package carries the `ctl` code too, which is of no use on a laptop.
 - No test runs on a real server. The end-to-end suites run in containers.
 - A second `rollback` without a name restores the same backup again. Its `NOTE` says that what n8n
@@ -242,7 +243,9 @@ own work from software it must not take over; a host that n8nctl installed reads
   `/var/lib/qdrant/snapshots`.
 - When the installed n8n's version cannot be read, `restore` skips the check that the backup is not of
   a newer n8n.
-- The disk estimate of a backup counts `/etc/n8n` or `/var/lib/n8n` as 0 when it is a symbolic link.
+- The disk estimate of a backup counts `/etc/n8n`, `/var/lib/n8n` or qdrant's `storage` as 0 when it
+  is a symbolic link. A restore puts a real folder where the link was
+  ([backup-restore.md](backup-restore.md), section 9).
 - With the `nginx` block, a second `install` removes any symbolic link at
   `/etc/nginx/sites-enabled/default`, also one of yours.
 - The same port for two services, or 5432 for n8n or qdrant, is not refused before `install` starts.
@@ -267,15 +270,15 @@ node --test 'test/ctl/**/*.test.ts'
 
 The end-to-end suites build the server binary and run it in Docker containers with systemd. They need
 Docker and Deno 2. They run on Ubuntu 24.04; `UBUNTU=22.04` before the command runs the smoke,
-install, backup and upgrade suites on Ubuntu 22.04.
+install, backup, upgrade and switch suites on Ubuntu 22.04.
 
 | Command | What it runs |
 | --- | --- |
 | `npm run e2e:ctl` | Smoke test: the binary on a bare Ubuntu. `ARCH=aarch64` runs the aarch64 binary |
-| `npm run e2e:ctl:full` | `status` on a host with real Postgres, nginx, Node.js and qdrant and a stand-in for n8n |
+| `npm run e2e:ctl:full` | The unit tests on Deno, then `status` on a host with real Postgres, nginx, Node.js and qdrant and a stand-in for n8n |
 | `npm run e2e:ctl:install` | A real install with and without the `nginx` block, re-runs, refusals, the qdrant Web UI and `discover`. 10 to 40 minutes |
 | `npm run e2e:ctl:backup` | A real install, then backup, retention and restore |
 | `npm run e2e:ctl:upgrade` | A real install, then upgrade and rollback, a dropped session and Ctrl-C. About 30 minutes |
-| `npm run e2e:ctl:switch` | A host installed by the n8nctl 0.5.1 binary, then `n8c ctl`: one step, then n8nctl's backup restores |
+| `npm run e2e:ctl:switch` | A host installed by the n8nctl 0.5.1 binary, then `n8c ctl`: one step, then n8nctl's backup restores. `N8NCTL_BIN` names that binary |
 
 The slow suites need about 4 GB free in the Docker VM: n8n alone is about 3 GB installed.

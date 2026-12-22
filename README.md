@@ -23,9 +23,10 @@ n8c restore <release> --apply   # something broke? roll the whole instance back 
 ```
 
 Dependency-light and zero setup: history goes into a single **SQLite** file by default (Node's
-built-in `node:sqlite` — no service to run), so the only runtime dependency you need is
+built-in `node:sqlite` — no service to run), so the one runtime dependency n8c's own commands need is
 [`commander`](https://www.npmjs.com/package/commander). Switch to
 [`mongodb`](https://www.npmjs.com/package/mongodb) when you want a shared/team store.
+([`n8c ctl`](#server-n8c-ctl), the server tool, also uses `yaml` and `zod`.)
 
 ---
 
@@ -56,7 +57,7 @@ that exists in production only) lives in a small overlay file, never in a copy o
 **A real plan/apply loop.** `plan` diffs your files against the *live* n8n server and freezes the
 actions into a state file; `apply` executes exactly that plan, pushing to n8n *before* recording
 success — so a failed deploy never leaves the database claiming it worked. And it's dependency-light:
-only [`commander`](https://www.npmjs.com/package/commander) on top of built-in SQLite (or
+[`commander`](https://www.npmjs.com/package/commander) on top of built-in SQLite (or
 [`mongodb`](https://www.npmjs.com/package/mongodb) if you opt into that backend).
 
 ## Requirements
@@ -77,6 +78,9 @@ npm install -g @nullseal/n8c
 # or, without a global install:
 npx @nullseal/n8c --help
 ```
+
+On the server n8n runs on, [`n8c ctl`](#server-n8c-ctl) uses a server binary instead, which needs no
+Node.js.
 
 ## Quickstart
 
@@ -115,7 +119,7 @@ n8c/
 ```
 
 `apply.ts` default-exports the entity body (a value, or a function returning one, which n8c calls with
-`{ env, vars }`: see [Files that depend on the environment](#files-that-depend-on-the-environment-env-vars)).
+`{ env, vars }`: see [Files that depend on the environment](#files-that-depend-on-the-environment--env-vars-)).
 Workflows export as readable code — each node a named object, Code-node `jsCode` as a template literal,
 connections inline. Next to `n8c.config.json`, an optional `n8c.overlay.<env>.ts` holds what differs in
 one environment, and `n8c/workflow-ids.json` maps the default environment's n8n workflow IDs to
@@ -205,7 +209,7 @@ Code-node units under `src/<unit>` are inlined into their target nodes *before* 
   (see [n8n versions](#n8n-versions)).
 - **Credentials reconcile in place** via `PATCH`, using the server's `updatedAt` as a change token —
   no duplicates; missing-on-server is recreated.
-- **`plan --destroy`** plans deletes for everything that has no file, not just workflows. Read the plan before you apply it (see [Limits in 0.7.0](#limits-in-080)). `apply`
+- **`plan --destroy`** plans deletes for everything that has no file, not just workflows. Read the plan before you apply it (see [Limits in 0.8.0](#limits-in-080)). `apply`
   **archives** a live workflow (soft, recoverable; on n8n 2.0 to 2.14, which have no archive endpoint, it is
   deleted permanently instead) but hard-deletes one that's already archived (see
   [Archived workflows](#archived-workflows)), **permanently deletes credentials** from n8n, and
@@ -1060,6 +1064,8 @@ These are known, and wait for a later release.
 - **`create` ignores a broken config file** and then writes to `n8c/`.
 - Not tested on Windows.
 
+The limits of `n8c ctl` are in [docs/ctl/README.md](docs/ctl/README.md#known-limits).
+
 ## Roadmap
 
 Today n8c versions and deploys **workflows**, **prompts**, **credentials** and the runtime
@@ -1086,7 +1092,7 @@ availability therefore depends on your n8n edition. n8c itself is MIT-licensed a
 
 n8c is written for macOS, Linux and Windows — all filesystem paths go through Node's `path` /
 `url` helpers, so Windows drive letters and backslashes should be handled. It is **not tested on
-Windows**.
+Windows**. [`n8c ctl`](#server-n8c-ctl) works on Ubuntu only.
 
 The one caveat is the **Node version**. The published package ships compiled JavaScript, but n8c
 reads *your project's own* `apply.ts` entity files at runtime, which uses Node's native TypeScript
@@ -1101,10 +1107,20 @@ type stripping:
 
 `n8c ctl` installs and operates the server n8n runs on: one Ubuntu 22.04 or 24.04 host, with n8n from
 npm under systemd, Postgres, qdrant, optionally nginx, and nightly backups. Its commands are `install`,
-`status`, `backup`, `restore`, `upgrade`, `rollback` and `discover`. It runs as root on that host, from
-the server binary that `npm run build:server` builds, and never takes over software it did not install.
-It is n8nctl 0.5.1, moved into n8c. `ctl` has its own options and exit codes (0, 1, 2), and `n8c mcp`
-does not expose it.
+`status`, `backup`, `restore`, `upgrade`, `rollback` and `discover`. It runs as root on that host and
+never takes over software it did not install. It is n8nctl 0.5.1, moved into n8c. `ctl` has its own
+options and exit codes (0, 1, 2), and `n8c mcp` does not expose it.
+
+On the host, use the server binary. You build it from a checkout with `npm run build:server` (needs
+Deno 2); the npm package does not hold it. `install`, `restore`, `upgrade` and `rollback` run only from
+that binary: on Node.js they refuse, except with `--dry-run`.
+
+```bash
+npm run build:server                                                    # in a checkout of n8c
+sudo install -m 755 -o root -g root /tmp/n8c-linux-x86_64 /usr/local/bin/n8c   # on the server, copied from dist-server/
+sudo n8c ctl install --dry-run                                          # after writing /etc/n8nctl/config.yaml
+sudo n8c ctl install
+```
 
 [docs/ctl/README.md](docs/ctl/README.md) is its guide, with install, backup and restore, upgrade and
 rollback, discover, and switching a host from n8nctl.
@@ -1114,7 +1130,7 @@ rollback, discover, and switching a host from n8nctl.
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) maps n8c's logic as mermaid diagrams: plan/apply,
 destroy, the drift gate, credentials, storage, layouts, versions, prompts, pull and the MCP server,
 and for several environments how a file becomes what n8n receives, the order of work in apply and how
-an apply is resumed.
+an apply is resumed, and `n8c ctl`'s install, backup, upgrade and rollback.
 The diagrams are maintained with the code: a change to a flow shown there updates its diagram in the
 same PR (the same rule as the coverage gate).
 
@@ -1142,6 +1158,8 @@ npm run test:cov     # same, under c8 — FAILS below lines / statements / funct
 ```
 
 `npm publish` does not run the tests: run `npm run test:cov` on the commit before publishing it.
+`n8c ctl` also has end-to-end suites in Docker (`npm run e2e:ctl*`) and a strict type check
+(`npx tsc -p tsconfig.ctl.json`): see [its tests](docs/ctl/README.md#tests).
 **Rule: every change keeps `npm run test:cov` green — new code ships with tests.**
 
 Coverage is measured by [c8](https://github.com/bcoe/c8), configured under `"c8"` in `package.json`.

@@ -7,7 +7,8 @@
 - **Nothing changes for n8c's own commands.** `n8c ctl` is new; `n8c --help` lists it with one line.
 - **Two new dependencies:** `yaml` (YAML 1.2, for the `ctl` config) and `zod` (its schema). Neither has
   dependencies of its own.
-- **A host that n8nctl 0.5.1 installed** moves to `n8c ctl` with one step, the backup timer's command line:
+- **A host that n8nctl 0.5.1 installed** moves to `n8c ctl` with one step, the backup timer's command line.
+  Some messages, undo commands and files differ afterwards:
   see [docs/ctl/switch-from-n8nctl.md](docs/ctl/switch-from-n8nctl.md).
 
 ### Added
@@ -31,9 +32,10 @@
 ### Changed from n8nctl 0.5.1
 
 - The host keeps n8nctl's names: `/etc/n8nctl`, `/var/lib/n8nctl`, `/var/log/n8nctl`, `/run/n8nctl.lock`,
-  the `n8nctl-backup` units, `Managed by n8nctl` in the files `install` writes, and the manifest field
-  `n8nctlVersion`, which now holds n8c's version. Only the binary path and the backup service's `ExecStart`
-  (`/usr/local/bin/n8c ctl backup --config <path>`) change.
+  the `n8nctl-backup` units, the header lines of the files `install` writes (`Managed by n8nctl`,
+  `Written by n8nctl install`), and the manifest field `n8nctlVersion`, which now holds n8c's version. The
+  switch itself changes only the binary path and the backup service's `ExecStart`
+  (`/usr/local/bin/n8c ctl backup --config <path>`).
 - The config is read by the `yaml` package, as YAML 1.2, and some numbers read differently from n8nctl: an
   unquoted `010` is 10, not 8, and `0b101` and `1_000` are strings. An unquoted date is kept as a string,
   where n8nctl refused it. Quote such values to be sure. Merge keys (`<<: *anchor`) work as before.
@@ -44,25 +46,6 @@
 
 - A config in which an alias points at an anchor around it (`n8n: &x` with `self: *x` inside) no longer
   ends with "Maximum call stack size exceeded"; `ctl` reports the config's problems and exits 2.
-- `restore` and `rollback` no longer say `nothing was changed` and start n8n when a failed step could not
-  put the old database or folder back (Postgres went away during `pg_restore`, for example). n8n stays
-  stopped, and the report lists that step as `(part of it)` with its commands.
-- The commands that a failed `restore` or `rollback` prints stop n8n and qdrant before they replace the
-  data of a service that may run, and put the database role's password back when the run changed it.
-- A backup holds the contents of `/etc/n8n` and `/var/lib/n8n` when the folder is a symlink to another
-  disk. It held only the link, and still said `complete`.
-- `restore` takes a complete backup named `<time>_unknown`, which `backup` writes when it cannot read n8n's
-  version. It refused the name, although retention counted that backup as one to keep.
-- `--dry-run` no longer makes npm write a log file into `/root/.npm/_logs`.
-- An unquoted `smtpPassword` that YAML reads as a tag (`!abc`) is no longer printed on the terminal in a
-  YAML warning.
-- `install` refuses a NodeSource key file that holds anything besides the one key it checks. apt could have
-  trusted another key in the same file.
-- `install` no longer follows a symbolic link at `/var/lib/qdrant/storage` or `/var/lib/qdrant/snapshots` to
-  set its target's owner and mode. The `qdrant` user could have been given `/etc` that way.
-- `/swapfile` is readable by root only from the moment it exists.
-- A missing `/etc/n8n/encryption-key` is put back from `/etc/n8n/n8n.env`. `install` used to make a new key
-  and overwrite the old one there.
 - A reboot, a power cut or `kill -9` in the middle of `restore` or `rollback` no longer lets n8n start on
   the new, empty database, where it shows its owner setup page. From the stop of n8n until its data is in
   place, n8n cannot start, also after a reboot (`Assertion failed on job for n8n.service.`): a drop-in,
@@ -72,33 +55,54 @@
   `upgrade` and `rollback` change nothing and exit 1, their dry runs too. They say which run it was, what it
   kept, and the commands that put the host back; `status` fails with `unfinished restore`. The nightly
   backup stops as well until then. `install` used to start n8n, and a second `restore` ran over the first.
-  The commands a failed run prints now include the one that lets n8n start again.
-- Retention counts and deletes only folders named exactly like a backup, the names `restore` takes. A copy
-  such as `20261221T023000Z_2.49.9-copy` stays, where it used to count as a backup and be deleted; `status`
-  no longer takes it for the newest backup.
+- `restore` and `rollback` no longer say `nothing was changed` and start n8n when a failed step could not
+  put the old database or folder back (Postgres went away during `pg_restore`, for example). n8n stays
+  stopped, and the report lists that step as `(part of it)` with its commands.
+- The commands that a failed `restore` or `rollback` prints stop n8n and qdrant before they replace the
+  data of a service that may run, put the database role's password back when the run changed it, and end
+  by letting n8n start again. They may be run twice: each line that deletes or renames your data acts only
+  while the kept copy is there, where a second round used to delete what the first one had put back. They
+  quote the names of the database and its user, so names such as `order` and `user` work.
+- `restore` and `rollback` refuse, before they change anything, when the live database is missing (exit 1),
+  and say to run `systemctl stop n8n` and `install` first. They ended with an error of `psql` and exit 2.
+- A backup holds the contents of `/etc/n8n` and `/var/lib/n8n` when the folder is a symlink to another
+  disk. It held only the link, and still said `complete`. The names in the archives are now `etc/n8n/./…`
+  and `var/lib/n8n/./…`.
 - `backup` flushes the backup's files and folder to the disk (`sync`) before the manifest says `complete`
   and before it deletes old backups. A power cut could cost both the new backup and the old one. A backup
   on a slow disk takes longer; one that cannot be flushed fails and deletes nothing.
+- `restore` takes a complete backup named `<time>_unknown`, which `backup` writes when it cannot read n8n's
+  version. It refused the name, although retention counted that backup as one to keep.
+- Retention counts and deletes only folders named exactly like a backup, the names `restore` takes. A copy
+  such as `20261221T023000Z_2.49.9-copy` stays, where it used to count as a backup and be deleted; `status`
+  no longer takes it for the newest backup.
+- A missing `/etc/n8n/encryption-key` is put back from `/etc/n8n/n8n.env`. `install` used to make a new key
+  and overwrite the old one there.
 - A missing `/etc/qdrant/api-key` is put back from `/etc/qdrant/qdrant.env`. `install` used to make a new
   key, and every client with the old one, n8n's qdrant credentials included, got HTTP 401.
-- `install` asks systemd whether it has read the unit files of n8n, qdrant and the backup timer
-  (`NeedDaemonReload`), and runs `daemon-reload` when it has not. After a run that died right after it wrote
-  a unit file, the old memory cap or backup schedule used to stay until a reboot. `install --dry-run` and
-  the preflight of `upgrade` name such a step: `systemd has not read the current <file>`.
-- The commands that a failed `restore` or `rollback` prints may be run twice. Each line that deletes or
-  renames acts only while the kept copy is there; a second round used to delete what the first one had put
-  back. They also quote the names of the database and its user, so names such as `order` and `user` work.
-- `restore` and `rollback` refuse, before they change anything, when the live database is missing (exit 1),
-  and say to run `systemctl stop n8n` and `install` first. They ended with an error of `psql` and exit 2.
 - `install` refuses a pasted n8n encryption key that systemd would hand to n8n changed: one with a
   backslash, a quote at its start or a line break. n8n ran with another key and could not read migrated
   credentials. On a host where n8n already runs with such a key, `install` leaves the key and `n8n.env`
   as they are and prints a `WARN` line on each run. Keys that n8n or `install` generated are not affected.
+- `install` asks systemd whether it has read the unit files of n8n, qdrant and the backup timer
+  (`NeedDaemonReload`), and runs `daemon-reload` when it has not. After a run that died right after it wrote
+  a unit file, the old memory cap or backup schedule used to stay until a reboot. `install --dry-run` and
+  the preflight of `upgrade` name such a step: `systemd has not read the current <file>`.
+- `install` no longer follows a symbolic link at `/var/lib/qdrant/storage` or `/var/lib/qdrant/snapshots` to
+  set its target's owner and mode. The `qdrant` user could have been given `/etc` that way. When the target's
+  owner or mode differ, `install` stops at the `qdrant folders` step and says so.
+- `install` refuses a NodeSource key file that holds anything besides the one key it checks. apt could have
+  trusted another key in the same file.
+- `/swapfile` is readable by root only from the moment it exists.
+- An unquoted `smtpPassword` that YAML reads as a tag (`!abc`) is no longer printed on the terminal in a
+  YAML warning.
+- `--dry-run` no longer makes npm write a log file into `/root/.npm/_logs`.
 
 ### Known limits
 
-- On the host, `ctl` runs on Deno's Node.js compatibility layer; its unit tests run on Node.js. The
-  end-to-end suites run the server binary.
+- On the host, `ctl` runs on Deno's Node.js compatibility layer. The unit tests run on Node.js, and
+  `npm run e2e:ctl:full` runs them on Deno too. The end-to-end suites run the server binary, in containers:
+  no test runs on a real server.
 - The server binary is about 125 MB and carries all of n8c. The npm package carries the `ctl` code too.
 - The other limits of `ctl` are in [docs/ctl/README.md](docs/ctl/README.md#known-limits).
 
