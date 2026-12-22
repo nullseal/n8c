@@ -235,9 +235,10 @@ start or end with a space and must not itself be wrapped in quotes, because n8n 
 Skip this section in setup B.
 
 TLS ends at your proxy. n8n still believes it is served at `https://<domain>/`: `install` writes
-`N8N_PROTOCOL=https`, `N8N_HOST=<domain>`, `N8N_EDITOR_BASE_URL` and `N8N_WEBHOOK_URL` as
-`https://<domain>/`, and `N8N_PROXY_HOPS=1` (exactly one proxy, yours, in front of n8n). Your proxy
-must therefore send `X-Forwarded-Proto: https` and the original `Host`.
+`N8N_PROTOCOL=https`, `N8N_HOST=<domain>`, and `N8N_EDITOR_BASE_URL` and the webhook address as
+`https://<domain>/`, and `N8N_PROXY_HOPS=1` (exactly one proxy, yours, in front of n8n). The webhook
+address is `N8N_WEBHOOK_URL`, or `WEBHOOK_URL` for n8n before 2.30.0, which reads only that name.
+Your proxy must therefore send `X-Forwarded-Proto: https` and the original `Host`.
 
 ### a. The server block for your proxy
 

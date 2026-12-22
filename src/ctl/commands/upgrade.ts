@@ -7,6 +7,7 @@ import { compareVersions, parseVersion } from "../core/version.ts";
 import {
   installedN8nVersion,
   N8N_PACKAGE_JSON,
+  n8nEnvAction,
   N8nNotReady,
   n8nPackageAction,
   npmSpaceNeeds,
@@ -211,7 +212,8 @@ async function recordResult(ctx: InstallContext, r: UpgradeRecord): Promise<void
 /**
  * `n8c ctl upgrade VERSION` (phase 4 plan, decisions 2 to 11): preflight, then stop n8n, back
  * up, record the upgrade, bring Node.js up within its major when needed, install the new n8n
- * in place, write the version into the config, start n8n and wait up to 30 minutes, and print
+ * in place, write the version into the config, write n8n's env file for the new version when
+ * that changes it (across 2.30.0), start n8n and wait up to 30 minutes, and print
  * the status report. A failure prints what changed and, once n8n itself changed, the rollback
  * command; nothing is undone automatically.
  */
@@ -256,6 +258,8 @@ export async function runUpgrade(
   };
   const nodeAction = node.update ? nodeUpdateAction(ctx, node.major, node.range) : null;
   const packageAction = n8nPackageAction(ctx, target, from, opts.npm);
+  // Across 2.30.0 the webhook address changes its variable; install would ask for this next.
+  const envAction = n8nEnvAction(ctx, target);
   const actions: Action[] = [
     stopN8nAction(ctx),
     ...backup.actions,
@@ -266,6 +270,7 @@ export async function runUpgrade(
       name: `config: n8n.version ${target} in ${ctx.configPath}`,
       run: () => writeN8nVersion(runner, ctx.configPath, target),
     },
+    ...(envAction ? [envAction] : []),
     startN8nAction(ctx, opts.n8nReadyTimeoutMs ?? LONG_READY_TIMEOUT_MS),
   ];
 

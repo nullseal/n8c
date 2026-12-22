@@ -100,7 +100,11 @@ Then, in order, one `run   <step>` line each:
 4. `Node.js: newest 24.x (n8n needs …)`: only when the `NOTE` said so.
 5. `n8n: npm install -g n8n@2.50.16`: in place, up to 3 tries.
 6. `config: n8n.version 2.50.16 in /etc/n8nctl/config.yaml`.
-7. `n8n: start and wait until ready`: up to 30 minutes, since the new version migrates the
+7. `n8n env file: N8N_WEBHOOK_URL for n8n <version> in /etc/n8n/n8n.env`: only for an upgrade from
+   n8n before 2.30.0 to 2.30.0 or later. n8n 2.30.0 reads the webhook address from
+   `N8N_WEBHOOK_URL`, older versions only from `WEBHOOK_URL`, so the env file is written as
+   `install` would write it for the new version.
+8. `n8n: start and wait until ready`: up to 30 minutes, since the new version migrates the
    database first.
 
 Expected at the end: `upgrade complete: n8n 2.50.16 (was 2.49.9); backup <name>`, then the status
@@ -153,6 +157,8 @@ What it does, in order:
    data is touched, because it is the step that needs the network.
 3. `config: n8n.version <version> in /etc/n8nctl/config.yaml`: only when it differs.
 4. The steps of `restore`: the database, `/etc/n8n`, `/var/lib/n8n`, qdrant, the role's password.
+   The env file in `/etc/n8n` comes back as it was in the backup, with the webhook variable that the
+   older n8n reads.
 5. `n8n: start and wait until ready`, up to 30 minutes.
 
 Expected at the end: `rollback complete: n8n <version> from <name>`, the `kept` lines of `restore`

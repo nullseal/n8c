@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.8.1
+
+### Upgrading from 0.8.0: what you will notice
+
+- **A host where `n8c ctl install` set up n8n before 2.30.0** has a wrong public webhook address (see
+  Fixed). Run `sudo n8c ctl install` once: it rewrites `/etc/n8n/n8n.env` and restarts n8n once.
+  `install --dry-run` shows it as `would n8n env file: write /etc/n8n/n8n.env`. Until then, `upgrade`
+  refuses with `install step "n8n env file" is not done` and asks for that install first.
+- A `restore` or `rollback` to a backup that 0.8.0 made of such a host puts the wrong line back with
+  `/etc/n8n`. Run `sudo n8c ctl install` again afterwards.
+- Hosts with n8n 2.30.0 or later see no change: their env file stays byte for byte the same.
+
+### Fixed
+
+- `n8c ctl install` gave n8n before 2.30.0 a wrong public webhook address. It wrote the address only as
+  `N8N_WEBHOOK_URL`, which n8n reads from 2.30.0 on; older versions read only `WEBHOOK_URL`, so they
+  built the address from `N8N_PROTOCOL`, `N8N_HOST` and `N8N_PORT`: `https://<domain>:5678/`, which
+  nothing outside reaches, since the proxy serves 443. n8n's editor showed it as the production webhook
+  address, and triggers that register their webhook with another service would register it too.
+  `install` now writes `WEBHOOK_URL` for n8n before 2.30.0 and `N8N_WEBHOOK_URL` from 2.30.0 on.
+- `n8c ctl upgrade` from n8n before 2.30.0 to 2.30.0 or later writes n8n's env file for the new version
+  before it starts n8n (`n8n env file: N8N_WEBHOOK_URL for n8n <version> in /etc/n8n/n8n.env`), so the
+  next `install --dry-run` shows 0 steps. `rollback` puts the old env file back with `/etc/n8n`.
+
 ## 0.8.0
 
 ### Upgrading from 0.7.0: what you will notice

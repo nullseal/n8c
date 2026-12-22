@@ -24,7 +24,7 @@ import {
   waitReady,
   writeUnit,
 } from "../core/systemd.ts";
-import { n8nEnv, n8nUnit } from "../templates/n8n.ts";
+import { n8nEnv, n8nUnit, webhookUrlName } from "../templates/n8n.ts";
 import { parseProperties, serviceCheck, versionCheck } from "./system.ts";
 import { NotFoundError } from "../core/errors.ts";
 
@@ -491,9 +491,15 @@ function keyStep(ctx: InstallContext): Step {
   };
 }
 
-/** The env file content, or a reason it cannot be rendered yet. Never log the content. */
-async function renderEnv(ctx: InstallContext): Promise<{ content: string } | { missing: string }> {
-  const { runner, cfg } = ctx;
+/**
+ * The env file content for `cfg` (the config's, or for an upgrade the config with the new
+ * n8n.version), or a reason it cannot be rendered yet. Never log the content.
+ */
+async function renderEnv(
+  ctx: InstallContext,
+  cfg: Config = ctx.cfg,
+): Promise<{ content: string } | { missing: string }> {
+  const { runner } = ctx;
   const dbPassword = await readDbPassword(runner);
   if (dbPassword === null) {
     return { missing: `${N8N_ENV_PATH} has no ${DB_PASSWORD_KEY} (the postgres step makes it)` };
@@ -508,6 +514,26 @@ async function renderEnv(ctx: InstallContext): Promise<{ content: string } | { m
     }
   }
   return { content: n8nEnv(cfg, { dbPassword, encryptionKey, smtpPassword }) };
+}
+
+/**
+ * For an upgrade to n8n `version`: write the env file as install would for that version, when that
+ * differs from the file for the installed one (the webhook variable, see `webhookUrlName`). Null
+ * when the file stays as it is. n8n must be stopped: the start that follows reads the file, so no
+ * restart is owed. The write replaces the file whole or not at all.
+ */
+export function n8nEnvAction(ctx: InstallContext, version: string): Action | null {
+  const target: Config = { ...ctx.cfg, n8n: { ...ctx.cfg.n8n, version } };
+  const probe = { dbPassword: "-", encryptionKey: "-", smtpPassword: "-" };
+  if (n8nEnv(target, probe) === n8nEnv(ctx.cfg, probe)) return null;
+  return {
+    name: `n8n env file: ${webhookUrlName(version)} for n8n ${version} in ${N8N_ENV_PATH}`,
+    async run() {
+      const r = await renderEnv(ctx, target);
+      if ("missing" in r) throw new Error(r.missing);
+      await ctx.runner.writeFile(N8N_ENV_PATH, r.content, SECRET_FILE);
+    },
+  };
 }
 
 function envStep(ctx: InstallContext): Step {

@@ -448,6 +448,37 @@ test("a config change rewrites the env file and restarts the running n8n", async
   assertEquals(await steps[6].check(), { state: "done" });
 });
 
+test("n8n before 2.30.0 that 0.8.0 gave N8N_WEBHOOK_URL gets WEBHOOK_URL and one restart", async () => {
+  const cfg = exampleConfig();
+  cfg.n8n.version = "2.22.5";
+  const h = new Host();
+  h.npmInstalls = "2.22.5";
+  const run = () => runSteps(n8nInstallSteps(ctxFor(h, new MemoryLogger(), cfg), FAST), {
+    dryRun: false,
+    log: new MemoryLogger(),
+  });
+  await run();
+  const env = h.files.get(N8N_ENV_PATH)!;
+  assertStringIncludes(env, "\nWEBHOOK_URL=https://n8n.example.com/\n");
+  // What 0.8.0 wrote for every n8n, which n8n before 2.30.0 does not read.
+  h.files.set(N8N_ENV_PATH, env.replace("\nWEBHOOK_URL=", "\nN8N_WEBHOOK_URL="));
+  h.calls = [];
+  const steps = n8nInstallSteps(ctxFor(h, new MemoryLogger(), cfg), FAST);
+  assertEquals(await steps[4].check(), { state: "needed", reason: `write ${N8N_ENV_PATH}` });
+  const reports = await run();
+  assertEquals(reports.filter((x) => x.outcome === "applied").map((x) => x.name), [
+    "n8n env file",
+    "n8n service",
+  ]);
+  assertEquals(h.files.get(N8N_ENV_PATH), env);
+  assertEquals(h.calls.map((c) => c.line).filter((l) => MUTATING.test(l)), [
+    "systemctl restart n8n.service",
+  ]);
+  h.calls = [];
+  await run();
+  assertEquals(h.calls.map((c) => c.line).filter((l) => MUTATING.test(l)), []);
+});
+
 test("a run that dies between an env change and the restart leaves the restart owed", async () => {
   const h = await Host.installed();
   const ctx = ctxFor(h);
