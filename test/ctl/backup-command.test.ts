@@ -33,8 +33,7 @@ class BackupHost extends FakeRunner {
   }
 }
 
-function host(): BackupHost {
-  const r = new BackupHost();
+function host(r: BackupHost = new BackupHost()): BackupHost {
   r.files.set(STATE_PATH, JSON.stringify({ components: { n8n: { installedAt: "x" } } }));
   r.files.set("/etc/n8n/n8n.env", `DB_POSTGRESDB_PASSWORD=${PW}\n`);
   r.files.set("/var/lib/n8n/config", "{}");
@@ -237,4 +236,104 @@ test("a file that changed while n8n ran is a warning in the manifest and the out
   assertEquals(JSON.parse(r.files.get(`${F}/manifest.json`)!).warnings, [
     "var-lib-n8n.tar.gz: file changed as we read it",
   ]);
+});
+
+test("preflight refusals: no backup folder, an n8n n8c did not install", async () => {
+  const r = host();
+  r.dirs.delete(DIR);
+  r.files.set(STATE_PATH, JSON.stringify({ components: {} }));
+  const res = await backup(r);
+  assertEquals(res.code, 1);
+  assertEquals(res.lines, [
+    `ERROR preflight: ${DIR} (backup.directory) does not exist; run \`n8c ctl install\` first`,
+    "ERROR preflight: n8n was not installed by n8c on this host",
+    "ERROR backup stopped before writing anything",
+  ]);
+});
+
+test("a qdrant snapshot folder on another disk needs room for the snapshot there too", async () => {
+  const at = (avail: number, mount: string) =>
+    `Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vdb1 9 1 ${avail} 1% ${mount}\n`;
+  const r = host().on(/^df -Pk \/var\/lib\/qdrant/, { stdout: at(100_000, "/var/lib/qdrant") });
+  const res = await backup(r);
+  assertEquals(res.code, 1);
+  assertEquals(res.lines, [
+    "ERROR preflight: not enough free disk on /var/lib/qdrant for a backup: needs about 257 MB " +
+    `(for ${QDRANT_SNAPSHOTS}), 98 MB free`,
+    "ERROR backup stopped before writing anything",
+  ]);
+  r.on(/^df -Pk \/var\/lib\/qdrant/, { stdout: at(20_000_000, "/var/lib/qdrant") });
+  assertEquals((await backup(r)).code, 0);
+});
+
+test("versions it cannot read are unknown in the folder name and the manifest", async () => {
+  const r = host().on("node --version", { code: 127 })
+    .on("/usr/local/bin/qdrant --version", { code: 127 });
+  r.files.delete("/usr/lib/node_modules/n8n/package.json");
+  const res = await backup(r);
+  assertEquals(res.code, 0, res.lines.join("\n"));
+  const m = JSON.parse(r.files.get(`${DIR}/20261213T030000Z_unknown/manifest.json`)!);
+  assertEquals([m.n8nVersion, m.nodeVersion, m.qdrantVersion], ["unknown", "unknown", "unknown"]);
+});
+
+test("a backup folder that exists already stops the backup before it writes", async () => {
+  const r = host();
+  r.dirs.set(F, { mode: 0o700, owner: "root:root" });
+  const res = await backup(r);
+  assertEquals(res.code, 1);
+  // Nothing was done, so there is no incomplete backup to name.
+  assertEquals(res.lines.slice(-1), [
+    `ERROR backup failed at "backup folder ${F}": ${F} exists already`,
+  ]);
+  assert(!r.files.has(`${F}/manifest.json`));
+});
+
+test("a file the actions did not leave fails the manifest action", async () => {
+  class LosesDump extends BackupHost {
+    override async run(cmd: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
+      const res = await super.run(cmd, args, opts);
+      if (cmd === "pg_dump") this.files.delete(`${F}/db.dump`);
+      return res;
+    }
+  }
+  const r = host(new LosesDump());
+  const res = await backup(r);
+  assertEquals(res.code, 1);
+  assertEquals(res.lines.slice(-2), [
+    `ERROR backup failed at "manifest: sizes, sha256, complete": ${F}/db.dump is missing`,
+    `ERROR backup incomplete: ${F}`,
+  ]);
+  assertEquals(JSON.parse(r.files.get(`${F}/manifest.json`)!).status, "incomplete");
+});
+
+test("a backup that cannot prune an old one says so and exits 1", async () => {
+  const r = host();
+  const old = "20261201T023000Z_2.49.9";
+  r.files.set(`${DIR}/${old}/manifest.json`, "{");
+  const remove = r.remove.bind(r);
+  r.remove = (p) => p.endsWith(old) ? Promise.reject(new Error("device busy")) : remove(p);
+  const res = await backup(r);
+  assertEquals(res.code, 1);
+  assertEquals(res.lines.slice(-2), [
+    `ERROR could not prune ${old}: device busy`,
+    `backup complete: ${NAME}, 1 MB`,
+  ]);
+  assert(r.files.has(`${DIR}/${old}/manifest.json`));
+});
+
+test("an error that is not an action failure is not turned into exit 1", async () => {
+  const log = new MemoryLogger();
+  const boom = new Error("logger broke");
+  const info = log.info.bind(log);
+  log.info = (line: string) => {
+    if (line === "run   postgres: db.dump") throw boom;
+    info(line);
+  };
+  let caught: unknown;
+  try {
+    await runBackup(ctxFor(host(), log), { dryRun: false, version: "0.3.0" });
+  } catch (e) {
+    caught = e;
+  }
+  assertEquals(caught, boom);
 });

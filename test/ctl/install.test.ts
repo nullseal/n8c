@@ -479,3 +479,92 @@ test("runInstall --dry-run with qdrant.webUi on a fresh host plans 34 steps and 
   assertEquals(r.dirs.size, 0);
   assertEquals(r.calls.filter((c) => MUTATING.test(c.line) || c.line.startsWith("unzip")), []);
 });
+
+test("preflight names a system without PRETTY_NAME by its ID and version, or unknown", async () => {
+  const cases: [string, string][] = [
+    ["ID=debian\n", "debian"],
+    ["VERSION_ID=12\n", "unknown 12"],
+    ["", "unknown"],
+  ];
+  for (const [os, name] of cases) {
+    const r = freshHost();
+    r.files.set("/etc/os-release", os);
+    assertEquals(await preflight(ctxFor(r)), [
+      `unsupported system: ${name}; n8c supports Ubuntu 22.04 and 24.04`,
+    ], name);
+  }
+});
+
+test("preflight refuses an n8n it did not install whose version it cannot read", async () => {
+  const r = freshHost();
+  r.files.set("/usr/local/bin/n8n", "");
+  assertEquals(await preflight(ctxFor(r)), [
+    "n8n is already on this host (/usr/local/bin/n8n), but n8c did not install it; install " +
+    "never replaces or changes the version of an existing n8n (that is `n8c ctl upgrade`, " +
+    "for an n8n that n8c installed)",
+  ]);
+});
+
+test("preflight reports a Node.js requirement it cannot read", async () => {
+  const r = freshHost().on("node --version", { stdout: "v24.11.1\n" });
+  r.responses.set(npmVersionUrl("2.49.9"), { status: 0, body: "connection refused" });
+  assertEquals(await preflight(ctxFor(r)), [
+    "cannot read engines.node of n8n 2.49.9 from " +
+    `${npmVersionUrl("2.49.9")}: connection refused`,
+  ]);
+});
+
+test("preflight refuses a backup.directory that is a file", async () => {
+  const r = freshHost();
+  r.files.set("/var/backups/n8n", "");
+  assertEquals(await preflight(ctxFor(r)), [
+    "/var/backups/n8n exists and is not a folder",
+  ]);
+});
+
+test("preflight reports a failure that is not an Error by its value", async () => {
+  // Each read below fails with a plain string, as a broken runner might.
+  const fail = (r: ReturnType<typeof freshHost>, path: string) => {
+    const read = r.readFile.bind(r);
+    r.readFile = (p) => p === path ? Promise.reject(`cannot read ${p}`) : read(p);
+    const stat = r.stat.bind(r);
+    r.stat = (p) =>
+      p === path && path.startsWith("/var") ? Promise.reject(`cannot stat ${p}`) : stat(p);
+  };
+  const r1 = freshHost();
+  fail(r1, OPERATOR_SECRETS_PATH);
+  assertEquals(await preflight(ctxFor(r1)), [`cannot read ${OPERATOR_SECRETS_PATH}`]);
+
+  const r2 = freshHost();
+  fail(r2, STATE_PATH);
+  assertEquals(await preflight(ctxFor(r2)), [
+    `cannot check what n8c installed: cannot read ${STATE_PATH}`,
+  ]);
+
+  const r3 = freshHost().on("node --version", { stdout: "v24.11.1\n" });
+  const fetch = r3.fetch.bind(r3);
+  r3.fetch = (url, opts) => url.includes("registry") ? Promise.reject("offline") : fetch(url, opts);
+  assertEquals(await preflight(ctxFor(r3)), ["offline"]);
+
+  const r4 = freshHost();
+  fail(r4, "/var/backups/n8n");
+  assertEquals(await preflight(ctxFor(r4)), ["cannot stat /var/backups/n8n"]);
+});
+
+test("runInstall lets an error that is not a step failure through", async () => {
+  const log = new MemoryLogger();
+  const boom = new Error("logger broke");
+  const info = log.info.bind(log);
+  log.info = (line: string) => {
+    if (line.startsWith("would ")) throw boom;
+    info(line);
+  };
+  const steps = [step("swap file", () => Promise.resolve())];
+  let caught: unknown;
+  try {
+    await runInstall(ctxFor(freshHost(), log), { dryRun: true, steps });
+  } catch (e) {
+    caught = e;
+  }
+  assertEquals(caught, boom);
+});
