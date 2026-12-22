@@ -7,6 +7,7 @@ import { STATE_PATH } from "../../src/ctl/core/state.ts";
 import { newerVersion, restoreStamp, runRestore } from "../../src/ctl/commands/restore.ts";
 import { scramVerifier } from "../../src/ctl/modules/postgres.ts";
 import { QDRANT_KEY_PATH, QDRANT_STORAGE } from "../../src/ctl/templates/qdrant.ts";
+import { HOLD_PATH, UNFINISHED_PATH, unfinishedLines } from "../../src/ctl/core/unfinished.ts";
 import { ctxFor, exampleConfig } from "./helpers/helpers.ts";
 
 const DIR = "/var/backups/n8n";
@@ -70,7 +71,7 @@ async function host(): Promise<FakeRunner> {
     .on(/^psql .*pg_database_size/, { stdout: "8000000\n" })
     .on(EXISTS, { stdout: "1\n" })
     .on(/^psql .*FROM pg_authid/, { stdout: `1 0 ${verifier}\n` })
-    .on(/^(systemctl|systemd-run|cp|chmod|chown|tar|pg_restore) /);
+    .on(/^(systemctl|systemd-run|cp|chmod|chown|tar|pg_restore|sync|rmdir) /);
   r.responses.set("http://127.0.0.1:6333/readyz", { status: 200, body: "" });
   r.responses.set("http://127.0.0.1:6333/collections", {
     status: 200,
@@ -106,6 +107,10 @@ const databaseBack = (db = "n8n") => [
   whenKept(`DROP DATABASE IF EXISTS \\"${db}\\"`, db),
   whenKept(`ALTER DATABASE \\"${db}_pre_restore_${TS}\\" RENAME TO \\"${db}\\"`, db),
 ];
+
+/** What lets n8n start again. */
+const RELEASE = `ERROR   rm -f ${UNFINISHED_PATH} ${HOLD_PATH} && systemctl daemon-reload`;
+const HELD = "ERROR n8n is kept from starting until the host is put back, also after a reboot";
 
 const upToStatus = (lines: string[]) => lines.slice(0, lines.indexOf("status:"));
 
@@ -257,9 +262,11 @@ test("a failure after changes prints what changed and the undo lines in reverse"
     "ERROR   n8n: stop",
     `ERROR   postgres: keep n8n as n8n_pre_restore_${TS}, restore db.dump into a new n8n`,
     `ERROR   n8n files: keep /etc/n8n as /etc/n8n.pre-restore-${TS}, unpack etc-n8n.tar.gz`,
+    HELD,
     "ERROR to put the host back as it was, run as root, in this order:",
     ...folderBack("/etc/n8n"),
     ...databaseBack(),
+    RELEASE,
     "ERROR   systemctl start n8n",
   ]);
   assert(r.files.has("/var/lib/n8n/config"), "the failed unpack put /var/lib/n8n back");
@@ -384,8 +391,10 @@ test("a database that could not be put back is reported, and n8n is not started 
     "ERROR changed so far:",
     "ERROR   n8n: stop",
     `ERROR   postgres: keep n8n as n8n_pre_restore_${TS}, restore db.dump into a new n8n (part of it)`,
+    HELD,
     "ERROR to put the host back as it was, run as root, in this order:",
     ...databaseBack(),
+    RELEASE,
     "ERROR   systemctl start n8n",
   ]);
   assert(!r.calls.some((c) => c.line === "systemctl start n8n"), "n8n stays stopped");
@@ -405,7 +414,7 @@ test("an n8n folder that could not be put back is in the report with its undo li
       `/etc/n8n.pre-restore-${TS}`,
   );
   const lines = report(res.lines);
-  assertEquals(lines.slice(lines.indexOf("ERROR to put the host back as it was, run as root, in this order:") + 1, -3), [
+  assertEquals(lines.slice(lines.indexOf("ERROR to put the host back as it was, run as root, in this order:") + 1, -4), [
     ...folderBack("/etc/n8n"),
   ]);
 });
@@ -425,6 +434,7 @@ test("when n8n does not start, the undo lines stop n8n and qdrant before they re
     ...folderBack("/var/lib/n8n"),
     ...folderBack("/etc/n8n"),
     ...databaseBack(),
+    RELEASE,
     "ERROR   systemctl start n8n",
   ]);
 });
@@ -444,11 +454,12 @@ test("a changed role password has an undo line, after the env file is back and w
   const res = await restore(r);
   assertEquals(res.code, 1);
   const lines = report(res.lines);
-  assertEquals(lines.slice(-5), [
+  assertEquals(lines.slice(-6), [
     folderBack("/etc/n8n")[1],
     ...databaseBack(),
     "ERROR   sed -n \"s/^DB_POSTGRESDB_PASSWORD=\\(.*\\)/ALTER ROLE \\\"n8n_user\\\" PASSWORD '\\1';/p\" " +
       "/etc/n8n/n8n.env | runuser -u postgres -- psql",
+    RELEASE,
     "ERROR   systemctl start n8n",
   ]);
   assert(lines.every((l) => !l.includes(PW)));
@@ -486,4 +497,151 @@ test("a complete backup of an n8n whose version was unreadable restores like any
     const no = await restore(await host(), { name: bad });
     assertEquals([no.code, no.lines.at(-1)], [1, "ERROR restore stopped before changing anything"]);
   }
+});
+
+/** Thrown by a host at the point where the run is killed. */
+class Killed extends Error {}
+
+/** `host()` that dies (a SIGKILL, a power cut) when the run comes to the command `at`. */
+async function killedAt(at: RegExp, opts: { dbOnly?: boolean } = {}): Promise<FakeRunner> {
+  const r = await host();
+  const run = r.run.bind(r);
+  let dead = false;
+  r.run = (cmd, args, o) => {
+    if (dead || at.test([cmd, ...args].join(" "))) {
+      dead = true;
+      return Promise.reject(new Killed());
+    }
+    return run(cmd, args, o);
+  };
+  // Nothing after the kill changes the host, the clean-up of the action included.
+  for (const f of ["writeFile", "remove", "rename", "mkdir"] as const) {
+    const real = r[f].bind(r) as (...a: unknown[]) => Promise<void>;
+    (r as unknown as Record<string, unknown>)[f] = (...a: unknown[]) =>
+      dead ? Promise.reject(new Killed()) : real(...a);
+  }
+  await restore(r, opts);
+  assert(dead, `never came to ${at}`);
+  r.run = run;
+  return r;
+}
+
+test("n8n cannot start while a restore replaces its data, and can again right before its start", async () => {
+  const r = await host();
+  const seen: [string, boolean, boolean][] = [];
+  const run = r.run.bind(r);
+  r.run = (cmd, args, opts) => {
+    seen.push([[cmd, ...args].join(" "), r.files.has(UNFINISHED_PATH), r.files.has(HOLD_PATH)]);
+    return run(cmd, args, opts);
+  };
+  let unit = "";
+  const write = r.writeFile.bind(r);
+  r.writeFile = (path, content, opts) => {
+    if (path === HOLD_PATH) unit = content;
+    return write(path, content, opts);
+  };
+  await restore(r);
+  const at = (line: string | RegExp) =>
+    seen.findIndex(([l]) => typeof line === "string" ? l === line : line.test(l));
+  assertStringIncludes(unit, `[Unit]\nAssertPathExists=!${UNFINISHED_PATH}\n`);
+  // Held once n8n is stopped, on disk and known to systemd before the data is touched.
+  const stop = at("systemctl stop n8n");
+  const sync = at(/^sync .*pending\/restore .*n8n\.service\.d/);
+  const reload = at("systemctl daemon-reload");
+  const rename = at(/ALTER DATABASE "n8n" RENAME/);
+  assert(stop >= 0 && stop < sync && sync < reload && reload < rename, `${[stop, sync, reload, rename]}`);
+  assertEquals(seen[stop].slice(1), [false, false]);
+  const start = at("systemctl start n8n");
+  assertEquals(seen.slice(reload, at(/^rmdir /)).map((x) => x.slice(1)).flat().includes(false), false);
+  assertEquals(seen[start].slice(1), [false, false]);
+  assertEquals(seen.slice(at(/^rmdir /), start + 1).map(([l]) => l), [
+    "rmdir --ignore-fail-on-non-empty /etc/systemd/system/n8n.service.d",
+    "sync /var/lib/n8nctl/pending",
+    "systemctl daemon-reload",
+    "systemctl start n8n",
+  ]);
+  assertEquals(await unfinishedLines(r), null);
+});
+
+test("a restore that was killed is known by its kept copies and the lines that put them back", async () => {
+  const r = await killedAt(/^systemd-run /);
+  assert(r.files.has(HOLD_PATH), "n8n cannot start");
+  assertEquals(await unfinishedLines(r), [
+    `the restore of ${NAME}, started at 2026-12-13T03:00:00.000Z, has not finished; if no n8c ctl ` +
+    "runs now, it was cut off (a reboot, a kill) or it failed",
+    HELD.slice(6),
+    `what it had replaced by then is kept: the database n8n_pre_restore_${TS}, ` +
+    `/etc/n8n.pre-restore-${TS}, /var/lib/n8n.pre-restore-${TS}, ${QDRANT_STORAGE}.pre-restore-${TS}`,
+    "a program that it started may still run; wait until this prints nothing: " +
+    "pgrep -af '[p]g_restore|[n]pm install|[t]ar -xzpf'",
+    "to put the host back as it was, run as root, in this order, and stop at a line that prints an error:",
+    "  systemctl stop qdrant",
+    "  systemctl stop 'n8nctl-qdrant-restore*'; systemctl reset-failed 'n8nctl-qdrant-restore*'",
+    `  rm -f /var/lib/qdrant/snapshots/n8nctl-restore-${TS}.snapshot`,
+    ...folderBack(QDRANT_STORAGE).map((l) => l.slice(6)),
+    "  systemctl start qdrant",
+    ...folderBack("/var/lib/n8n").map((l) => l.slice(6)),
+    ...folderBack("/etc/n8n").map((l) => l.slice(6)),
+    ...databaseBack().map((l) => l.slice(6)),
+    "  sed -n \"s/^DB_POSTGRESDB_PASSWORD=\\(.*\\)/ALTER ROLE \\\"n8n_user\\\" PASSWORD '\\1';/p\" " +
+    "/etc/n8n/n8n.env | runuser -u postgres -- psql",
+    RELEASE.slice(6),
+    "  systemctl start n8n",
+    "then run the restore again, if you still want it",
+  ]);
+  assert(!r.files.get(UNFINISHED_PATH)!.includes(PW));
+  assertEquals(r.fileOptions.get(UNFINISHED_PATH), { mode: 0o600, owner: "root:root" });
+});
+
+test("a killed --db-only restore names the database only", async () => {
+  const lines = (await unfinishedLines(await killedAt(/^pg_restore -h/, { dbOnly: true })))!;
+  assert(lines.includes(`what it had replaced by then is kept: the database n8n_pre_restore_${TS}`));
+  assertEquals(lines.slice(5, -1), [
+    ...databaseBack().map((l) => l.slice(6)),
+    RELEASE.slice(6),
+    "  systemctl start n8n",
+  ]);
+});
+
+test("a failed restore keeps n8n from starting; one that changed nothing does not", async () => {
+  const failed = await host();
+  failed.on(/^tar -xzpf .*var-lib/, { code: 2, stderr: "unexpected EOF" });
+  await restore(failed);
+  assert(failed.files.has(HOLD_PATH) && (await unfinishedLines(failed)) !== null);
+  const undone = await host();
+  undone.on(/^pg_restore -h/, { code: 1, stderr: "ERROR: boom" });
+  await restore(undone);
+  assertEquals([undone.files.has(HOLD_PATH), await unfinishedLines(undone)], [false, null]);
+});
+
+test("a restore that cannot keep n8n from starting changes nothing and starts n8n again", async () => {
+  const r = await host();
+  r.on(/^sync .*n8n\.service\.d/, { code: 1, stderr: "Input/output error" });
+  const res = await restore(r);
+  assertEquals(res.code, 1);
+  assertEquals(res.lines.at(-1), "ERROR nothing was changed; n8n was started again");
+  assert(!r.files.has(HOLD_PATH) && !r.files.has(UNFINISHED_PATH));
+  assert(!r.calls.some((c) => /RENAME|^pg_restore/.test(c.line)));
+});
+
+test("a restore that changed nothing but cannot let n8n start again says how to", async () => {
+  const r = await host();
+  r.on(/^pg_restore -h/, { code: 1, stderr: "ERROR: boom" });
+  const remove = r.remove.bind(r);
+  r.remove = (p) => p === UNFINISHED_PATH ? Promise.reject(new Error("read-only")) : remove(p);
+  const res = await restore(r);
+  assertEquals(res.lines.at(-1),
+    `ERROR nothing was changed, but n8n is still kept from starting (read-only): run ` +
+      `${RELEASE.slice(8)}, then systemctl start n8n`);
+  assert(!r.calls.some((c) => c.line === "systemctl start n8n"));
+});
+
+test("an operator's own drop-in folder of n8n.service keeps its mode", async () => {
+  const dir = "/etc/systemd/system/n8n.service.d";
+  const r = await host();
+  r.dirs.set(dir, { mode: 0o700, owner: "root:root" });
+  r.files.set(`${dir}/override.conf`, "[Service]\n");
+  await restore(r);
+  assertEquals(r.dirs.get(dir), { mode: 0o700, owner: "root:root" });
+  assertEquals(await r.listDir(dir), ["override.conf"]);
 });

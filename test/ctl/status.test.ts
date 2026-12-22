@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "./helpers/assert.ts";
 import { collectStatus, runStatus } from "../../src/ctl/commands/status.ts";
+import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
+import { UNFINISHED_PATH } from "../../src/ctl/core/unfinished.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
 import { exampleConfig, healthyRunner, healthyRunnerNoNginx, noNginxConfig } from "./helpers/helpers.ts";
 
@@ -332,4 +334,23 @@ test("a check group that throws something other than an Error names that value",
     JSON.parse(lines[0]).checks.find((c: { name: string }) => c.name === "ports").detail,
     "cannot check: spawn failed",
   );
+});
+
+test("status fails on an unfinished restore, and says nothing of one without root", async () => {
+  const run = async (r: FakeRunner) => {
+    const lines: string[] = [];
+    const now = new Date("2026-12-13T08:30:00Z");
+    const code = await runStatus(r, exampleConfig(), { json: false, now }, (l) => lines.push(l));
+    return { code, lines };
+  };
+  const r = healthyRunner();
+  r.files.set(UNFINISHED_PATH, "{}");
+  const res = await run(r);
+  assertEquals(res.code, 1);
+  assertEquals(res.lines[0],
+    "FAIL unfinished restore         n8n is kept from starting; `sudo n8c ctl install --dry-run` says what to do");
+  const plain = healthyRunner();
+  const exists = plain.exists.bind(plain);
+  plain.exists = (p) => p === UNFINISHED_PATH ? Promise.reject(new PermissionDeniedError("denied")) : exists(p);
+  assertEquals((await run(plain)).code, 0);
 });

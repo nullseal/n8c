@@ -4,6 +4,7 @@ import type { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
 import type { Step } from "../../src/ctl/core/step.ts";
 import { LockError } from "../../src/ctl/core/lock.ts";
 import { MemoryLogger } from "../../src/ctl/core/log.ts";
+import { HOLD_PATH, UNFINISHED_PATH } from "../../src/ctl/core/unfinished.ts";
 import { type Deps, main, type RunLog } from "../../src/ctl/main.ts";
 import { EXAMPLE_YAML, freshHost } from "./helpers/helpers.ts";
 import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
@@ -357,4 +358,61 @@ test("the guard's lines go to the run log while it is open, else to the console"
   ]);
   h.say!("late");
   assertEquals(h.lines.at(-1), "ERROR late");
+});
+
+/** What a killed restore leaves. */
+const LEFT = {
+  what: "restore of",
+  command: "restore",
+  backup: "20261212T023000Z_2.49.9",
+  startedAt: "2026-12-12T03:00:00.000Z",
+  kept: ["the database n8n_pre_restore_x"],
+  undo: ["systemctl start n8n"],
+};
+
+test("no command changes the host over an unfinished restore; each says what to do", async () => {
+  for (const argv of [
+    ["install", "--yes"], ["install", "--dry-run"], ["backup"], ["restore", "x", "--yes"],
+    ["upgrade", "2.50.16", "--yes"], ["rollback", "--yes"], ["rollback", "--dry-run"],
+  ]) {
+    const h = harness({ fakeSteps: true });
+    h.runner.files.set(UNFINISHED_PATH, JSON.stringify(LEFT));
+    assertEquals(await main(argv, h.deps), 1, argv.join(" "));
+    const said = argv.includes("--dry-run") ? h.lines : h.logs[0].lines;
+    assertEquals(said[0],
+      `ERROR the restore of ${LEFT.backup}, started at ${LEFT.startedAt}, has not finished; if no ` +
+        "n8c ctl runs now, it was cut off (a reboot, a kill) or it failed", argv.join(" "));
+    assert(said.includes("ERROR   systemctl start n8n"));
+    assertEquals(said.at(-1), `ERROR ${argv[0]} stopped before changing anything`);
+    assert(!h.events.includes("applied"));
+    assert(!h.runner.calls.some((c) => c.cmd === "systemctl"), argv.join(" "));
+  }
+});
+
+test("an unfinished restore whose record cannot be read is still an unfinished one", async () => {
+  for (const text of ["", "[]", "{}", JSON.stringify({ ...LEFT, undo: [1] }), JSON.stringify({ ...LEFT, kept: "x" })]) {
+    const h = harness();
+    h.runner.files.set(UNFINISHED_PATH, text);
+    assertEquals(await main(["install", "--dry-run"], h.deps), 1);
+    assertEquals(h.lines, [
+      `ERROR a restore or rollback has not finished, and its record ${UNFINISHED_PATH} cannot be read`,
+      "ERROR n8n is kept from starting until the host is put back, also after a reboot",
+      "ERROR look at the newest restore or rollback log in /var/log/n8nctl, and at the databases and " +
+      "folders with pre_restore or pre-restore in their name, which hold what it replaced",
+      "ERROR once the data is right, run as root: " +
+      `rm -f ${UNFINISHED_PATH} ${HOLD_PATH} && systemctl daemon-reload, then systemctl start n8n`,
+      "ERROR install stopped before changing anything",
+    ]);
+  }
+});
+
+test("without root, an unfinished restore cannot be seen and the command's own refusal stands", async () => {
+  const h = harness();
+  h.runner.on("id -u", { stdout: "1000\n" });
+  h.runner.exists = (path) =>
+    path === UNFINISHED_PATH ? Promise.reject(new PermissionDeniedError("denied")) : Promise.resolve(false);
+  assertEquals(await main(["install", "--dry-run"], h.deps), 1);
+  assertEquals(h.lines[0], "ERROR preflight: install must run as root (use sudo)");
+  h.runner.exists = () => Promise.reject(new Error("disk gone"));
+  assertEquals(await main(["install", "--dry-run"], h.deps), 2);
 });
