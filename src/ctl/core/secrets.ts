@@ -1,0 +1,93 @@
+import { parse } from "yaml";
+import type { FileOptions, Runner } from "./runner.ts";
+import { NotFoundError } from "./errors.ts";
+
+/** Secrets the operator writes by hand (root 600). Only the SMTP password for now. */
+export const OPERATOR_SECRETS_PATH = "/etc/n8nctl/secrets.yaml";
+
+/** A random secret as lowercase hex: `bytes` random bytes, so 2 * bytes characters. */
+export function generateSecret(bytes = 32): string {
+  const buf = crypto.getRandomValues(new Uint8Array(bytes));
+  return [...buf].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Create a secret file with a new random secret, unless the file exists. An
+ * existing file is never touched, whatever its content or mode. The folder must
+ * exist already; the caller creates it with the right owner and mode.
+ */
+export async function ensureSecretFile(
+  runner: Runner,
+  path: string,
+  opts: FileOptions,
+): Promise<"created" | "kept"> {
+  if (await runner.exists(path)) return "kept";
+  await runner.writeFile(path, `${generateSecret()}\n`, opts);
+  return "created";
+}
+
+/** The secret in a file, trimmed. Errors name the file, never the content. Never log the result. */
+export async function readSecret(runner: Runner, path: string): Promise<string> {
+  let text: string;
+  try {
+    text = await runner.readFile(path);
+  } catch (e) {
+    if (e instanceof NotFoundError) {
+      throw new NotFoundError(`secret file ${path} not found`);
+    }
+    throw e;
+  }
+  const secret = text.trim();
+  if (secret === "") throw new Error(`secret file ${path} is empty`);
+  return secret;
+}
+
+export interface OperatorSecrets {
+  smtpPassword?: string;
+}
+
+/**
+ * Read the operator's secrets file. A missing file gives `{}`. Errors start with
+ * the path and name keys or line numbers, never values or line content.
+ */
+export async function readOperatorSecrets(
+  runner: Runner,
+  path: string = OPERATOR_SECRETS_PATH,
+): Promise<OperatorSecrets> {
+  let text: string;
+  try {
+    text = await runner.readFile(path);
+  } catch (e) {
+    if (e instanceof NotFoundError) return {};
+    throw e;
+  }
+  let raw: unknown;
+  try {
+    raw = parse(text);
+  } catch (e) {
+    const line = /line (\d+)/.exec(e instanceof Error ? e.message : "");
+    throw new Error(`${path}: not valid YAML${line ? ` at line ${line[1]}` : ""}`);
+  }
+  if (raw === null || raw === undefined) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`${path}: must be a mapping of key: value lines`);
+  }
+  const out: OperatorSecrets = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key !== "smtpPassword") throw new Error(`${path}: unknown key ${key}`);
+    if (typeof value !== "string") {
+      throw new Error(`${path}: smtpPassword must be a string; put it in quotes`);
+    }
+    if (value === "") throw new Error(`${path}: smtpPassword is empty`);
+    // n8n's config loader trims each value and strips one pair of surrounding quotes, so
+    // such a password would silently reach the mail server changed.
+    if (value !== value.trim() || /^(['"]).*\1$/s.test(value)) {
+      throw new Error(
+        `${path}: smtpPassword starts or ends with a space or is wrapped in quotes, ` +
+          `which n8n would remove`,
+      );
+    }
+    out.smtpPassword = value;
+  }
+  return out;
+}

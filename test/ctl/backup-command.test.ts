@@ -1,0 +1,240 @@
+import { test } from "node:test";
+import { assert, assertEquals } from "./helpers/assert.ts";
+import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
+import { MemoryLogger } from "../../src/ctl/core/log.ts";
+import type { RunOptions, RunResult } from "../../src/ctl/core/runner.ts";
+import { STATE_PATH } from "../../src/ctl/core/state.ts";
+import { runBackup } from "../../src/ctl/commands/backup.ts";
+import { QDRANT_KEY_PATH, QDRANT_SNAPSHOTS } from "../../src/ctl/templates/qdrant.ts";
+import { ctxFor } from "./helpers/helpers.ts";
+
+const DIR = "/var/backups/n8n";
+const NAME = "20261213T030000Z_2.49.9";
+const F = `${DIR}/${NAME}`;
+const SUM = "a".repeat(64);
+const PW = "c0ffee".repeat(8);
+const KEY = "5ec2e7".repeat(10);
+const SNAP = "full-snapshot-2026-12-13-03-00-00.snapshot";
+const DF = (avail: number) =>
+  `Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 25000000 1 ${avail} 9% /\n`;
+
+/** A FakeRunner whose dump, tar and mv leave the files they would write. */
+class BackupHost extends FakeRunner {
+  override run(cmd: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
+    const line = [cmd, ...args].join(" ");
+    const out = (p: string) => this.files.set(p, `${cmd} output`);
+    if (cmd === "pg_dump") out(args[args.indexOf("-f") + 1]);
+    if (line.startsWith("tar -czf")) out(args[1]);
+    if (cmd === "mv" && args[0].startsWith(QDRANT_SNAPSHOTS)) {
+      out(args[1]);
+      this.files.delete(args[0]);
+    }
+    return super.run(cmd, args, opts);
+  }
+}
+
+function host(): BackupHost {
+  const r = new BackupHost();
+  r.files.set(STATE_PATH, JSON.stringify({ components: { n8n: { installedAt: "x" } } }));
+  r.files.set("/etc/n8n/n8n.env", `DB_POSTGRESDB_PASSWORD=${PW}\n`);
+  r.files.set("/var/lib/n8n/config", "{}");
+  r.files.set("/usr/lib/node_modules/n8n/package.json", JSON.stringify({ version: "2.49.9" }));
+  r.files.set(QDRANT_KEY_PATH, KEY);
+  r.dirs.set(DIR, { mode: 0o700, owner: "root:root" });
+  r.dirs.set("/var/lib/qdrant/storage", {});
+  r.on("id -u", { stdout: "0\n" }).on("pg_isready -q")
+    .on(/^psql .*pg_database_size/, { stdout: "8000000\n" })
+    .on(/^psql .*SHOW server_version/, { stdout: "16.4\n" })
+    .on(/^du -sk /, { stdout: "1000\tx\n" }).on(/^df -Pk /, { stdout: DF(20_000_000) })
+    .on("node --version", { stdout: "v24.1.0\n" })
+    .on("/usr/local/bin/qdrant --version", { stdout: "qdrant 1.18.1\n" })
+    .on("systemctl is-active n8n", { stdout: "active\n" })
+    .on(/^(pg_dump|pg_restore|chmod|chown|tar|mv) /)
+    .on(/^sha256sum /, { stdout: `${SUM}  f\n` });
+  const base = "http://127.0.0.1:6333";
+  r.responses.set(`GET ${base}/readyz`, { status: 200, body: "" });
+  r.responses.set(`GET ${base}/collections`, {
+    status: 200,
+    body: JSON.stringify({ result: { collections: [{ name: "docs" }] } }),
+  });
+  r.responses.set(`POST ${base}/snapshots?wait=true`, {
+    status: 200,
+    body: JSON.stringify({ result: { name: SNAP, size: 1, checksum: SUM } }),
+  });
+  return r;
+}
+
+function complete(name: string) {
+  return JSON.stringify({
+    formatVersion: 1,
+    status: "complete",
+    createdAt: "2026-12-01T00:00:00Z",
+    n8nctlVersion: "0.3.0",
+    n8nVersion: "2.49.9",
+    nodeVersion: "24.1.0",
+    postgresVersion: "16.4",
+    qdrantVersion: "1.18.1",
+    database: "n8n",
+    n8nRunning: true,
+    files: {},
+    qdrantCollections: [],
+    warnings: [name],
+  });
+}
+
+async function backup(r: FakeRunner, dryRun = false) {
+  const log = new MemoryLogger();
+  const code = await runBackup(ctxFor(r, log), { dryRun, version: "0.3.0" });
+  return { code, lines: log.lines };
+}
+
+test("a backup writes the four files and a complete manifest, in order", async () => {
+  const r = host();
+  const res = await backup(r);
+  assertEquals(res.code, 0, res.lines.join("\n"));
+  assertEquals(res.lines, [
+    "preflight passed",
+    `backup: ${F}`,
+    `run   backup folder ${F}`,
+    "run   postgres: db.dump",
+    "run   n8n files: etc-n8n.tar.gz, var-lib-n8n.tar.gz",
+    "run   qdrant: qdrant.snapshot",
+    "run   manifest: sizes, sha256, complete",
+    `backup complete: ${NAME}, 1 MB`,
+  ]);
+  assertEquals(r.dirs.get(F), { mode: 0o700, owner: "root:root" });
+  assertEquals(r.fileOptions.get(`${F}/manifest.json`), { mode: 0o600, owner: "root:root" });
+  const m = JSON.parse(r.files.get(`${F}/manifest.json`)!);
+  assertEquals(m.status, "complete");
+  assertEquals(m.createdAt, "2026-12-13T03:00:00.000Z");
+  assertEquals(
+    [m.n8nVersion, m.nodeVersion, m.postgresVersion, m.qdrantVersion, m.database, m.n8nRunning],
+    ["2.49.9", "24.1.0", "16.4", "1.18.1", "n8n", true],
+  );
+  assertEquals(Object.keys(m.files), [
+    "db.dump",
+    "etc-n8n.tar.gz",
+    "var-lib-n8n.tar.gz",
+    "qdrant.snapshot",
+  ]);
+  assertEquals(m.files["db.dump"], { size: "pg_dump output".length, sha256: SUM });
+  assertEquals(m.qdrantCollections, ["docs"]);
+  assert(r.calls.every((c) => !c.line.includes(PW) && !c.line.includes(KEY)));
+});
+
+test("a dry run checks and lists, and writes nothing", async () => {
+  const r = host();
+  const res = await backup(r, true);
+  assertEquals(res.code, 0);
+  assertEquals(res.lines.at(-1), "dry run: nothing written");
+  assert(res.lines.includes("would postgres: db.dump"));
+  assert(!r.dirs.has(F));
+  assert(!r.calls.some((c) => /^(pg_dump|tar|mv) /.test(c.line)));
+  assert(!r.fetchLog.some((f) => f.method === "POST"));
+});
+
+test("a failure leaves an incomplete manifest and exits 1", async () => {
+  const r = host().on(/^pg_dump /, { code: 1, stderr: "connection refused" });
+  const res = await backup(r);
+  assertEquals(res.code, 1);
+  assertEquals(res.lines.slice(-2), [
+    `ERROR backup failed at "postgres: db.dump": pg_dump -h 127.0.0.1 -p 5432 -U n8n_user -d n8n -Fc -f ${F}/db.dump exited 1: connection refused`,
+    `ERROR backup incomplete: ${F}`,
+  ]);
+  assertEquals(JSON.parse(r.files.get(`${F}/manifest.json`)!).status, "incomplete");
+});
+
+test("retention keeps backup.keep complete backups and drops incomplete ones", async () => {
+  const r = host();
+  for (let d = 1; d <= 8; d++) {
+    const n = `202612${String(d).padStart(2, "0")}T023000Z_2.49.9`;
+    r.files.set(`${DIR}/${n}/manifest.json`, d === 4 ? "{" : complete(n));
+  }
+  r.dirs.set(`${DIR}/operator-notes`, {});
+  const res = await backup(r);
+  assertEquals(res.code, 0);
+  assertEquals(res.lines.filter((l) => l.startsWith("pruned")), [
+    // Seven older complete ones plus the new one: the oldest goes.
+    "pruned 20261201T023000Z_2.49.9 (more than backup.keep 7)",
+    "pruned 20261204T023000Z_2.49.9 (incomplete)",
+  ]);
+  assertEquals(
+    (await r.listDir(DIR)).filter((n) => n !== "operator-notes").length,
+    7,
+  );
+  assert(r.dirs.has(`${DIR}/operator-notes`));
+});
+
+test("retention spares the backup of the last upgrade and says so", async () => {
+  const r = host();
+  for (let d = 1; d <= 8; d++) {
+    const n = `202612${String(d).padStart(2, "0")}T023000Z_2.49.9`;
+    r.files.set(`${DIR}/${n}/manifest.json`, complete(n));
+  }
+  const state = JSON.parse(r.files.get(STATE_PATH)!);
+  state.lastUpgrade = {
+    from: "2.49.8",
+    to: "2.49.9",
+    backup: "20261201T023000Z_2.49.9",
+    startedAt: "2026-12-01T02:30:00.000Z",
+    result: "complete",
+  };
+  r.files.set(STATE_PATH, JSON.stringify(state));
+  const res = await backup(r);
+  assertEquals(res.code, 0);
+  assertEquals(res.lines.filter((l) => l.startsWith("pruned") || l.startsWith("kept")), [
+    "kept 20261201T023000Z_2.49.9 (the backup of the last upgrade; rollback uses it)",
+    "pruned 20261202T023000Z_2.49.9 (more than backup.keep 7)",
+  ]);
+  assert(r.files.has(`${DIR}/20261201T023000Z_2.49.9/manifest.json`));
+});
+
+test("nothing is pruned after a failed backup", async () => {
+  const r = host().on(/^tar -czf .*etc-n8n/, { code: 2, stderr: "boom" });
+  r.files.set(`${DIR}/20261201T023000Z_2.49.9/manifest.json`, "{");
+  assertEquals((await backup(r)).code, 1);
+  assert(r.files.has(`${DIR}/20261201T023000Z_2.49.9/manifest.json`));
+});
+
+test("preflight refusals: not root, folder mode, services down, no space", async () => {
+  const cases: [string, (r: BackupHost) => void, string][] = [
+    ["root", (r) => r.on("id -u", { stdout: "1000\n" }), "backup must run as root (use sudo)"],
+    [
+      "mode",
+      (r) => r.dirs.set(DIR, { mode: 0o755, owner: "root:root" }),
+      `${DIR} is root:root 755; it must be root:root 700, because backups hold secrets`,
+    ],
+    ["postgres", (r) => r.on("pg_isready -q", { code: 2 }), "postgres does not accept connections"],
+    [
+      "qdrant",
+      (r) => r.responses.delete("GET http://127.0.0.1:6333/readyz"),
+      "qdrant is not ready",
+    ],
+    [
+      "space",
+      (r) => r.on(/^df -Pk /, { stdout: DF(100_000) }),
+      "not enough free disk on / for a backup: needs about 267 MB (for /var/backups/n8n), 98 MB free",
+    ],
+  ];
+  for (const [label, change, want] of cases) {
+    const r = host();
+    change(r);
+    const res = await backup(r);
+    assertEquals(res.code, 1, label);
+    assertEquals(res.lines, [
+      `ERROR preflight: ${want}`,
+      "ERROR backup stopped before writing anything",
+    ], label);
+    assert(!r.dirs.has(F), label);
+  }
+});
+
+test("a file that changed while n8n ran is a warning in the manifest and the output", async () => {
+  const r = host().on(/^tar -czf .*var-lib/, { code: 1, stderr: "file changed as we read it" });
+  const res = await backup(r);
+  assertEquals(res.code, 0);
+  assert(res.lines.includes("WARN var-lib-n8n.tar.gz: file changed as we read it"));
+  assertEquals(JSON.parse(r.files.get(`${F}/manifest.json`)!).warnings, [
+    "var-lib-n8n.tar.gz: file changed as we read it",
+  ]);
+});

@@ -1,0 +1,744 @@
+import type { Action } from "../core/action.ts";
+import { aptInstall, packageInstalled } from "../core/apt.ts";
+import { type CheckItem, item } from "../core/check.ts";
+import { type Config, reservedPostgresName } from "../core/config.ts";
+import type { InstallContext } from "../core/context.ts";
+import { ensureDbPassword, readDbPassword } from "../core/db-password.ts";
+import { LONG_TIMEOUT_MS } from "../core/disk.ts";
+import { failure, runChecked } from "../core/exec.ts";
+import { COMMAND_NOT_FOUND, type Runner, type RunResult } from "../core/runner.ts";
+import type { CheckResult, Step } from "../core/step.ts";
+import { enableAndStart, restart, waitReady } from "../core/systemd.ts";
+import { versionCheck } from "./system.ts";
+
+export const POSTGRES_PACKAGES = ["postgresql", "postgresql-contrib"];
+export const POSTGRES_PORT = 5432;
+/** The unchanged pg_hba.conf from before n8c first edited it, next to the original. */
+export const HBA_BACKUP_SUFFIX = ".n8nctl-orig";
+/** Table the login test creates inside a transaction it rolls back. */
+const LOGIN_TEST_TABLE = "n8nctl_login_test";
+const HBA_METHOD = "scram-sha-256";
+const HBA_ADDRESSES = ["127.0.0.1/32", "::1/128"];
+
+/** Timings, so tests need not wait. */
+export interface PostgresTimings {
+  /** How long to wait for the cluster to accept connections after a start. Default 60 s. */
+  readyTimeoutMs: number;
+  /** How long the login test may keep failing after the hba reload. Default 15 s. */
+  loginTimeoutMs: number;
+  intervalMs: number;
+  /** Pause between apt-get attempts. Default 10 s. */
+  aptRetryDelayMs: number;
+}
+
+const DEFAULT_TIMINGS: PostgresTimings = {
+  readyTimeoutMs: 60_000,
+  loginTimeoutMs: 15_000,
+  intervalMs: 1_000,
+  aptRetryDelayMs: 10_000,
+};
+
+// --- SQL quoting --------------------------------------------------------------------------
+
+/** A double-quoted SQL identifier. */
+export function sqlIdent(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+/** A single-quoted SQL string literal (standard_conforming_strings is on by default). */
+export function sqlLiteral(value: string): string {
+  if (value.includes("\\") || value.includes("\0")) {
+    throw new Error("SQL literal must not contain a backslash or a NUL character");
+  }
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+/** Replace each secret in `text` with ***. */
+function redact(text: string, secrets: string[]): string {
+  let out = text;
+  for (const s of secrets) if (s) out = out.replaceAll(s, "***");
+  return out;
+}
+
+function redacted(res: RunResult, secrets: string[]): RunResult {
+  return { ...res, stdout: redact(res.stdout, secrets), stderr: redact(res.stderr, secrets) };
+}
+
+// --- SCRAM-SHA-256 verifiers ----------------------------------------------------------------
+// The role's password is sent to Postgres as a SCRAM verifier, which Postgres stores as is, so
+// the plain password never reaches the server (nor its log). The same math lets the role step
+// check whether the stored verifier belongs to the stored password without logging in.
+
+const enc = new TextEncoder();
+type Bytes = Uint8Array<ArrayBuffer>;
+
+function b64(bytes: Bytes): string {
+  return btoa(String.fromCharCode(...bytes));
+}
+
+function unb64(text: string): Bytes {
+  return Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+}
+
+async function hmac(key: Bytes, data: string): Promise<Bytes> {
+  const k = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, [
+    "sign",
+  ]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k, enc.encode(data)));
+}
+
+async function scramKeys(
+  password: string,
+  salt: Bytes,
+  iterations: number,
+): Promise<{ storedKey: Bytes; serverKey: Bytes }> {
+  const base = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, [
+    "deriveBits",
+  ]);
+  const salted = new Uint8Array(
+    await crypto.subtle.deriveBits(
+      { name: "PBKDF2", hash: "SHA-256", salt, iterations },
+      base,
+      256,
+    ),
+  );
+  const clientKey = await hmac(salted, "Client Key");
+  const storedKey = new Uint8Array(await crypto.subtle.digest("SHA-256", clientKey));
+  return { storedKey, serverKey: await hmac(salted, "Server Key") };
+}
+
+/**
+ * A Postgres SCRAM-SHA-256 verifier for `password`. The password must be plain ASCII
+ * (n8c's passwords are hex), so SASLprep leaves it unchanged.
+ */
+export async function scramVerifier(
+  password: string,
+  salt: Bytes = crypto.getRandomValues(new Uint8Array(16)),
+  iterations = 4096,
+): Promise<string> {
+  if (!/^[\x21-\x7e]+$/.test(password)) throw new Error("password must be printable ASCII");
+  const { storedKey, serverKey } = await scramKeys(password, salt, iterations);
+  return `SCRAM-SHA-256$${iterations}:${b64(salt)}$${b64(storedKey)}:${b64(serverKey)}`;
+}
+
+/** True when the verifier (as in pg_authid.rolpassword) was made from `password`. */
+export async function scramMatches(verifier: string, password: string): Promise<boolean> {
+  const m = /^SCRAM-SHA-256\$(\d+):([A-Za-z0-9+/=]+)\$([A-Za-z0-9+/=]+):([A-Za-z0-9+/=]+)$/
+    .exec(verifier);
+  if (!m) return false;
+  try {
+    const again = await scramVerifier(password, unb64(m[2]), Number(m[1]));
+    return again === verifier;
+  } catch {
+    return false;
+  }
+}
+
+// --- psql ---------------------------------------------------------------------------------
+
+const ADMIN_FLAGS = ["-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1"];
+
+/**
+ * Admin SQL as the `postgres` system user over the local socket (peer auth). The SQL goes
+ * in an argument, so it must never hold a secret; use `adminScript` for that.
+ */
+async function adminQuery(runner: Runner, db: string, sql: string): Promise<string> {
+  const args = [...ADMIN_FLAGS, "-d", db, "-c", sql];
+  const res = await runner.run("psql", args, { user: "postgres" });
+  if (res.code !== 0 || res.timedOut) throw new Error(failure("psql", args, res));
+  return res.stdout.trim();
+}
+
+/** Admin SQL on stdin. `secrets` are masked in any error message. */
+async function adminScript(
+  runner: Runner,
+  db: string,
+  sql: string,
+  secrets: string[],
+): Promise<void> {
+  const args = [...ADMIN_FLAGS, "-d", db];
+  const res = await runner.run("psql", args, { user: "postgres", stdin: sql });
+  if (res.code !== 0 || res.timedOut) {
+    throw new Error(failure("psql", args, redacted(res, secrets)));
+  }
+}
+
+// --- pg_hba.conf --------------------------------------------------------------------------
+
+/** The pg_hba lines n8c needs, in the order they are inserted. */
+export function hbaRules(db: string, user: string): string[] {
+  return HBA_ADDRESSES.map((a) => `host    ${db}    ${user}    ${a}    ${HBA_METHOD}`);
+}
+
+function fields(line: string): string[] {
+  return line.replace(/#.*$/, "").trim().split(/\s+/).filter((f) => f !== "");
+}
+
+function sameRule(line: string, rule: string): boolean {
+  const a = fields(line);
+  const b = fields(rule);
+  return a.length === b.length && a.every((f, i) => f === b[i]);
+}
+
+/** The rules from `rules` that `content` does not hold yet. */
+export function missingHbaRules(content: string, rules: string[]): string[] {
+  const lines = content.split("\n");
+  return rules.filter((r) => !lines.some((l) => sameRule(l, r)));
+}
+
+/**
+ * `content` with the missing rules inserted before the first `host` line (appended when
+ * there is none), so they win over broader rules below. Rules already present stay as they are.
+ */
+export function withHbaRules(content: string, rules: string[]): string {
+  const missing = missingHbaRules(content, rules);
+  if (missing.length === 0) return content;
+  const lines = content.split("\n");
+  const at = lines.findIndex((l) => fields(l)[0] === "host");
+  if (at === -1) {
+    const body = content === "" || content.endsWith("\n") ? content : `${content}\n`;
+    return `${body}${missing.join("\n")}\n`;
+  }
+  lines.splice(at, 0, ...missing);
+  return lines.join("\n");
+}
+
+async function hbaFile(runner: Runner): Promise<string> {
+  const path = await adminQuery(runner, "postgres", "SHOW hba_file");
+  if (!path.startsWith("/")) throw new Error(`SHOW hba_file gave no path: ${path}`);
+  return path;
+}
+
+async function hbaErrors(runner: Runner): Promise<number> {
+  return Number(
+    await adminQuery(
+      runner,
+      "postgres",
+      "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL",
+    ),
+  );
+}
+
+/**
+ * The role and database steps ALTER what they are given: a reserved name would strip the
+ * cluster's superuser or hand over the maintenance database. The config schema refuses
+ * these names; this second guard keeps any other caller from getting that far.
+ */
+function refuseReserved(ctx: InstallContext): void {
+  for (const key of ["user", "database"] as const) {
+    const name = ctx.cfg.postgres[key];
+    if (reservedPostgresName(name)) {
+      throw new Error(
+        `postgres.${key} ${JSON.stringify(name)} is reserved by Postgres; n8c will not alter it`,
+      );
+    }
+  }
+}
+
+// --- steps --------------------------------------------------------------------------------
+
+const done: CheckResult = { state: "done" };
+const needed = (reason: string): CheckResult => ({ state: "needed", reason });
+
+async function ready(runner: Runner): Promise<boolean> {
+  return (await runner.run("pg_isready", ["-q"])).code === 0;
+}
+
+/** A dry run checks every step before any is applied, so a check must cope with no server. */
+async function notRunning(runner: Runner): Promise<CheckResult | null> {
+  return (await ready(runner)) ? null : needed("postgres is not running yet");
+}
+
+function packagesStep(ctx: InstallContext, t: PostgresTimings): Step {
+  const { runner } = ctx;
+  return {
+    name: "postgres: packages",
+    async check() {
+      const missing: string[] = [];
+      for (const p of POSTGRES_PACKAGES) if (!(await packageInstalled(runner, p))) missing.push(p);
+      if (missing.length > 0) return needed(`not installed: ${missing.join(", ")}`);
+      if (!(await ctx.state.has("postgres"))) return needed("not recorded as installed by n8c");
+      return done;
+    },
+    async apply() {
+      const missing: string[] = [];
+      for (const p of POSTGRES_PACKAGES) if (!(await packageInstalled(runner, p))) missing.push(p);
+      // Recorded first: preflight found no Postgres, and an apt run that fails halfway
+      // may leave one behind that the next run must recognise as its own.
+      await ctx.state.record("postgres", ctx.now());
+      if (missing.length > 0) {
+        await aptInstall(runner, POSTGRES_PACKAGES, { retryDelayMs: t.aptRetryDelayMs });
+      }
+    },
+  };
+}
+
+function runningStep(ctx: InstallContext, t: PostgresTimings): Step {
+  const { runner } = ctx;
+  return {
+    name: "postgres: running",
+    async check() {
+      const enabled = await runner.run("systemctl", ["is-enabled", "postgresql"]);
+      if (enabled.stdout.trim() !== "enabled") return needed("postgresql is not enabled");
+      if (!(await ready(runner))) return needed("postgres does not accept connections");
+      return done;
+    },
+    async apply() {
+      await enableAndStart(runner, "postgresql");
+      // On Ubuntu postgresql.service is a wrapper that stays active while the cluster is down.
+      if (!(await ready(runner))) await restart(runner, "postgresql");
+      const ok = await waitReady(() => ready(runner), {
+        timeoutMs: t.readyTimeoutMs,
+        intervalMs: t.intervalMs,
+      });
+      if (!ok) {
+        throw new Error(
+          `postgres does not accept connections ${t.readyTimeoutMs / 1000} s after the start`,
+        );
+      }
+    },
+  };
+}
+
+function roleStep(ctx: InstallContext): Step {
+  const { runner } = ctx;
+  const user = ctx.cfg.postgres.user;
+  return {
+    name: `postgres: role ${user}`,
+    async check() {
+      refuseReserved(ctx);
+      const password = await readDbPassword(runner);
+      if (password === null) return needed("no database password stored yet");
+      const down = await notRunning(runner);
+      if (down) return down;
+      const row = await adminQuery(
+        runner,
+        "postgres",
+        `SELECT rolcanlogin::int || ' ' || rolsuper::int || ' ' || coalesce(rolpassword, '-') ` +
+          `FROM pg_authid WHERE rolname = ${sqlLiteral(user)}`,
+      );
+      if (row === "") return needed("role missing");
+      const [canLogin, superuser, verifier] = row.split(" ");
+      if (canLogin !== "1") return needed("role cannot log in");
+      if (superuser !== "0") return needed("role is a superuser");
+      if (!(await scramMatches(verifier ?? "", password))) {
+        return needed("role password differs from the stored one");
+      }
+      return done;
+    },
+    async apply() {
+      refuseReserved(ctx);
+      const password = await ensureDbPassword(runner);
+      const verifier = await scramVerifier(password);
+      const role = sqlIdent(user);
+      const sql = [
+        // Keep the statement out of the server log even if it fails.
+        "SET log_statement = 'none';",
+        "SET log_min_error_statement = 'panic';",
+        `DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = ${sqlLiteral(user)}) ` +
+        `THEN CREATE ROLE ${role}; END IF; END $$;`,
+        `ALTER ROLE ${role} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION ` +
+        `PASSWORD ${sqlLiteral(verifier)};`,
+        "",
+      ].join("\n");
+      await adminScript(runner, "postgres", sql, [password, verifier]);
+    },
+  };
+}
+
+function databaseStep(ctx: InstallContext): Step {
+  const { runner } = ctx;
+  const { database, user } = ctx.cfg.postgres;
+  const ownerQuery = `SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = ${
+    sqlLiteral(database)
+  }`;
+  return {
+    name: `postgres: database ${database}`,
+    async check() {
+      refuseReserved(ctx);
+      const down = await notRunning(runner);
+      if (down) return down;
+      const owner = await adminQuery(runner, "postgres", ownerQuery);
+      if (owner === "") return needed("database missing");
+      if (owner !== user) return needed(`database owned by ${owner}, not ${user}`);
+      return done;
+    },
+    async apply() {
+      refuseReserved(ctx);
+      const owner = await adminQuery(runner, "postgres", ownerQuery);
+      const sql = owner === ""
+        ? `CREATE DATABASE ${sqlIdent(database)} OWNER ${
+          sqlIdent(user)
+        } ENCODING 'UTF8' TEMPLATE template0`
+        : `ALTER DATABASE ${sqlIdent(database)} OWNER TO ${sqlIdent(user)}`;
+      await adminQuery(runner, "postgres", sql);
+    },
+  };
+}
+
+function schemaStep(ctx: InstallContext): Step {
+  const { runner } = ctx;
+  const { database, user } = ctx.cfg.postgres;
+  return {
+    name: "postgres: schema public",
+    async check() {
+      const down = await notRunning(runner);
+      if (down) return down;
+      const exists = await adminQuery(
+        runner,
+        "postgres",
+        `SELECT 1 FROM pg_database WHERE datname = ${sqlLiteral(database)}`,
+      );
+      if (exists === "") return needed("database missing");
+      const ok = await adminQuery(
+        runner,
+        database,
+        `SELECT has_schema_privilege(${sqlLiteral(user)}, 'public', 'CREATE')`,
+      );
+      return ok === "t" ? done : needed(`${user} cannot create tables in schema public`);
+    },
+    async apply() {
+      // On PostgreSQL 15+ only the database owner may create in public by default.
+      await adminQuery(
+        runner,
+        database,
+        `GRANT USAGE, CREATE ON SCHEMA public TO ${sqlIdent(user)}`,
+      );
+    },
+  };
+}
+
+/**
+ * n8c's own pg_hba rules. This step's check() is what guarantees they are in
+ * the file Postgres reads: the login test below cannot, because Ubuntu's stock
+ * `host all all 127.0.0.1/32 scram-sha-256` admits the role just as well. Ours sit
+ * before the first `host` line, so they keep working if that stock line goes.
+ */
+function hbaStep(ctx: InstallContext): Step {
+  const { runner } = ctx;
+  const rules = hbaRules(ctx.cfg.postgres.database, ctx.cfg.postgres.user);
+  return {
+    name: "postgres: pg_hba",
+    async check() {
+      refuseReserved(ctx);
+      const down = await notRunning(runner);
+      if (down) return down;
+      const path = await hbaFile(runner);
+      const missing = missingHbaRules(await runner.readFile(path), rules);
+      if (missing.length === 0) return done;
+      return needed(`${path} lacks: ${missing.map((r) => fields(r).join(" ")).join("; ")}`);
+    },
+    async apply() {
+      refuseReserved(ctx);
+      const path = await hbaFile(runner);
+      const before = await runner.readFile(path);
+      const after = withHbaRules(before, rules);
+      if (after === before) return;
+      const st = await runner.stat(path);
+      const opts = {
+        mode: st?.mode ?? 0o640,
+        owner: st ? `${st.owner}:${st.group}` : "postgres:postgres",
+      };
+      const backup = `${path}${HBA_BACKUP_SUFFIX}`;
+      if (!(await runner.exists(backup))) await runner.writeFile(backup, before, opts);
+      const errorsBefore = await hbaErrors(runner);
+      await runner.writeFile(path, after, opts);
+      // pg_hba_file_rules reads the file on disk, so this checks it before the reload.
+      if ((await hbaErrors(runner)) > errorsBefore) {
+        await runner.writeFile(path, before, opts);
+        throw new Error(`${path} had errors after the edit; the previous file is back`);
+      }
+      await adminQuery(runner, "postgres", "SELECT pg_reload_conf()");
+    },
+  };
+}
+
+function loginStep(ctx: InstallContext, t: PostgresTimings): Step {
+  const { runner } = ctx;
+  const { database, user } = ctx.cfg.postgres;
+  const args = [
+    "-X",
+    "-q",
+    "-w",
+    "-v",
+    "ON_ERROR_STOP=1",
+    "-h",
+    "127.0.0.1",
+    "-p",
+    String(POSTGRES_PORT),
+    "-U",
+    user,
+    "-d",
+    database,
+  ];
+  const table = `public.${LOGIN_TEST_TABLE}`;
+  // Rolled back, so even check() (a dry run) commits nothing to n8n's database.
+  const sql = `BEGIN;\nCREATE TABLE ${table} (id int);\nROLLBACK;\n`;
+
+  /**
+   * Null when the role logs in over TCP and can create a table; else why not. It
+   * proves the password and the grants, not which pg_hba line let it in (the hba
+   * step checks that).
+   */
+  async function attempt(): Promise<string | null> {
+    const password = await readDbPassword(runner);
+    if (password === null) return "no database password stored yet";
+    const res = await runner.run("psql", args, {
+      stdin: sql,
+      env: { PGPASSWORD: password, PGCONNECT_TIMEOUT: "10" },
+      timeoutMs: 30_000,
+    });
+    if (res.code === 0 && !res.timedOut) return null;
+    if (res.code === COMMAND_NOT_FOUND) return "psql not installed";
+    return failure("psql", args, redacted(res, [password]));
+  }
+
+  return {
+    name: `postgres: login test as ${user}`,
+    async check() {
+      const why = await attempt();
+      return why === null ? done : needed(why);
+    },
+    async apply() {
+      // The hba reload is asynchronous; give it a moment before calling it a failure.
+      let last = "";
+      const ok = await waitReady(async () => {
+        const why = await attempt();
+        last = why ?? "";
+        return why === null;
+      }, { timeoutMs: t.loginTimeoutMs, intervalMs: t.intervalMs });
+      if (!ok) throw new Error(last);
+    },
+  };
+}
+
+/** `postgresInstallSteps` with adjustable timings, for tests. */
+export function postgresSteps(ctx: InstallContext, timings: Partial<PostgresTimings> = {}): Step[] {
+  const t = { ...DEFAULT_TIMINGS, ...timings };
+  return [
+    packagesStep(ctx, t),
+    runningStep(ctx, t),
+    roleStep(ctx),
+    databaseStep(ctx),
+    schemaStep(ctx),
+    hbaStep(ctx),
+    loginStep(ctx, t),
+  ];
+}
+
+/**
+ * Install steps for Postgres, each idempotent:
+ * 1. `postgresql` and `postgresql-contrib` from apt; records `postgres` right before apt
+ *    runs, so a half-done apt run is not refused as foreign by the next preflight.
+ * 2. the cluster enabled and accepting connections.
+ * 3. the role `postgres.user` (LOGIN, not a superuser) with the password from
+ *    `ensureDbPassword`, sent on psql's stdin as a SCRAM verifier, so the plain password
+ *    never appears in an argument, a log or the server. The `postgres` superuser gets no password.
+ * 4. the database `postgres.database`, UTF8, owned by the role.
+ * 5. CREATE on schema public for the role (needed on PostgreSQL 15+ when not the owner).
+ * 6. pg_hba rules for the role over 127.0.0.1 and ::1 with scram-sha-256, inserted once before
+ *    the first `host` line of the file `SHOW hba_file` names; the original is kept once as
+ *    `<file>.n8nctl-orig`; Postgres reloads only when the file changed.
+ * 7. a login test as the role over TCP 127.0.0.1 (password in PGPASSWORD) that creates a
+ *    table in a transaction it rolls back, so it commits nothing.
+ * Admin SQL runs as the `postgres` system user over the local socket.
+ */
+export function postgresInstallSteps(ctx: InstallContext): Step[] {
+  return postgresSteps(ctx);
+}
+
+/**
+ * Ask the server itself. On Ubuntu `postgresql.service` is a wrapper that stays
+ * active while the real cluster unit is down, so its state proves nothing.
+ */
+async function readyCheck(runner: Runner): Promise<CheckItem> {
+  const name = "postgres ready";
+  const res = await runner.run("pg_isready", ["-q"]);
+  if (res.code === 0) return item(name, true, "accepting connections");
+  if (res.code === COMMAND_NOT_FOUND) return item(name, false, "not installed");
+  return item(name, false, "not accepting connections");
+}
+
+export async function postgresChecks(runner: Runner): Promise<CheckItem[]> {
+  return [
+    await versionCheck(runner, "postgres", "psql", ["--version"]),
+    await readyCheck(runner),
+  ];
+}
+
+// --- backup and restore -------------------------------------------------------------------
+
+/** Size of a database in bytes, asked as the `postgres` system user. */
+export async function databaseSizeBytes(runner: Runner, database: string): Promise<number> {
+  const size = Number(
+    await adminQuery(runner, "postgres", `SELECT pg_database_size(${sqlLiteral(database)})`),
+  );
+  if (!Number.isFinite(size)) throw new Error(`no size for the database ${database}`);
+  return size;
+}
+
+/** The server's version, for example 16.4. */
+export async function postgresServerVersion(runner: Runner): Promise<string> {
+  return (await adminQuery(runner, "postgres", "SHOW server_version")).split(" ")[0];
+}
+
+/** pg_dump and pg_restore connect as the n8n role over TCP; the password travels in PGPASSWORD. */
+async function asRole(cfg: Config, runner: Runner): Promise<{
+  conn: string[];
+  run: (cmd: string, args: string[]) => Promise<void>;
+}> {
+  const password = await readDbPassword(runner);
+  if (password === null) {
+    throw new Error("no database password in /etc/n8n/n8n.env; run `n8c ctl install` first");
+  }
+  const conn = ["-h", "127.0.0.1", "-p", String(POSTGRES_PORT), "-U", cfg.postgres.user];
+  return {
+    conn,
+    run: async (cmd, args) => {
+      const res = await runner.run(cmd, args, {
+        env: { PGPASSWORD: password },
+        timeoutMs: LONG_TIMEOUT_MS,
+      });
+      if (res.code !== 0 || res.timedOut) {
+        throw new Error(failure(cmd, args, redacted(res, [password])));
+      }
+    },
+  };
+}
+
+/**
+ * `pg_dump -Fc` of `postgres.database` into `file` (root:root 600), run by root as the n8n
+ * role, so it can write into the root-only backup folder; then `pg_restore -l` must read it.
+ */
+export async function dumpDatabase(runner: Runner, cfg: Config, file: string): Promise<void> {
+  const role = await asRole(cfg, runner);
+  await role.run("pg_dump", [...role.conn, "-d", cfg.postgres.database, "-Fc", "-f", file]);
+  await runChecked(runner, "chmod", ["600", file]);
+  await runChecked(runner, "chown", ["root:root", file]);
+  await runChecked(runner, "pg_restore", ["-l", file], { timeoutMs: LONG_TIMEOUT_MS });
+}
+
+/**
+ * The spec's test before an upgrade: `pg_dump --schema-only` of `postgres.database` as the n8n
+ * role, written nowhere. Throws the reason when the role cannot dump.
+ */
+export async function schemaDumpCheck(runner: Runner, cfg: Config): Promise<void> {
+  const role = await asRole(cfg, runner);
+  await role.run("pg_dump", [
+    ...role.conn,
+    "-d",
+    cfg.postgres.database,
+    "--schema-only",
+    "-f",
+    "/dev/null",
+  ]);
+}
+
+/** Postgres cuts identifiers at 63 bytes; a cut name would not be the one printed. */
+const MAX_IDENT = 63;
+
+/** `<database>_pre_restore_<ts>`, where the old database is kept. */
+export function preRestoreName(database: string, ts: string): string {
+  const name = `${database}_pre_restore_${ts}`;
+  if (name.length > MAX_IDENT) {
+    throw new Error(`the database name ${name} is longer than ${MAX_IDENT} characters`);
+  }
+  return name;
+}
+
+const psqlLine = (sql: string) => `runuser -u postgres -- psql -c "${sql}"`;
+
+async function terminateSessions(runner: Runner, database: string): Promise<void> {
+  await adminQuery(
+    runner,
+    "postgres",
+    `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ${
+      sqlLiteral(database)
+    } AND pid <> pg_backend_pid()`,
+  );
+}
+
+/**
+ * The database part of `restore` as one action. n8n must be stopped. The live database is
+ * renamed to `<name>_pre_restore_<ts>` (never dropped), a new one is created under the real name
+ * (the pg_hba rules of install name the database, so the n8n role can only restore into that
+ * name) and `pg_restore --single-transaction --exit-on-error --no-owner --no-acl` fills it as the
+ * n8n role. If pg_restore fails, the new database is dropped and the old one renamed back,
+ * so the database is as it was.
+ */
+export function restoreDatabaseAction(ctx: InstallContext, file: string, ts: string): Action {
+  const { runner, cfg } = ctx;
+  const { database, user } = cfg.postgres;
+  const aside = preRestoreName(database, ts);
+  const putBack = async () => {
+    await terminateSessions(runner, database);
+    await adminQuery(runner, "postgres", `DROP DATABASE IF EXISTS ${sqlIdent(database)}`);
+    await adminQuery(
+      runner,
+      "postgres",
+      `ALTER DATABASE ${sqlIdent(aside)} RENAME TO ${sqlIdent(database)}`,
+    );
+  };
+  return {
+    name: `postgres: keep ${database} as ${aside}, restore db.dump into a new ${database}`,
+    undo: [
+      psqlLine(`DROP DATABASE IF EXISTS ${database}`),
+      psqlLine(`ALTER DATABASE ${aside} RENAME TO ${database}`),
+    ],
+    async run() {
+      refuseReserved(ctx);
+      const role = await asRole(cfg, runner);
+      await terminateSessions(runner, database);
+      await adminQuery(
+        runner,
+        "postgres",
+        `ALTER DATABASE ${sqlIdent(database)} RENAME TO ${sqlIdent(aside)}`,
+      );
+      try {
+        await adminQuery(
+          runner,
+          "postgres",
+          `CREATE DATABASE ${sqlIdent(database)} OWNER ${
+            sqlIdent(user)
+          } ENCODING 'UTF8' TEMPLATE template0`,
+        );
+        // As install does: on PostgreSQL 15+ only the owner may create in public by default.
+        await adminQuery(
+          runner,
+          database,
+          `GRANT USAGE, CREATE ON SCHEMA public TO ${sqlIdent(user)}`,
+        );
+        await role.run("pg_restore", [
+          ...role.conn,
+          "-d",
+          database,
+          "--single-transaction",
+          "--exit-on-error",
+          "--no-owner",
+          "--no-acl",
+          file,
+        ]);
+      } catch (e) {
+        const why = e instanceof Error ? e.message : String(e);
+        try {
+          await putBack();
+        } catch (e2) {
+          throw new Error(
+            `${why}; then could not put the old database back (${
+              e2 instanceof Error ? e2.message : String(e2)
+            }): it is kept as ${aside}`,
+          );
+        }
+        throw new Error(`${why}; the database ${database} is as it was`);
+      }
+    },
+  };
+}
+
+/**
+ * The role step of install: sets the role's password to the one in /etc/n8n/n8n.env. After a
+ * restore of the files the env file may hold another password than the role has.
+ */
+export function rolePasswordStep(ctx: InstallContext): Step {
+  return roleStep(ctx);
+}

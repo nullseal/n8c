@@ -1,0 +1,542 @@
+import { packageVersion } from "../package-version.ts";
+import { runBackup } from "./commands/backup.ts";
+import { runDiscover } from "./commands/discover.ts";
+import { runInstall } from "./commands/install.ts";
+import { runRestore } from "./commands/restore.ts";
+import { runRollback } from "./commands/rollback.ts";
+import { runStatus } from "./commands/status.ts";
+import { runUpgrade } from "./commands/upgrade.ts";
+import type { ActionWatch } from "./core/action.ts";
+import { type Config, ConfigError, DEFAULT_CONFIG_PATH, loadConfig } from "./core/config.ts";
+import type { InstallContext } from "./core/context.ts";
+import { acquireLock, type Lock, LOCK_PATH, LockError } from "./core/lock.ts";
+import { RunGuard } from "./core/interrupt.ts";
+import { ConsoleLogger, FileLogger, logFileName, type Logger, safeEcho } from "./core/log.ts";
+import { LoggingRunner } from "./core/logging-runner.ts";
+import { RealRunner } from "./core/real-runner.ts";
+import type { Runner } from "./core/runner.ts";
+import { openState } from "./core/state.ts";
+import type { Step } from "./core/step.ts";
+import { EXACT_VERSION } from "./core/version.ts";
+import { PermissionDeniedError } from "./core/errors.ts";
+
+/** The version of n8c, which `ctl` is part of. */
+export const VERSION = packageVersion();
+
+export const LOG_DIR = "/var/log/n8nctl";
+
+const USAGE = `n8c ctl ${VERSION} - install and operate a self-hosted n8n server
+
+Usage:
+  n8c ctl install [--dry-run] [-y] [--config PATH]  set up this host; safe to re-run
+  n8c ctl status [--json] [--config PATH]           check the host; changes nothing
+  n8c ctl backup [--dry-run] [--config PATH]        write a backup into backup.directory
+  n8c ctl restore BACKUP [--db-only] [--dry-run] [-y] [--config PATH]
+                                                    put the host back to a backup (BACKUP is
+                                                    a folder name in backup.directory)
+  n8c ctl upgrade VERSION [--allow-major] [--dry-run] [-y] [--config PATH]
+                                                    back up, then move n8n to VERSION
+  n8c ctl rollback [BACKUP] [--dry-run] [-y] [--config PATH]
+                                                    go back to the n8n version and data of a
+                                                    backup (default: the last upgrade's)
+  n8c ctl discover [--output PATH]                  write a config template from the n8n stack
+                                                    already on this host; changes nothing
+
+Options:
+  --config PATH   host config (default ${DEFAULT_CONFIG_PATH})
+  --output PATH   write the discover template to PATH, which must not exist (default: print
+                  it)
+  --dry-run       show what the command would change, change nothing
+  -y, --yes       do not ask before changing the host (install, restore, upgrade,
+                  rollback)
+  --db-only       restore only the database; files and qdrant stay as they are
+  --allow-major   let upgrade move to another major version of n8n
+  --json          print the status report as JSON
+  --version       print the version
+  -h, --help      print this help
+
+Exit codes: 0 success, 1 a check or step failed, 2 usage, config or unexpected error.`;
+
+/** Options each command accepts, besides --config and --help. */
+const COMMAND_FLAGS: Record<string, string[]> = {
+  status: ["json"],
+  install: ["dry-run", "yes"],
+  backup: ["dry-run"],
+  restore: ["dry-run", "yes", "db-only"],
+  upgrade: ["dry-run", "yes", "allow-major"],
+  rollback: ["dry-run", "yes"],
+  discover: [],
+};
+const BOOLEAN_FLAGS = ["json", "dry-run", "yes", "db-only", "allow-major"] as const;
+const STRING_OPTIONS = ["config", "output"] as const;
+const SHORT: Record<string, string> = { h: "help", y: "yes" };
+
+/** The command line as `ctl` reads it. */
+interface Args {
+  _: string[];
+  help: boolean;
+  version: boolean;
+  json: boolean;
+  "dry-run": boolean;
+  yes: boolean;
+  "db-only": boolean;
+  "allow-major": boolean;
+  config?: string;
+  output?: string;
+}
+
+/**
+ * Reads the command line the way n8nctl's parser (Deno's `@std/cli` parseArgs) did, so every
+ * message stays the same: `--opt=value` and `--opt value`; a string option with no value, or
+ * one followed by another option, is ""; a boolean takes `=false` or a following `true` or
+ * `false`; `-hy` is `-h -y`; everything after `--` is an argument. The first unknown option is
+ * returned as it was written.
+ */
+export function parseCommandLine(argv: string[]): { args: Args; unknown: string | null } {
+  const args: Args = {
+    _: [],
+    help: false,
+    version: false,
+    json: false,
+    "dry-run": false,
+    yes: false,
+    "db-only": false,
+    "allow-major": false,
+  };
+  const booleans = new Set<string>(["help", "version", ...BOOLEAN_FLAGS]);
+  const strings = new Set<string>(STRING_OPTIONS);
+  let unknown: string | null = null;
+  const flag = (key: string, value: boolean) => ((args as unknown as Record<string, boolean>)[key] = value);
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") {
+      args._.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith("--") && arg.length > 2) {
+      const eq = arg.indexOf("=");
+      const key = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
+      const value = eq >= 0 ? arg.slice(eq + 1) : undefined;
+      if (booleans.has(key)) {
+        const next = argv[i + 1];
+        if (value !== undefined) flag(key, value !== "false");
+        else if (next === "true" || next === "false") {
+          flag(key, next === "true");
+          i++;
+        } else flag(key, true);
+      } else if (strings.has(key)) {
+        const next = argv[i + 1];
+        if (value !== undefined) args[key as "config" | "output"] = value;
+        else if (next !== undefined && !next.startsWith("-")) {
+          args[key as "config" | "output"] = next;
+          i++;
+        } else args[key as "config" | "output"] = "";
+      } else unknown ??= arg;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      for (const letter of arg.slice(1)) {
+        const key = SHORT[letter];
+        if (key) flag(key, true);
+        else unknown ??= arg;
+      }
+      continue;
+    }
+    args._.push(arg);
+  }
+  return { args, unknown };
+}
+
+/** The arguments after the command each command takes, in order. */
+const POSITIONAL: Record<string, { name: string; optional?: boolean }[]> = {
+  restore: [{ name: "BACKUP" }],
+  upgrade: [{ name: "VERSION" }],
+  rollback: [{ name: "BACKUP", optional: true }],
+};
+
+/**
+ * The long runs that stop n8n: they survive a dropped SSH session and stop only between two
+ * actions on Ctrl-C (`src/ctl/core/interrupt.ts`).
+ */
+const GUARDED = ["restore", "upgrade", "rollback"];
+
+/**
+ * Commands that change n8n or the Node.js it runs on. They run only from the n8c server binary,
+ * which carries its own runtime: `install` and `upgrade` manage the host's Node.js, and n8c must
+ * not replace the runtime it runs on. A dry run changes nothing and runs anywhere.
+ */
+const SERVER_BINARY_ONLY = ["install", "restore", "upgrade", "rollback"];
+
+/** The log of one mutating run. */
+export interface RunLog extends Logger {
+  /** Where the log is kept, when it is a file. */
+  path?: string;
+  /** A line for the log file only (command lines); not shown on the console. */
+  detail?(line: string): void;
+  close(): void;
+}
+
+export interface Deps {
+  runner: Runner;
+  out: (line: string) => void;
+  now: () => Date;
+  /** Whether stdin is a terminal a person can answer on. */
+  isTerminal: () => boolean;
+  /** One line from stdin without its newline; null at end of input. */
+  readLine: () => Promise<string | null>;
+  /** Take the host-wide lock. */
+  lock: () => Promise<Lock>;
+  /** Open the log of a mutating run. */
+  openLog: (command: string, now: Date, out: (line: string) => void) => RunLog;
+  /** Replaces the install steps; for tests of the command flow only. */
+  installSteps?: (ctx: InstallContext) => Step[];
+  /** Replaces what backup, restore, upgrade or rollback does; for tests of the command flow. */
+  command?: (ctx: InstallContext, dryRun: boolean, watch?: ActionWatch) => Promise<number>;
+  /** The signal guard of a long run (GUARDED); `say` prints a line. */
+  guard: (say: (line: string) => void) => Guard;
+  /**
+   * The path of Node.js when n8c runs on it, not as the server binary: the commands of
+   * SERVER_BINARY_ONLY then refuse to change the host.
+   */
+  node?: string;
+}
+
+/** What a long run needs of its signal guard. */
+export interface Guard extends ActionWatch {
+  dispose(): void;
+}
+
+/** Reads stdin up to the first newline. */
+export function readLineFrom(stdin: NodeJS.ReadableStream): Promise<string | null> {
+  const decoder = new TextDecoder();
+  let text = "";
+  return new Promise((resolve) => {
+    const done = (line: string | null) => {
+      stdin.off("data", onData);
+      stdin.off("end", onEnd);
+      stdin.off("error", onEnd);
+      stdin.pause();
+      resolve(line);
+    };
+    const onData = (chunk: Buffer | string) => {
+      text += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+      const nl = text.indexOf("\n");
+      if (nl >= 0) done(text.slice(0, nl).replace(/\r$/, ""));
+    };
+    const onEnd = () => done(text === "" ? null : text);
+    stdin.on("data", onData);
+    stdin.on("end", onEnd);
+    stdin.on("error", onEnd);
+    stdin.resume();
+  });
+}
+
+const defaults: Omit<Deps, "runner" | "out" | "now"> = {
+  isTerminal: () => process.stdin.isTTY === true,
+  readLine: () => readLineFrom(process.stdin),
+  lock: () => acquireLock(),
+  openLog: (command, now, out) => new FileLogger(`${LOG_DIR}/${logFileName(command, now)}`, out),
+  guard: (say) => new RunGuard(say),
+};
+
+export async function main(argv: string[], deps: Partial<Deps> = {}): Promise<number> {
+  // A console that went away (a dropped SSH session) must never end a run.
+  const out = safeEcho(deps.out ?? ((line: string) => console.log(line)));
+  try {
+    return await run(argv, deps, out);
+  } catch (e) {
+    // Never a stack trace: one line, usage-or-config exit code.
+    out(`error: ${e instanceof Error ? e.message : String(e)}`);
+    return 2;
+  }
+}
+
+async function run(
+  argv: string[],
+  deps: Partial<Deps>,
+  out: (line: string) => void,
+): Promise<number> {
+  const now = deps.now ?? (() => new Date());
+  const { args, unknown } = parseCommandLine(argv);
+
+  if (unknown !== null) {
+    out(`unknown option: ${unknown}`);
+    return 2;
+  }
+  for (const option of ["config", "output"] as const) {
+    if (args[option] === "") {
+      out(`--${option} needs a path`);
+      return 2;
+    }
+  }
+  if (args.version) {
+    out(VERSION);
+    return 0;
+  }
+  const command = args._[0];
+  if (args.help || command === undefined) {
+    out(USAGE);
+    return args.help ? 0 : 2;
+  }
+  const flags = COMMAND_FLAGS[String(command)];
+  if (flags === undefined) {
+    out(`unknown command: ${command}`);
+    out(USAGE);
+    return 2;
+  }
+  for (const flag of BOOLEAN_FLAGS) {
+    if (args[flag] && !flags.includes(flag)) {
+      out(`${command} does not take --${flag}`);
+      return 2;
+    }
+  }
+  // discover writes a config; it reads none. Only discover writes a file of its own.
+  const wrong = command === "discover" ? "config" : "output";
+  if (args[wrong] !== undefined) {
+    out(`${command} does not take --${wrong}`);
+    return 2;
+  }
+  const positional = POSITIONAL[String(command)] ?? [];
+  if (args._.length > positional.length + 1) {
+    out(`unexpected argument: ${args._[positional.length + 1]}`);
+    return 2;
+  }
+  const missing = positional.slice(args._.length - 1).find((p) => !p.optional);
+  if (missing) {
+    out(`${command} needs ${missing.name}`);
+    return 2;
+  }
+  if (command === "upgrade" && !EXACT_VERSION.test(String(args._[1]))) {
+    out("VERSION must be an exact version like 2.50.16");
+    return 2;
+  }
+  if (deps.node && SERVER_BINARY_ONLY.includes(command) && !args["dry-run"]) {
+    out(
+      `n8c ctl ${command} runs only from the n8c server binary (/usr/local/bin/n8c), which ` +
+        `carries its own runtime; this n8c runs on Node.js (${deps.node}), which ${command} ` +
+        "may change. --dry-run works here.",
+    );
+    return 2;
+  }
+
+  // The children of a long run get sessions of their own, so a hangup or Ctrl-C reaches only
+  // n8c (see GUARDED).
+  const runner = deps.runner ?? new RealRunner({ detached: GUARDED.includes(String(command)) });
+  if (command === "discover") {
+    // Read-only, and run on a host with no config yet: no config, lock or run log.
+    return await runDiscover(runner, { output: args.output, version: VERSION, now: now() }, out);
+  }
+  const configFile = args.config ?? DEFAULT_CONFIG_PATH;
+  let cfg: Config;
+  try {
+    cfg = await loadConfig(runner, configFile);
+  } catch (e) {
+    if (e instanceof ConfigError) {
+      for (const problem of e.problems) out(`config: ${problem}`);
+      return 2;
+    }
+    throw e;
+  }
+  if (command === "status") {
+    return await runStatus(runner, cfg, { json: args.json, now: now() }, out);
+  }
+  const configPath = absolute(configFile);
+  const full: Deps = { ...defaults, ...deps, runner, out, now };
+  const opts = { dryRun: args["dry-run"], yes: args.yes, configPath };
+  if (command === "install") {
+    return await mutating(
+      "install",
+      cfg,
+      { ...opts, ask: true },
+      full,
+      (ctx, dryRun) => runInstall(ctx, { dryRun, steps: full.installSteps?.(ctx) }),
+    );
+  }
+  if (command === "backup") {
+    // The timer runs it: no question, so no --yes.
+    return await mutating(
+      "backup",
+      cfg,
+      { ...opts, ask: false },
+      full,
+      (ctx, dryRun) =>
+        full.command ? full.command(ctx, dryRun) : runBackup(ctx, { dryRun, version: VERSION }),
+    );
+  }
+  if (command === "upgrade") {
+    const target = String(args._[1]);
+    const allowMajor = args["allow-major"];
+    return await mutating(
+      "upgrade",
+      cfg,
+      { ...opts, ask: true },
+      full,
+      (ctx, dryRun, watch) =>
+        full.command
+          ? full.command(ctx, dryRun, watch)
+          : runUpgrade(ctx, target, { allowMajor, dryRun, version: VERSION, watch }),
+    );
+  }
+  if (command === "rollback") {
+    const name = args._[1] === undefined ? null : String(args._[1]);
+    return await mutating(
+      "rollback",
+      cfg,
+      { ...opts, ask: true },
+      full,
+      (ctx, dryRun, watch) =>
+        full.command ? full.command(ctx, dryRun, watch) : runRollback(ctx, name, { dryRun, watch }),
+    );
+  }
+  const name = String(args._[1]);
+  const dbOnly = args["db-only"];
+  return await mutating(
+    "restore",
+    cfg,
+    { ...opts, ask: true },
+    full,
+    (ctx, dryRun, watch) =>
+      full.command
+        ? full.command(ctx, dryRun, watch)
+        : runRestore(ctx, name, { dbOnly, dryRun, watch }),
+  );
+}
+
+/** The config path as an absolute path, so units that run n8c later find the same file. */
+function absolute(path: string): string {
+  if (path.startsWith("/")) return path;
+  return `${process.cwd().replace(/\/+$/, "")}/${path.replace(/^(\.\/)+/, "")}`;
+}
+
+/**
+ * The flow every command that changes the host shares. A dry run takes no lock and writes no
+ * log. A real run takes the lock; with `ask` and without `--yes` it shows the dry run as the
+ * plan and asks once (no terminal: exit 2); then it opens the run log and runs. A real run of a
+ * GUARDED command also holds a signal guard from the lock to the end.
+ */
+async function mutating(
+  command: string,
+  cfg: Config,
+  opts: { dryRun: boolean; yes: boolean; ask: boolean; configPath: string },
+  deps: Deps,
+  run: (ctx: InstallContext, dryRun: boolean, watch?: ActionWatch) => Promise<number>,
+): Promise<number> {
+  const { runner, out, now } = deps;
+  const context = (r: Runner, log: Logger): InstallContext => ({
+    runner: r,
+    cfg,
+    state: openState(r),
+    log,
+    now,
+    configPath: opts.configPath,
+  });
+  const screen = new ConsoleLogger(out);
+
+  if (opts.dryRun) return await run(context(runner, screen), true);
+
+  if (opts.ask && !opts.yes && !deps.isTerminal()) {
+    out(`${command}: stdin is not a terminal; pass --yes to ${command} without the question`);
+    return 2;
+  }
+
+  // Lines of the guard go to the run log once it is open, else to the console.
+  let runLog: RunLog | null = null;
+  const guard = GUARDED.includes(command)
+    ? deps.guard((line) => runLog ? runLog.error(line) : out(`ERROR ${line}`))
+    : undefined;
+  try {
+    return await locked(command, opts, deps, context, screen, run, guard, (l) => runLog = l);
+  } finally {
+    guard?.dispose();
+  }
+}
+
+/** The part of `mutating` from the lock on. */
+async function locked(
+  command: string,
+  opts: { yes: boolean; ask: boolean },
+  deps: Deps,
+  context: (r: Runner, log: Logger) => InstallContext,
+  screen: Logger,
+  run: (ctx: InstallContext, dryRun: boolean, watch?: ActionWatch) => Promise<number>,
+  guard: Guard | undefined,
+  opened: (log: RunLog | null) => void,
+): Promise<number> {
+  const { runner, out, now } = deps;
+  const ask = opts.ask && !opts.yes;
+  let lock: Lock;
+  try {
+    lock = await deps.lock();
+  } catch (e) {
+    if (e instanceof LockError) {
+      out(`${command}: ${e.message}`);
+      return 1;
+    }
+    if (e instanceof PermissionDeniedError) {
+      out(`${command} must run as root (use sudo): cannot open the lock ${LOCK_PATH}`);
+      return 1;
+    }
+    throw e;
+  }
+  try {
+    if (ask) {
+      out("Plan:");
+      const planned = await run(context(runner, screen), true);
+      if (planned !== 0) return planned;
+      out("Proceed? [y/N]");
+      const answer = (await deps.readLine())?.trim().toLowerCase();
+      if (answer !== "y" && answer !== "yes") {
+        out(`${command}: cancelled, nothing changed`);
+        return 1;
+      }
+    }
+    let log: RunLog;
+    try {
+      log = deps.openLog(command, now(), out);
+    } catch (e) {
+      if (e instanceof PermissionDeniedError) {
+        out(`${command} must run as root (use sudo): cannot write the log in ${LOG_DIR}`);
+        return 1;
+      }
+      throw e;
+    }
+    opened(log);
+    try {
+      if (log.path) out(`log: ${log.path}`);
+      if (log.path && guard) {
+        out(`if the connection drops, the run goes on; follow it with: sudo tail -f ${log.path}`);
+      }
+      const logged = log.detail ? new LoggingRunner(runner, (l) => log.detail!(l)) : runner;
+      return await run(context(logged, log), false, guard);
+    } catch (e) {
+      // main() prints it to the console; the run log must hold it too. File only, so the
+      // console does not show it twice.
+      const line = `unexpected error: ${e instanceof Error ? e.message : String(e)}`;
+      if (log.detail) log.detail(`ERROR ${line}`);
+      else log.error(line);
+      throw e;
+    } finally {
+      opened(null); // a late signal's line goes to the console, not to a closed file
+      log.close();
+    }
+  } finally {
+    await lock.release();
+  }
+}
+
+/**
+ * Runs `n8c ctl` with the arguments after `ctl` and ends the process with its exit code. A
+ * console that went away (a dropped SSH session gives EIO, a closed pipe EPIPE) emits an error
+ * on stdout or stderr instead of throwing; it must not end the run, and the run log keeps every
+ * line (`safeEcho`).
+ */
+export async function runCtl(argv: string[]): Promise<never> {
+  process.stdout.on("error", () => {});
+  process.stderr.on("error", () => {});
+  process.exit(await main(argv, { node: onNode() }));
+}
+
+/** The path of Node.js when n8c runs on it; undefined in the server binary (Deno). */
+export function onNode(): string | undefined {
+  return "Deno" in globalThis ? undefined : process.execPath;
+}

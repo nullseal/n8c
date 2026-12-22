@@ -1,0 +1,360 @@
+import { test } from "node:test";
+import { assert, assertEquals } from "./helpers/assert.ts";
+import type { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
+import type { Step } from "../../src/ctl/core/step.ts";
+import { LockError } from "../../src/ctl/core/lock.ts";
+import { MemoryLogger } from "../../src/ctl/core/log.ts";
+import { type Deps, main, type RunLog } from "../../src/ctl/main.ts";
+import { EXAMPLE_YAML, freshHost } from "./helpers/helpers.ts";
+import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
+
+const CONFIG = "/etc/n8nctl/config.yaml";
+
+class FakeLog extends MemoryLogger implements RunLog {
+  path = "/var/log/n8nctl/20261213T030000Z-install.log";
+  details: string[] = [];
+  closed = false;
+  detail(line: string) {
+    this.details.push(line);
+  }
+  close() {
+    this.closed = true;
+  }
+}
+
+interface Harness {
+  runner: FakeRunner;
+  lines: string[];
+  events: string[];
+  logs: FakeLog[];
+  deps: Partial<Deps>;
+  /** What the signal guard of a long run prints with. */
+  say?: (line: string) => void;
+}
+
+/** One step that is needed until applied; applying it records "applied" in `events`. */
+function oneStep(events: string[]): Step[] {
+  let done = false;
+  return [{
+    name: "test step",
+    check: () => Promise.resolve(done ? { state: "done" } : { state: "needed", reason: "missing" }),
+    apply: () => {
+      events.push("applied");
+      done = true;
+      return Promise.resolve();
+    },
+  }];
+}
+
+/**
+ * main() with every side effect faked; `events` records lock, log and question use.
+ * The real install steps run unless `fakeSteps` is set, which replaces them with
+ * `oneStep` for tests about the command flow rather than the modules.
+ */
+function harness(
+  opts: {
+    tty?: boolean;
+    answer?: string | null;
+    lock?: () => Promise<never>;
+    fakeSteps?: boolean;
+  } = {},
+): Harness {
+  const runner = freshHost();
+  runner.files.set(CONFIG, EXAMPLE_YAML);
+  const h: Harness = { runner, lines: [], events: [], logs: [], deps: {} };
+  h.deps = {
+    runner,
+    out: (l) => h.lines.push(l),
+    now: () => new Date("2026-12-13T03:00:00Z"),
+    isTerminal: () => opts.tty ?? false,
+    readLine: () => {
+      h.events.push("ask");
+      return Promise.resolve(opts.answer ?? null);
+    },
+    lock: opts.lock ?? (() => {
+      h.events.push("lock");
+      return Promise.resolve({
+        release: () => {
+          h.events.push("unlock");
+          return Promise.resolve();
+        },
+      });
+    }),
+    openLog: (command) => {
+      h.events.push(`log ${command}`);
+      const log = new FakeLog();
+      h.logs.push(log);
+      return log;
+    },
+    guard: (say) => {
+      h.events.push("guard");
+      h.say = say;
+      return {
+        starting: () => {},
+        stopRequested: () => null,
+        dispose: () => void h.events.push("dispose"),
+      };
+    },
+  };
+  if (opts.fakeSteps) {
+    const steps = oneStep(h.events);
+    h.deps.installSteps = () => steps;
+  }
+  return h;
+}
+
+test("install --dry-run takes no lock, writes no log and exits 0 when preflight passes", async () => {
+  const h = harness();
+  assertEquals(await main(["install", "--dry-run"], h.deps), 0);
+  assertEquals(h.events, []);
+  assertEquals(h.lines[0], "preflight passed");
+  assert(
+    h.lines.includes("would postgres: packages: not installed: postgresql, postgresql-contrib"),
+  );
+  assertEquals(h.lines.at(-1), "dry run: 32 steps would run, 1 already done");
+});
+
+test("install --dry-run with a preflight problem exits 1 with one line per problem", async () => {
+  const h = harness();
+  h.runner.files.delete("/etc/ssl/certs/example.cert");
+  assertEquals(await main(["install", "--dry-run"], h.deps), 1);
+  assertEquals(h.lines, [
+    "ERROR preflight: nginx.certificate not found: /etc/ssl/certs/example.cert",
+    "ERROR install stopped before changing anything",
+  ]);
+});
+
+test("install with a bad config exits 2 before anything else", async () => {
+  const h = harness();
+  h.runner.files.set(CONFIG, "n8n: {}\n");
+  assertEquals(await main(["install", "--yes"], h.deps), 2);
+  assertEquals(h.events, []);
+  assert(h.lines.every((l) => l.startsWith("config: ")));
+});
+
+test("install without --yes and without a terminal exits 2 and says to pass --yes", async () => {
+  const h = harness({ tty: false });
+  assertEquals(await main(["install"], h.deps), 2);
+  assertEquals(h.lines, [
+    "install: stdin is not a terminal; pass --yes to install without the question",
+  ]);
+  assertEquals(h.events, []);
+});
+
+test("install asks after showing the plan; anything but yes cancels", async () => {
+  for (const answer of ["n", "", null, "yess"]) {
+    const h = harness({ tty: true, answer, fakeSteps: true });
+    assertEquals(await main(["install"], h.deps), 1);
+    assertEquals(h.events, ["lock", "ask", "unlock"]);
+    assertEquals(h.lines, [
+      "Plan:",
+      "preflight passed",
+      "would test step: missing",
+      "dry run: 1 steps would run, 0 already done",
+      "Proceed? [y/N]",
+      "install: cancelled, nothing changed",
+    ]);
+  }
+});
+
+test("install answered yes runs with a log file and the status report", async () => {
+  for (const answer of ["y", " YES "]) {
+    const h = harness({ tty: true, answer, fakeSteps: true });
+    // The step installs nothing real, so the final status fails.
+    assertEquals(await main(["install"], h.deps), 1);
+    assertEquals(h.events, ["lock", "ask", "log install", "applied", "unlock"]);
+    assert(h.lines.includes(`log: ${h.logs[0].path}`));
+    assert(h.logs[0].lines.includes("status:"));
+    assert(h.logs[0].closed);
+  }
+});
+
+test("install --yes asks nothing and logs every command line to the file", async () => {
+  const h = harness({ tty: true, fakeSteps: true });
+  await main(["install", "-y"], h.deps);
+  assertEquals(h.events, ["lock", "log install", "applied", "unlock"]);
+  const log = h.logs[0];
+  assertEquals(log.lines[0], "preflight passed");
+  assert(log.details.includes("$ id -u"), log.details.join("\n"));
+  assert(log.details.includes("$ ss -Htln"));
+});
+
+test("install a preflight failure on the real run is logged and exits 1", async () => {
+  const h = harness();
+  h.runner.on("id -u", { stdout: "1000\n" });
+  assertEquals(await main(["install", "--yes"], h.deps), 1);
+  assertEquals(h.logs[0].lines, [
+    "ERROR preflight: install must run as root (use sudo)",
+    "ERROR install stopped before changing anything",
+  ]);
+});
+
+test("install exits 1 when another run holds the lock", async () => {
+  const h = harness({ lock: () => Promise.reject(new LockError(4242)) });
+  assertEquals(await main(["install", "--yes"], h.deps), 1);
+  assertEquals(h.lines, ["install: another n8c ctl run holds the lock (pid 4242)"]);
+  assertEquals(h.events, []);
+});
+
+test("install as a normal user that cannot open the lock says to use sudo", async () => {
+  const h = harness({ lock: () => Promise.reject(new PermissionDeniedError("denied")) });
+  assertEquals(await main(["install", "--yes"], h.deps), 1);
+  assertEquals(h.lines, [
+    "install must run as root (use sudo): cannot open the lock /run/n8nctl.lock",
+  ]);
+});
+
+test("install hands the --config path to the steps, made absolute", async () => {
+  const cases: [string, string][] = [
+    [CONFIG, CONFIG],
+    ["/srv/n8nctl/prod.yaml", "/srv/n8nctl/prod.yaml"],
+    ["./conf.yaml", `${process.cwd()}/conf.yaml`],
+  ];
+  for (const [given, want] of cases) {
+    const h = harness();
+    h.runner.files.set(given, EXAMPLE_YAML);
+    const seen: string[] = [];
+    h.deps.installSteps = (ctx) => {
+      seen.push(ctx.configPath);
+      return [];
+    };
+    assertEquals(await main(["install", "--dry-run", "--config", given], h.deps), 0);
+    assertEquals(seen, [want]);
+  }
+});
+
+test("an unexpected error in a real run is written to the run log before main prints it", async () => {
+  const h = harness();
+  h.deps.installSteps = () => {
+    throw new TypeError("boom");
+  };
+  assertEquals(await main(["install", "--yes"], h.deps), 2);
+  assertEquals(h.lines.at(-1), "error: boom");
+  assertEquals(h.logs[0].details.at(-1), "ERROR unexpected error: boom");
+  assert(h.logs[0].closed);
+  assertEquals(h.events, ["lock", "log install", "unlock"]);
+});
+
+/** Replaces what backup or restore does with a recorder of its dry-run flag. */
+function fakeCommand(h: Harness, code = 0) {
+  h.deps.command = (ctx, dryRun, watch) => {
+    h.events.push(dryRun ? "plan" : watch ? "run guarded" : "run");
+    ctx.log.info(dryRun ? "would x" : "run   x");
+    return Promise.resolve(code);
+  };
+}
+
+test("backup takes the lock and writes a log, and never asks", async () => {
+  const h = harness({ tty: true });
+  fakeCommand(h);
+  assertEquals(await main(["backup"], h.deps), 0);
+  assertEquals(h.events, ["lock", "log backup", "run", "unlock"]);
+  assertEquals(h.logs[0].lines, ["run   x"]);
+  assert(h.logs[0].closed);
+});
+
+test("backup without a terminal runs: the timer has none", async () => {
+  const h = harness({ tty: false });
+  fakeCommand(h);
+  assertEquals(await main(["backup"], h.deps), 0);
+  assertEquals(h.events, ["lock", "log backup", "run", "unlock"]);
+});
+
+test("backup and restore --dry-run take no lock and write no log", async () => {
+  for (const argv of [["backup", "--dry-run"], ["restore", "x", "--dry-run"]]) {
+    const h = harness();
+    fakeCommand(h);
+    assertEquals(await main(argv, h.deps), 0);
+    assertEquals(h.events, ["plan"]);
+    assertEquals(h.lines, ["would x"]);
+  }
+});
+
+test("backup with a held lock exits 1", async () => {
+  const h = harness({ lock: () => Promise.reject(new LockError(42)) });
+  fakeCommand(h);
+  assertEquals(await main(["backup"], h.deps), 1);
+  assertEquals(h.lines, ["backup: another n8c ctl run holds the lock (pid 42)"]);
+});
+
+test("restore asks after the plan like install; --yes skips the question", async () => {
+  const no = harness({ tty: true, answer: "n" });
+  fakeCommand(no);
+  assertEquals(await main(["restore", "x"], no.deps), 1);
+  assertEquals(no.events, ["guard", "lock", "plan", "ask", "unlock", "dispose"]);
+  assertEquals(no.lines.at(-1), "restore: cancelled, nothing changed");
+
+  const yes = harness({ tty: true, answer: "y" });
+  fakeCommand(yes);
+  assertEquals(await main(["restore", "x"], yes.deps), 0);
+  assertEquals(yes.events, [
+    "guard",
+    "lock",
+    "plan",
+    "ask",
+    "log restore",
+    "run guarded",
+    "unlock",
+    "dispose",
+  ]);
+
+  const flag = harness({ tty: false });
+  fakeCommand(flag);
+  assertEquals(await main(["restore", "x", "--yes"], flag.deps), 0);
+  assertEquals(flag.events, ["guard", "lock", "log restore", "run guarded", "unlock", "dispose"]);
+
+  const noTty = harness({ tty: false });
+  fakeCommand(noTty);
+  assertEquals(await main(["restore", "x"], noTty.deps), 2);
+  assertEquals(noTty.lines, [
+    "restore: stdin is not a terminal; pass --yes to restore without the question",
+  ]);
+});
+
+test("a failed restore plan stops before the question", async () => {
+  const h = harness({ tty: true, answer: "y" });
+  fakeCommand(h, 1);
+  assertEquals(await main(["restore", "x"], h.deps), 1);
+  assertEquals(h.events, ["guard", "lock", "plan", "unlock", "dispose"]);
+});
+
+test("upgrade and rollback run like restore, guarded, and say how to follow the log", async () => {
+  for (const argv of [["upgrade", "2.50.16", "--yes"], ["rollback", "--yes"]]) {
+    const h = harness({ tty: false });
+    fakeCommand(h);
+    assertEquals(await main(argv, h.deps), 0);
+    assertEquals(h.events, ["guard", "lock", `log ${argv[0]}`, "run guarded", "unlock", "dispose"]);
+    assertEquals(h.lines.slice(0, 2), [
+      `log: ${h.logs[0].path}`,
+      `if the connection drops, the run goes on; follow it with: sudo tail -f ${h.logs[0].path}`,
+    ]);
+  }
+  const noTty = harness({ tty: false });
+  fakeCommand(noTty);
+  assertEquals(await main(["upgrade", "2.50.16"], noTty.deps), 2);
+  assertEquals(noTty.events, []);
+});
+
+test("install and backup have no guard; dry runs of any command neither", async () => {
+  for (const argv of [["install", "--yes"], ["backup"], ["upgrade", "2.50.16", "--dry-run"]]) {
+    const h = harness({ fakeSteps: true });
+    fakeCommand(h);
+    await main(argv, h.deps);
+    assert(!h.events.includes("guard"), argv.join(" "));
+    assert(!h.lines.some((l) => l.startsWith("if the connection drops")), argv.join(" "));
+  }
+});
+
+test("the guard's lines go to the run log while it is open, else to the console", async () => {
+  const h = harness({ tty: false });
+  h.deps.command = (_ctx, dryRun) => {
+    if (!dryRun) h.say!('stopping after "x" finishes; the host is left consistent');
+    return Promise.resolve(1);
+  };
+  assertEquals(await main(["upgrade", "2.50.16", "--yes"], h.deps), 1);
+  assertEquals(h.logs[0].lines, [
+    'ERROR stopping after "x" finishes; the host is left consistent',
+  ]);
+  h.say!("late");
+  assertEquals(h.lines.at(-1), "ERROR late");
+});

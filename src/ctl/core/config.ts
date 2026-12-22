@@ -1,0 +1,275 @@
+import { parse } from "yaml";
+import { z } from "zod";
+import type { Runner } from "./runner.ts";
+import { NotFoundError, PermissionDeniedError } from "./errors.ts";
+
+export const DEFAULT_CONFIG_PATH = "/etc/n8nctl/config.yaml";
+
+const version = z.string().regex(/^\d+\.\d+\.\d+$/, "must be an exact version like 2.49.9");
+const size = z.string().regex(/^[1-9]\d*[KMG]$/, "must be a non-zero size like 512M or 4G");
+const ident = z.string().regex(/^[a-z_][a-z0-9_]*$/, "must be a lowercase identifier");
+/**
+ * Names that are Postgres's own (the `postgres` superuser and maintenance database,
+ * the template databases, the `pg_` prefix of built-in roles) or pg_hba.conf keywords
+ * (a rule naming `all` or `replication` would match far more than n8n's role).
+ * n8c alters its role and database, so it must never be handed one of these.
+ */
+const PG_RESERVED = ["postgres", "template0", "template1", "all", "replication"];
+const PG_HBA_KEYWORDS = ["sameuser", "samerole", "samegroup"];
+
+export function reservedPostgresName(name: string): boolean {
+  return PG_RESERVED.includes(name) || PG_HBA_KEYWORDS.includes(name) || name.startsWith("pg_");
+}
+
+const pgName = ident.refine(
+  (n) => !reservedPostgresName(n),
+  "is reserved by Postgres (postgres, template0, template1, pg_*, all, replication, " +
+    "sameuser, samerole, samegroup); pick a name of n8n's own",
+);
+const ABS_PATH = /^\/[A-Za-z0-9._/-]+$/;
+const ABS_PATH_MESSAGE = "must be an absolute path of letters, digits, . _ - /";
+const absPath = z.string().regex(ABS_PATH, ABS_PATH_MESSAGE);
+/** Top-level folders of the system; nothing below them is a backup folder. */
+const SYSTEM_TOP = [
+  "bin",
+  "boot",
+  "dev",
+  "etc",
+  "lib",
+  "lib32",
+  "lib64",
+  "libx32",
+  "proc",
+  "root",
+  "run",
+  "sbin",
+  "snap",
+  "sys",
+  "tmp",
+  "usr",
+];
+/** Folders the system or n8c owns, refused as is and with anything below them. */
+const SYSTEM_TREES = [
+  "/var/tmp",
+  "/var/lib/n8n",
+  "/var/lib/n8nctl",
+  "/var/lib/postgresql",
+  "/var/lib/qdrant",
+  "/var/log/n8nctl",
+];
+
+/**
+ * Why `dir` cannot be the backup folder, or null. install makes the backup folder
+ * root:root 700, so it must be a folder of its own: never `/`, a system folder or a
+ * folder with two path segments or fewer under /var or /home (`/var/backups`, `/home/ubuntu`).
+ */
+export function backupDirectoryProblem(dir: string): string | null {
+  const parts = dir.split("/").slice(1);
+  if (parts.some((p) => p === "" || p === "." || p === "..")) {
+    return "must be a plain absolute path: no trailing /, //, . or ..";
+  }
+  if (parts.length < 2) return "must be a folder of its own, at least two levels deep";
+  if (SYSTEM_TOP.includes(parts[0])) return `must not be under /${parts[0]}`;
+  if ((parts[0] === "var" || parts[0] === "home") && parts.length < 3) {
+    return `must not be a folder directly in /${parts[0]}; use for example /var/backups/n8n`;
+  }
+  const tree = SYSTEM_TREES.find((t) => dir === t || dir.startsWith(`${t}/`));
+  if (tree) return `must not be in ${tree}`;
+  return null;
+}
+
+const port = z.number().int().min(1).max(65535);
+const sha256 = z.string().regex(/^[0-9a-f]{64}$/, "must be 64 hex characters");
+
+/** A dotted-quad IPv4 address: four decimal octets 0-255, no leading zeros, nothing else. */
+export function isIPv4Literal(s: string): boolean {
+  const parts = s.split(".");
+  return parts.length === 4 &&
+    parts.every((p) => /^(0|[1-9]\d{0,2})$/.test(p) && Number(p) <= 255);
+}
+
+/**
+ * Whether `host` is an IP address rather than a host name: an IPv4 literal, also in the short or
+ * hex forms a URL takes (`127.1`), or an IPv6 literal, with or without brackets.
+ */
+export function isIPAddress(host: string): boolean {
+  const bare = host.replace(/^\[(.*)\]$/, "$1");
+  try {
+    if (bare.includes(":")) {
+      return /^[0-9a-fA-F:.]+$/.test(bare) && new URL(`http://[${bare}]/`).hostname !== "";
+    }
+    return /^[0-9a-zA-Z.]+$/.test(bare) && isIPv4Literal(new URL(`http://${bare}/`).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Where n8n listens unless the config says otherwise; the only address local nginx proxies to. */
+export const DEFAULT_LISTEN_ADDRESS = "127.0.0.1";
+/** The listen address that makes n8n reachable on every interface; allowed with a warning. */
+export const ALL_INTERFACES = "0.0.0.0";
+
+const ipv4 = z.string().refine(
+  isIPv4Literal,
+  "must be a literal IPv4 address like 192.0.2.10 (no host name, IPv6, CIDR, port or spaces)",
+);
+/**
+ * A host name of two labels or more. The last label of an IPv4 address is all digits, which no
+ * top-level domain is, so the domain rule refuses such a name as an address.
+ */
+const HOST_NAME = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
+// These values end up in an env file or a systemd unit, so a line break must be impossible.
+const word = z.string().regex(/^[^\s\p{Cc}]+$/u, "must have no spaces or control characters");
+const line = z.string().regex(/^[^\p{Cc}]+$/u, "must have no control characters");
+
+const ConfigSchema = z.object({
+  n8n: z.object({
+    version,
+    domain: z.string().regex(HOST_NAME, "must be a host name").refine(
+      (d) => !HOST_NAME.test(d) || !/\.\d+$/.test(d),
+      "must be a host name, not an IP address",
+    ),
+    port: port.default(5678),
+    listenAddress: ipv4.default(DEFAULT_LISTEN_ADDRESS),
+    memoryHigh: size,
+    memoryMax: size,
+    smtp: z.object({
+      host: word,
+      port,
+      user: word,
+      sender: word,
+      ssl: z.boolean().default(false),
+    }).strict().optional(),
+  }).strict(),
+  postgres: z.object({ database: pgName, user: pgName }).strict(),
+  qdrant: z.object({
+    version,
+    sha256,
+    httpPort: port.default(6333),
+    grpcPort: port.default(6334),
+    // Optional (0.2.2): the qdrant-web-ui release qdrant serves at /dashboard. Absent: no web
+    // ui, the qdrant config is exactly the one of 0.2.1.
+    webUi: z.object({ version, sha256 }).strict().optional(),
+  }).strict(),
+  nginx: z.object({
+    certificate: absPath,
+    certificateKey: absPath,
+    clientMaxBodySize: z.string().regex(/^[1-9]\d*[kmg]$/, "must be a non-zero size like 16m")
+      .default("16m"),
+  }).strict().optional(),
+  system: z.object({ swapSize: z.union([size, z.literal(0)]) }).strict(),
+  backup: z.object({
+    directory: z.string().superRefine((dir, c) => {
+      const problem = ABS_PATH.test(dir) ? backupDirectoryProblem(dir) : ABS_PATH_MESSAGE;
+      if (problem) c.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+    }),
+    keep: z.number().int().min(1),
+    schedule: line,
+  }).strict(),
+}).strict().superRefine((cfg, c) => {
+  // Decision (0.2.1): the vhost of a local nginx proxies to 127.0.0.1 only, so n8n must listen
+  // there when the nginx block is set. Another address is for an nginx on another host.
+  if (cfg.nginx && cfg.n8n.listenAddress !== DEFAULT_LISTEN_ADDRESS) {
+    c.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["n8n", "listenAddress"],
+      message: "must be 127.0.0.1 when the nginx block is set (the nginx on this host proxies " +
+        "to n8n on 127.0.0.1); remove the nginx block when an nginx on another host proxies to n8n",
+    });
+  }
+});
+
+export type Config = z.infer<typeof ConfigSchema>;
+
+/**
+ * The value `discover` writes where it found nothing usable. A config that still holds it is
+ * refused with the key it stands at, not with the type error it would cause.
+ */
+export const FILL_IN = "FILL IN";
+
+/** The paths of every FILL_IN value in a parsed YAML document, in document order. */
+function fillInPaths(value: unknown, path: string[] = []): string[] {
+  if (value === FILL_IN) return [path.join(".")];
+  if (value === null || typeof value !== "object") return [];
+  return Object.entries(value as Record<string, unknown>).flatMap(([key, v]) =>
+    fillInPaths(v, [...path, key])
+  );
+}
+
+/** Steps through optional, default and refinement wrappers to the schema they wrap. */
+function unwrap(schema: z.ZodTypeAny): z.ZodTypeAny {
+  for (;;) {
+    if (schema instanceof z.ZodOptional || schema instanceof z.ZodDefault) {
+      schema = schema._def.innerType;
+    } else if (schema instanceof z.ZodEffects) {
+      schema = schema._def.schema;
+    } else {
+      return schema;
+    }
+  }
+}
+
+/**
+ * The schema's message for one value at a path such as ["n8n", "domain"], or null when the
+ * value is fine there. Rules between keys (listenAddress with the nginx block) are not checked.
+ */
+export function valueProblem(path: string[], value: unknown): string | null {
+  let schema: z.ZodTypeAny = ConfigSchema;
+  for (const key of path) {
+    const object = unwrap(schema);
+    const next = object instanceof z.ZodObject ? object.shape[key] : undefined;
+    if (!next) throw new Error(`no config key ${path.join(".")}`);
+    schema = next;
+  }
+  const result = schema.safeParse(value);
+  return result.success ? null : result.error.issues[0].message;
+}
+
+/** A config problem. Messages name keys, never values. */
+export class ConfigError extends Error {
+  readonly problems: string[];
+  constructor(problems: string[]) {
+    super(problems.join("; "));
+    this.problems = problems;
+    this.name = "ConfigError";
+  }
+}
+
+export function parseConfig(text: string): Config {
+  let raw: unknown;
+  try {
+    raw = parse(text);
+  } catch (e) {
+    const line = /line (\d+)/.exec(e instanceof Error ? e.message : "");
+    throw new ConfigError([line ? `not valid YAML at line ${line[1]}` : "not valid YAML"]);
+  }
+  const open = fillInPaths(raw);
+  if (open.length > 0) {
+    throw new ConfigError(
+      open.map((p) => `${p}: still FILL IN; put the value in (the comment above it says what)`),
+    );
+  }
+  const result = ConfigSchema.safeParse(raw);
+  if (!result.success) {
+    throw new ConfigError(
+      result.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`),
+    );
+  }
+  return result.data;
+}
+
+export async function loadConfig(runner: Runner, path: string): Promise<Config> {
+  let text: string;
+  try {
+    text = await runner.readFile(path);
+  } catch (e) {
+    if (e instanceof NotFoundError) {
+      throw new ConfigError([`config file not found: ${path}`]);
+    }
+    if (e instanceof PermissionDeniedError) {
+      throw new ConfigError([`config file not readable: ${path}`]);
+    }
+    throw e;
+  }
+  return parseConfig(text);
+}

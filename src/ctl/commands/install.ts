@@ -1,0 +1,298 @@
+import { ALL_INTERFACES } from "../core/config.ts";
+import type { InstallContext } from "../core/context.ts";
+import { failure } from "../core/exec.ts";
+import { OPERATOR_SECRETS_PATH, readOperatorSecrets } from "../core/secrets.ts";
+import type { Component } from "../core/state.ts";
+import { runSteps, type Step, StepError } from "../core/step.ts";
+import { backupDirectoryCheck, backupTimerInstallSteps } from "../modules/backup.ts";
+import {
+  installedN8nVersion,
+  N8N_PACKAGE_JSON,
+  n8nInstallSteps,
+  otherVersionMessage,
+} from "../modules/n8n.ts";
+import { foreignVhostProblem, nginxInstallSteps } from "../modules/nginx.ts";
+import { postgresInstallSteps } from "../modules/postgres.ts";
+import {
+  installedQdrantVersion,
+  otherQdrantVersionMessage,
+  qdrantInstallSteps,
+} from "../modules/qdrant.ts";
+import {
+  nodeMajorProblem,
+  parseListeners,
+  serviceState,
+  systemInstallSteps,
+} from "../modules/system.ts";
+import { runStatus } from "./status.ts";
+
+export const SUPPORTED = ["22.04", "24.04"];
+
+/**
+ * Every install step in spec order: system (swap, Node.js), postgres, n8n, qdrant, nginx
+ * (only with the `nginx` block), backup timer.
+ */
+export function installSteps(ctx: InstallContext): Step[] {
+  return [
+    ...systemInstallSteps(ctx),
+    ...postgresInstallSteps(ctx),
+    ...n8nInstallSteps(ctx),
+    ...qdrantInstallSteps(ctx),
+    ...nginxInstallSteps(ctx),
+    ...backupTimerInstallSteps(ctx),
+  ];
+}
+
+export function parseOsRelease(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of text.split("\n")) {
+    const m = /^([A-Z_]+)=(.*)$/.exec(line.trim());
+    if (m) out[m[1]] = m[2].replace(/^"(.*)"$/, "$1");
+  }
+  return out;
+}
+
+async function osProblem(ctx: InstallContext): Promise<string | null> {
+  const want = "n8c supports Ubuntu 22.04 and 24.04";
+  let os: Record<string, string>;
+  try {
+    os = parseOsRelease(await ctx.runner.readFile("/etc/os-release"));
+  } catch {
+    return `unsupported system: cannot read /etc/os-release; ${want}`;
+  }
+  if (os.ID === "ubuntu" && SUPPORTED.includes(os.VERSION_ID)) return null;
+  const name = os.PRETTY_NAME || `${os.ID ?? "unknown"} ${os.VERSION_ID ?? ""}`.trim();
+  return `unsupported system: ${name}; ${want}`;
+}
+
+async function isRoot(ctx: InstallContext): Promise<boolean> {
+  const res = await ctx.runner.run("id", ["-u"]);
+  return res.code === 0 && res.stdout.trim() === "0";
+}
+
+async function certificateProblems(ctx: InstallContext): Promise<string[]> {
+  const nginx = ctx.cfg.nginx;
+  if (!nginx) return [];
+  const problems: string[] = [];
+  const files: [string, string][] = [
+    ["nginx.certificate", nginx.certificate],
+    ["nginx.certificateKey", nginx.certificateKey],
+  ];
+  for (const [key, path] of files) {
+    if (!(await ctx.runner.stat(path))?.isFile) problems.push(`${key} not found: ${path}`);
+  }
+  return problems;
+}
+
+async function smtpProblems(ctx: InstallContext): Promise<string[]> {
+  if (!ctx.cfg.n8n.smtp) return [];
+  const path = OPERATOR_SECRETS_PATH;
+  const st = await ctx.runner.stat(path);
+  if (st && (st.owner !== "root" || (st.mode & 0o077) !== 0)) {
+    return [
+      `${path} must be owned by root with mode 600 (chown root:root ${path}; chmod 600 ${path})`,
+    ];
+  }
+  let secrets;
+  try {
+    secrets = await readOperatorSecrets(ctx.runner, path);
+  } catch (e) {
+    return [e instanceof Error ? e.message : String(e)];
+  }
+  if (secrets.smtpPassword) return [];
+  return [
+    `n8n.smtp is set but ${path} has no smtpPassword; create it as root with mode 600 ` +
+    `(sudo install -m 600 /dev/null ${path}; sudoedit ${path}) holding the line: ` +
+    `smtpPassword: "<the SMTP password>"`,
+  ];
+}
+
+/** How to tell that a component is on the host, whoever installed it. */
+interface Presence {
+  component: Component;
+  unit: string;
+  paths: (ctx: InstallContext) => Promise<string[]>;
+}
+
+const fixed = (...paths: string[]) => () => Promise.resolve(paths);
+
+const PRESENCE: Presence[] = [
+  {
+    component: "postgres",
+    unit: "postgresql",
+    // The server binary; postgresql-client alone puts only client tools there.
+    paths: async (ctx) =>
+      (await ctx.runner.listDir("/usr/lib/postgresql")).map((v) =>
+        `/usr/lib/postgresql/${v}/bin/postgres`
+      ),
+  },
+  { component: "n8n", unit: "n8n", paths: fixed(N8N_PACKAGE_JSON, "/usr/local/bin/n8n") },
+  { component: "qdrant", unit: "qdrant", paths: fixed("/usr/local/bin/qdrant") },
+  { component: "nginx", unit: "nginx", paths: fixed("/usr/sbin/nginx") },
+];
+
+async function foundAt(ctx: InstallContext, p: Presence): Promise<string | null> {
+  if ((await serviceState(ctx.runner, p.unit)).installed) return `${p.unit}.service`;
+  for (const path of await p.paths(ctx)) {
+    if (await ctx.runner.exists(path)) return path;
+  }
+  return null;
+}
+
+/**
+ * Decision 1: never take over ports or software that n8c did not install. Without the
+ * `nginx` block, ports 80 and 443 and an nginx on the host are none of install's business.
+ */
+async function foreignStateProblems(ctx: InstallContext): Promise<string[]> {
+  const withNginx = ctx.cfg.nginx !== undefined;
+  const owned = new Map<Component, boolean>();
+  try {
+    for (const c of ["postgres", "n8n", "qdrant", "nginx"] as const) {
+      owned.set(c, await ctx.state.has(c));
+    }
+  } catch (e) {
+    return [`cannot check what n8c installed: ${e instanceof Error ? e.message : String(e)}`];
+  }
+  const problems: string[] = [];
+
+  const ports: [number, Component][] = [
+    [ctx.cfg.n8n.port, "n8n"],
+    [ctx.cfg.qdrant.httpPort, "qdrant"],
+    [ctx.cfg.qdrant.grpcPort, "qdrant"],
+    [5432, "postgres"],
+    ...(withNginx ? [[80, "nginx"], [443, "nginx"]] as [number, Component][] : []),
+  ];
+  const ss = await ctx.runner.run("ss", ["-Htln"]);
+  if (ss.code !== 0) {
+    problems.push(`cannot check ports in use: ${failure("ss", ["-Htln"], ss)}`);
+  } else {
+    const listening = parseListeners(ss.stdout);
+    for (const [port, c] of ports) {
+      if (listening.has(port) && !owned.get(c)) {
+        problems.push(`port ${port} (${c}) is in use, but n8c did not install ${c}`);
+      }
+    }
+  }
+
+  for (const p of PRESENCE) {
+    if (owned.get(p.component)) continue;
+    if (p.component === "nginx" && !withNginx) continue;
+    const at = await foundAt(ctx, p);
+    if (at === null) continue;
+    if (p.component === "n8n") {
+      const v = await installedN8nVersion(ctx.runner);
+      problems.push(
+        `n8n${v ? ` ${v}` : ""} is already on this host (${at}), but n8c did not install ` +
+          `it; install never replaces or changes the version of an existing n8n (that is ` +
+          "`n8c ctl upgrade`, for an n8n that n8c installed)",
+      );
+      continue;
+    }
+    problems.push(`${p.component} is already on this host (${at}), but n8c did not install it`);
+  }
+
+  // The same refusals the steps give, here so that install stops before changing anything.
+  if (owned.get("n8n")) {
+    const v = await installedN8nVersion(ctx.runner);
+    if (v !== null && v !== ctx.cfg.n8n.version) {
+      problems.push(otherVersionMessage(v, ctx.cfg.n8n.version));
+    }
+  }
+  if (owned.get("qdrant")) {
+    const v = await installedQdrantVersion(ctx.runner);
+    if (v !== null && v !== ctx.cfg.qdrant.version) {
+      problems.push(otherQdrantVersionMessage(v, ctx.cfg.qdrant.version));
+    }
+  }
+  try {
+    const node = await nodeMajorProblem(ctx.runner, ctx.cfg.n8n.version);
+    if (node) problems.push(node);
+  } catch (e) {
+    problems.push(e instanceof Error ? e.message : String(e));
+  }
+  const vhost = withNginx ? await foreignVhostProblem(ctx.runner) : null;
+  if (vhost) problems.push(vhost);
+  try {
+    await backupDirectoryCheck(ctx);
+  } catch (e) {
+    problems.push(e instanceof Error ? e.message : String(e));
+  }
+  return problems;
+}
+
+/**
+ * Everything that must hold before install changes anything. Returns one line
+ * per problem; empty means go. Read-only. When not root, it stops there,
+ * because the other checks need to read root-only files.
+ */
+export async function preflight(ctx: InstallContext): Promise<string[]> {
+  const problems: string[] = [];
+  const os = await osProblem(ctx);
+  if (os) problems.push(os);
+  if (!(await isRoot(ctx))) return [...problems, "install must run as root (use sudo)"];
+  problems.push(...await certificateProblems(ctx));
+  problems.push(...await smtpProblems(ctx));
+  problems.push(...await foreignStateProblems(ctx));
+  return problems;
+}
+
+/**
+ * Preflight, then the install steps, then the status report. Returns the exit
+ * code: 0 done (or the dry run planned), 1 preflight, a step or status failed.
+ * `steps` replaces the module steps, for tests only.
+ */
+export async function runInstall(
+  ctx: InstallContext,
+  opts: { dryRun: boolean; steps?: Step[] },
+): Promise<number> {
+  const { log } = ctx;
+  const problems = await preflight(ctx);
+  if (problems.length > 0) {
+    for (const p of problems) log.error(`preflight: ${p}`);
+    log.error("install stopped before changing anything");
+    return 1;
+  }
+  log.info("preflight passed");
+  if (ctx.cfg.n8n.listenAddress === ALL_INTERFACES) {
+    log.info(
+      `WARN n8n listens on all interfaces (n8n.listenAddress is ${ALL_INTERFACES}): anyone who ` +
+        `can reach port ${ctx.cfg.n8n.port} talks to n8n without TLS; restrict that port with ` +
+        "the host firewall",
+    );
+  }
+  // Preflight read the state file already, so this cannot fail here.
+  if (!ctx.cfg.nginx && await ctx.state.has("nginx")) {
+    log.info(
+      "note: n8c installed nginx on this host earlier, but the config has no nginx block; " +
+        "install leaves nginx and its n8n vhost as they are (it never removes them) and status " +
+        "no longer checks them",
+    );
+  }
+
+  let reports;
+  try {
+    reports = await runSteps(opts.steps ?? installSteps(ctx), { dryRun: opts.dryRun, log });
+  } catch (e) {
+    if (!(e instanceof StepError)) throw e;
+    const detail = e.message.slice(e.step.length + 2);
+    log.error(`install failed at step "${e.step}": ${detail}`);
+    return 1;
+  }
+  const count = (o: string) => reports.filter((r) => r.outcome === o).length;
+  if (opts.dryRun) {
+    log.info(
+      `dry run: ${count("would-apply")} steps would run, ${count("skipped")} already done`,
+    );
+    return 0;
+  }
+  log.info(`install: ${count("applied")} steps applied, ${count("skipped")} already done`);
+  log.info("status:");
+  const code = await runStatus(
+    ctx.runner,
+    ctx.cfg,
+    { json: false, now: ctx.now(), afterInstall: true },
+    (line) => log.info(line),
+  );
+  if (code !== 0) log.error("install finished, but the status report has failures");
+  return code;
+}
