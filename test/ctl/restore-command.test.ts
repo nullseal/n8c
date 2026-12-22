@@ -425,3 +425,16 @@ test("a changed role password has an undo line, after the env file is back and w
   ]);
   assert(lines.every((l) => !l.includes(PW)));
 });
+
+test("a complete backup of an n8n whose version was unreadable restores like any other", async () => {
+  const name = "20261212T023000Z_unknown";
+  const r = await host();
+  for (const f of FILES) r.files.set(`${DIR}/${name}/${f}`, f);
+  r.files.set(`${DIR}/${name}/manifest.json`, manifest({ n8nVersion: "unknown" }));
+  const res = await restore(r, { name });
+  assert(res.lines.includes(`restore complete from ${name}`), res.lines.join("\n"));
+  for (const bad of [`${name}/..`, "20261212T023000Z_unknown2", "20261212T023000Z_"]) {
+    const no = await restore(await host(), { name: bad });
+    assertEquals([no.code, no.lines.at(-1)], [1, "ERROR restore stopped before changing anything"]);
+  }
+});

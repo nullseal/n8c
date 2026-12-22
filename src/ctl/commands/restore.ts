@@ -27,8 +27,11 @@ import { QDRANT_HOME, QDRANT_STORAGE } from "../templates/qdrant.ts";
 import { isRoot, spaceProblems } from "./backup.ts";
 import { runStatus } from "./status.ts";
 
-/** A backup folder name as `backup` writes it; restore takes nothing else. */
-export const BACKUP_NAME = /^\d{8}T\d{6}Z_\d+\.\d+\.\d+$/;
+/**
+ * A backup folder name as `backup` writes it; restore takes nothing else. `unknown` stands for the
+ * version of an n8n whose package.json could not be read.
+ */
+export const BACKUP_NAME = /^\d{8}T\d{6}Z_(\d+\.\d+\.\d+|unknown)$/;
 const POSTGRES_DATA = "/var/lib/postgresql";
 const N8N_FOLDERS = ["/etc/n8n", "/var/lib/n8n"];
 
