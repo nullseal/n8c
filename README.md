@@ -205,7 +205,7 @@ Code-node units under `src/<unit>` are inlined into their target nodes *before* 
   (see [n8n versions](#n8n-versions)).
 - **Credentials reconcile in place** via `PATCH`, using the server's `updatedAt` as a change token —
   no duplicates; missing-on-server is recreated.
-- **`plan --destroy`** plans deletes for everything that has no file, not just workflows. Read the plan before you apply it (see [Limits in 0.7.0](#limits-in-070)). `apply`
+- **`plan --destroy`** plans deletes for everything that has no file, not just workflows. Read the plan before you apply it (see [Limits in 0.7.0](#limits-in-080)). `apply`
   **archives** a live workflow (soft, recoverable; on n8n 2.0 to 2.14, which have no archive endpoint, it is
   deleted permanently instead) but hard-deletes one that's already archived (see
   [Archived workflows](#archived-workflows)), **permanently deletes credentials** from n8n, and
@@ -1010,7 +1010,7 @@ its folder in the files.
 7. Run `n8c -e prod plan` and read it. Change the overlay until it shows only what you want,
    then `n8c -e prod apply`.
 
-### Limits in 0.7.0
+### Limits in 0.8.0
 
 These are known, and wait for a later release.
 

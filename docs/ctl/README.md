@@ -222,7 +222,7 @@ own work from software it must not take over; a host that n8nctl installed reads
 - No automatic rollback, and backups stay on the host's own disk.
 - `discover` reads what a running process shows; it does not move data
   ([discover.md](discover.md), section 6).
-- The server binary is about 150 MB and carries all of n8c, although only `ctl` runs there. On the
+- The server binary is about 125 MB and carries all of n8c, although only `ctl` runs there. On the
   host, `ctl` runs on Deno's Node.js compatibility layer, while its unit tests run on Node.js; the
   end-to-end suites run the binary.
 - The npm package carries the `ctl` code too, which is of no use on a laptop.

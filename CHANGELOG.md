@@ -35,16 +35,21 @@
   `n8nctlVersion`, which now holds n8c's version. Only the binary path and the backup service's `ExecStart`
   (`/usr/local/bin/n8c ctl backup --config <path>`) change.
 - The config is read by the `yaml` package, as YAML 1.2, and some numbers read differently from n8nctl: an
-  unquoted `010` is 10, not 8, and `0b101` and `1_000` are strings. An unquoted date is kept as a string, where n8nctl refused it. Quote such values to be
-  sure.
+  unquoted `010` is 10, not 8, and `0b101` and `1_000` are strings. An unquoted date is kept as a string,
+  where n8nctl refused it. Quote such values to be sure. Merge keys (`<<: *anchor`) work as before.
 - `n8c ctl` refuses n8c's own options (`-e`, `--allow-shell-env`, `--pipe`, `--debug`) before `ctl`, with
   exit 2.
+
+### Fixed compared with n8nctl 0.5.1
+
+- A config in which an alias points at an anchor around it (`n8n: &x` with `self: *x` inside) no longer
+  ends with "Maximum call stack size exceeded"; `ctl` reports the config's problems and exits 2.
 
 ### Known limits
 
 - On the host, `ctl` runs on Deno's Node.js compatibility layer; its unit tests run on Node.js. The
   end-to-end suites run the server binary.
-- The server binary is about 150 MB and carries all of n8c. The npm package carries the `ctl` code too.
+- The server binary is about 125 MB and carries all of n8c. The npm package carries the `ctl` code too.
 - The other limits of `ctl` are in [docs/ctl/README.md](docs/ctl/README.md#known-limits).
 
 ## 0.7.0
