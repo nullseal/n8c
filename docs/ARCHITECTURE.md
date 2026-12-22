@@ -890,7 +890,9 @@ build first.
 
 ```mermaid
 flowchart TB
-    ENTRY["cli.ts entry point<br/>strips --pipe and --debug<br/>from argv, no command: help,<br/>errors: message + exit 1"] --> PROG["buildProgram<br/>(commander): -e, --allow-shell-env,<br/>--pipe, --debug"]
+    BIN["cli.ts runCli<br/>(npm entry, and src/server.ts<br/>in the server binary)"] -->|"first argument is ctl"| CTL["runCtl: ctl's own parser<br/>and exit codes<br/>(diagram 19)"]
+    BIN -->|"anything else"| ENTRY["strips --pipe and --debug<br/>from argv, no command: help,<br/>errors: message + exit 1"]
+    ENTRY --> PROG["buildProgram<br/>(commander): -e, --allow-shell-env,<br/>--pipe, --debug"]
     PROG --> HOOK["preAction hook<br/>setStyle: TTY, no --pipe,<br/>no NO_COLOR<br/>setDebug: --debug"]
     HOOK --> CMD{"command"}
     CMD --> LOOP["plan, apply, list,<br/>pull, restore, drop<br/>(diagrams 1 to 13)"]
@@ -900,6 +902,7 @@ flowchart TB
     CMD --> CE["create: createEntity<br/>scaffolds a folder<br/>(no store, no n8n; reads only<br/>the root from the config)"]
     CMD --> RC["refs convert: convertRefs<br/>(no n8n: the stored definitions<br/>and n8c/workflow-ids.json;<br/>no database yet: stops)"]
     CMD --> MCP["mcp: startMcpServer<br/>cliPath = argv[1]<br/>(diagram 10)"]
+    CMD --> CTLX["ctl after an n8c option:<br/>error, exit 2"]
     INIT -->|"unless --db-only"| IP["initProject: n8c.config.json<br/>(with workflowRefs token),<br/>.env.example, .env, .gitignore,<br/>only what is missing"]
     IP -->|"--agents"| AG["renderAgentSection +<br/>upsertAgentsMd: AGENTS.md<br/>section between n8c markers"]
     INIT -->|"unless --project-only"| IDB["readConfig + readEnv,<br/>createStore, initDb:<br/>store.init (mongodb without<br/>MONGO_URI: skipped)"]
@@ -927,7 +930,7 @@ flowchart TB
   fields and joins the `allOf` members that have a shape to them. The rules n8n 2.22 adds (an if/then/else
   "`allowedDomains` is required when ...") are not expressed in the type.
 
-**Source:** `src/cli.ts` (`buildProgram`, `isEntryPoint`, `writeTypesFile`, init / types / db / create / refs / mcp handlers), `src/context.ts` (`buildContext`, `readConfig`, `envSettings`), `src/env.ts` (`readEnv`, `readEnvFile`), `src/vars.ts` (`createVars`), `src/engine/refs-convert.ts` (`convertRefs`), `src/store/factory.ts` (`createStore`), `src/engine/init.ts` (`initProject`, `initDb`), `src/engine/agent-context.ts` (`renderAgentSection`, `upsertAgentsMd`), `src/engine/types-gen.ts` (`fetchCredentialTypes`, `jsonSchemaToTs`, `renderTypesFile`, `renderTsconfig`), `src/engine/backup.ts` (`dumpBackup`, `restoreBackup`), `src/engine/generate.ts` (`createEntity`; a credential's `data` from `src/engine/credential-examples.ts`), `src/style.ts`, `src/debug.ts` (`redact`, `debugRequest`, `debugResponse`), `src/n8n/index.ts` (`resolveN8nVersion`, `createN8nClient`), `src/n8n/base.ts` (constructor, `req`).
+**Source:** `src/cli.ts` (`runCli`, `buildProgram`, `isEntryPoint`, `writeTypesFile`, init / types / db / create / refs / mcp handlers), `src/context.ts` (`buildContext`, `readConfig`, `envSettings`), `src/env.ts` (`readEnv`, `readEnvFile`), `src/vars.ts` (`createVars`), `src/engine/refs-convert.ts` (`convertRefs`), `src/store/factory.ts` (`createStore`), `src/engine/init.ts` (`initProject`, `initDb`), `src/engine/agent-context.ts` (`renderAgentSection`, `upsertAgentsMd`), `src/engine/types-gen.ts` (`fetchCredentialTypes`, `jsonSchemaToTs`, `renderTypesFile`, `renderTsconfig`), `src/engine/backup.ts` (`dumpBackup`, `restoreBackup`), `src/engine/generate.ts` (`createEntity`; a credential's `data` from `src/engine/credential-examples.ts`), `src/style.ts`, `src/debug.ts` (`redact`, `debugRequest`, `debugResponse`), `src/n8n/index.ts` (`resolveN8nVersion`, `createN8nClient`), `src/n8n/base.ts` (constructor, `req`), `src/server.ts`.
 
 ## 15. n8n API clients (2.x / 3.x)
 
@@ -1176,7 +1179,10 @@ parser, messages and exit codes (0, 1, 2). The server binary starts from `src/se
   - The lock (`lock.ts`): an exclusive `flock` on `/run/n8nctl.lock`, taken through util-linux's
     `flock` on a shared descriptor, since Node.js has none of its own.
   - State (`state.ts`): `/var/lib/n8nctl/state.json`, the components and folders `n8c ctl` created, and
-    the last upgrade. `pending.ts` keeps the restarts a run still owes a service.
+    the last upgrade. `pending.ts` keeps the restarts a run still owes a service, and the record of an
+    unfinished restore or rollback (`unfinished.ts`).
+  - `systemd.ts` writes unit files and reloads systemd, also for one it has not read; `disk.ts` has free
+    space, sha256 and the flush to disk.
   - Steps (`step.ts`): `check()` says whether a step is done, `apply()` makes it so, and `runSteps`
     checks again after each apply. Idempotent: what install uses.
   - Actions (`action.ts`): run once each, in order, with the shell lines that undo them. `runActions`
@@ -1196,12 +1202,12 @@ run applies nothing.
 
 ```mermaid
 flowchart TD
-    PRE["preflight: Ubuntu 22.04 or 24.04, root, certificates,<br/>the SMTP password, nothing foreign (ports, Postgres,<br/>n8n, qdrant, nginx, another Node.js major or n8n version),<br/>the backup folder. Reads only"] -->|"a problem"| STOP(["exit 1, nothing changed"])
+    PRE["preflight: Ubuntu 22.04 or 24.04, root, certificates,<br/>the SMTP password, no encryption key that<br/>systemd would change, nothing foreign (ports, Postgres,<br/>n8n, qdrant, nginx, another Node.js major or n8n version),<br/>the backup folder. Reads only"] -->|"a problem"| STOP(["exit 1, nothing changed"])
     PRE -->|"none"| SYS["system: swap file (unless swapSize is 0),<br/>Node.js from NodeSource"]
     SYS --> PG["postgres: packages, running, role, database,<br/>schema public, pg_hba, login test"]
     PG --> N8N["n8n: user, folders, package (npm install -g),<br/>encryption key, env file, unit, service, readiness"]
     N8N --> QD["qdrant: binary, user, folders, API key, env file,<br/>web ui files, config, unit, service, readiness,<br/>web ui served (web ui: only with qdrant.webUi)"]
-    QD --> NG["nginx, only with the nginx block: default site off,<br/>install nginx, vhost n8n, nginx running"]
+    QD --> NG["nginx, only with the nginx block: install nginx,<br/>default site off, vhost n8n, nginx running"]
     NG --> BK["backup: timer units, backup directory,<br/>backup timer enabled"]
     BK --> ST["status report"]
 ```
@@ -1215,8 +1221,8 @@ flowchart TD
     F --> D["postgres: db.dump (pg_dump -Fc as the n8n role,<br/>read back with pg_restore -l)"]
     D --> T["n8n files: etc-n8n.tar.gz, var-lib-n8n.tar.gz"]
     T --> Q["qdrant: qdrant.snapshot through the API,<br/>checked against qdrant's sha256"]
-    Q --> M["manifest: size and sha256 of each file, complete"]
-    M --> P["retention: keep the newest backup.keep complete backups<br/>and the last upgrade's backup; prune the rest<br/>and every incomplete one"]
+    Q --> M["manifest: size and sha256 of each file; flush<br/>them to disk; complete"]
+    M --> P["retention: keep the newest backup.keep complete backups<br/>and the last upgrade's backup; prune the rest<br/>and every incomplete one (only folders<br/>named exactly like a backup)"]
     F & D & T & Q -->|"a failure"| INC(["exit 1: the backup stays incomplete;<br/>the next good backup prunes it"])
 ```
 
@@ -1237,7 +1243,7 @@ flowchart TD
     NODE & NPM -->|"a failure, package unchanged"| SAME2(["n8n unchanged; the backup stays; n8n started again"])
     NPM & CFG & RUN -->|"a failure after the package changed"| TELL(["what changed, and: run sudo n8c ctl rollback"])
     TELL --> RB["rollback [BACKUP]: by default the backup<br/>recorded in the state file"]
-    RB --> R1["n8n: stop; npm install the backup's n8n version<br/>and write it into the config, when they differ"]
+    RB --> R1["n8n: stop and keep from starting; npm install the backup's n8n version<br/>and write it into the config, when they differ"]
     R1 --> R2["the restore actions: database, /etc/n8n,<br/>/var/lib/n8n, qdrant, the role's password"]
     R2 --> R3["n8n: start and wait"]
     R3 --> RBOK(["rollback complete; kept lines; status report"])
@@ -1245,6 +1251,11 @@ flowchart TD
 
 - `upgrade`, `restore` and `rollback` hold a `RunGuard` from before the lock to the end: SIGHUP is
   ignored, and SIGINT or SIGTERM stops the run before the next action, with the report of a failure.
+- `restore` and `rollback` keep n8n from starting from its stop until right before its start: a marker
+  in `/var/lib/n8nctl/pending/` and a drop-in of `n8n.service` that asserts its absence. A run that
+  ends well or changed nothing removes both. After a run that was cut off or failed half-way the marker
+  stays: `mutating` then runs no command, dry runs included, and prints how to put the host back.
+  `status` fails with `unfinished restore`.
 - An n8n still migrating when the wait ends is reported as such, and the state stays `running`.
 
-**Source:** `src/ctl/main.ts` (`parseCommandLine`, `run`, `mutating`, `locked`, `runCtl`), `src/server.ts`, `src/cli.ts` (`runCli`), `src/ctl/commands/install.ts` (`installSteps`, `preflight`, `runInstall`), `src/ctl/commands/backup.ts` (`backupPreflight`, `backupActions`, `runBackup`), `src/ctl/commands/upgrade.ts` (`upgradePreflight`, `runUpgrade`), `src/ctl/commands/rollback.ts` (`rollbackPreflight`, `runRollback`), `src/ctl/commands/restore.ts` (`restoreDataActions`, `runRestore`), `src/ctl/core/step.ts` (`runSteps`), `src/ctl/core/action.ts` (`runActions`), `src/ctl/core/interrupt.ts` (`RunGuard`), `src/ctl/core/lock.ts` (`acquireLock`), `src/ctl/core/state.ts`, `src/ctl/core/runner.ts`, `src/ctl/core/real-runner.ts`, `src/ctl/core/fake-runner.ts`, `src/ctl/core/logging-runner.ts`, `src/ctl/modules/*.ts` (`*InstallSteps`), `src/ctl/modules/backup.ts` (`pruneList`).
+**Source:** `src/ctl/main.ts` (`parseCommandLine`, `run`, `mutating`, `locked`, `runCtl`), `src/server.ts`, `src/cli.ts` (`runCli`), `src/ctl/commands/install.ts` (`installSteps`, `preflight`, `runInstall`), `src/ctl/commands/backup.ts` (`backupPreflight`, `backupActions`, `runBackup`), `src/ctl/commands/upgrade.ts` (`upgradePreflight`, `runUpgrade`), `src/ctl/commands/rollback.ts` (`rollbackPreflight`, `runRollback`), `src/ctl/commands/restore.ts` (`restoreDataActions`, `runRestore`), `src/ctl/core/step.ts` (`runSteps`), `src/ctl/core/action.ts` (`runActions`), `src/ctl/core/interrupt.ts` (`RunGuard`), `src/ctl/core/lock.ts` (`acquireLock`), `src/ctl/core/unfinished.ts`, `src/ctl/core/state.ts`, `src/ctl/core/runner.ts`, `src/ctl/core/real-runner.ts`, `src/ctl/core/fake-runner.ts`, `src/ctl/core/logging-runner.ts`, `src/ctl/modules/*.ts` (`*InstallSteps`), `src/ctl/modules/backup.ts` (`pruneList`).

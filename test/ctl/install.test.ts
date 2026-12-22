@@ -2,9 +2,11 @@ import { test } from "node:test";
 import { assert, assertEquals } from "./helpers/assert.ts";
 import { installSteps, preflight, runInstall } from "../../src/ctl/commands/install.ts";
 import { MemoryLogger } from "../../src/ctl/core/log.ts";
+import { N8N_ENV_PATH } from "../../src/ctl/core/db-password.ts";
 import { OPERATOR_SECRETS_PATH } from "../../src/ctl/core/secrets.ts";
 import { STATE_PATH } from "../../src/ctl/core/state.ts";
 import type { Step } from "../../src/ctl/core/step.ts";
+import { N8N_KEY_PATH } from "../../src/ctl/modules/n8n.ts";
 import { npmVersionUrl } from "../../src/ctl/modules/system.ts";
 import {
   ctxFor,
@@ -71,6 +73,57 @@ test("preflight needs the SMTP password when smtp is set, and says how to add it
   const noSmtp = ctxFor(r);
   delete noSmtp.cfg.n8n.smtp;
   assertEquals(await preflight(noSmtp), []);
+});
+
+/** The keys systemd hands on changed (seen on systemd 249 and 255), and what is said about each. */
+const CHANGED_KEYS: [string, string][] = [
+  ["ab\\cd", "a backslash"],
+  ["'abcd'", "a quote at its start"],
+  ['"abcd', "a quote at its start"],
+  ["ab\ncd", "a line break"],
+  ["ab\rcd", "a line break"],
+  ["'ab\\cd\nef", "a backslash, a quote at its start and a line break"],
+];
+
+test("preflight refuses an encryption key that systemd would change, before n8n is installed", async () => {
+  for (const [key, what] of CHANGED_KEYS) {
+    const r = freshHost();
+    r.files.set(N8N_KEY_PATH, `${key}\n`);
+    // An env file with the database password only, or with another key, is not one n8n runs with.
+    if (key === "ab\\cd") r.files.set(N8N_ENV_PATH, "DB_POSTGRESDB_PASSWORD=x\n");
+    if (key === "ab\ncd") r.files.set(N8N_ENV_PATH, "N8N_ENCRYPTION_KEY=ab\nDB_TYPE=postgresdb\n");
+    const problems = await preflight(ctxFor(r));
+    assertEquals(problems, [
+      `${N8N_KEY_PATH} holds ${what}, which systemd would change on the way to n8n: n8n would run ` +
+      "with another key and could not read the credentials saved with this one. Delete the file, so " +
+      "that install makes a new key, and move the credentials with n8n's own export and import " +
+      "(docs/ctl/discover.md, section 4)",
+    ]);
+    assert(!problems[0].includes(key.slice(0, 4)));
+  }
+});
+
+test("preflight takes a hex or base64 key, quotes and other characters inside a key", async () => {
+  for (const key of ["0f".repeat(32), "aB3+/x9=", "ab'c\"d#$`; e\"", "#ab"]) {
+    const r = freshHost();
+    r.files.set(N8N_KEY_PATH, `${key}\n`);
+    assertEquals(await preflight(ctxFor(r)), [], key);
+  }
+});
+
+test("install warns about such a key that n8n already runs with, and leaves it", async () => {
+  const r = freshHost();
+  r.files.set(N8N_KEY_PATH, "ab\\cd\n");
+  r.files.set(N8N_ENV_PATH, "NODE_ENV=production\nN8N_ENCRYPTION_KEY=ab\\cd\n\nDB_TYPE=postgresdb\n");
+  const log = new MemoryLogger();
+  assertEquals(await runInstall(ctxFor(r, log), { dryRun: true, steps: [] }), 0);
+  assertEquals(log.lines.slice(0, 2), [
+    "preflight passed",
+    `WARN ${N8N_KEY_PATH} holds a backslash, which systemd changes on the way to n8n: n8n runs with ` +
+    "another key than the file holds and cannot read credentials saved with the file's. Install " +
+    "leaves both as they are, because n8n does not start with another key than its first; the key it " +
+    "uses is encryptionKey in /var/lib/n8n/.n8n/config",
+  ]);
 });
 
 test("preflight refuses a readable or broken secrets file without showing it", async () => {

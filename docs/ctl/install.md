@@ -427,6 +427,20 @@ Postgres must listen on 127.0.0.1 only, in both setups.
 failure, or after a change of the config, repairs only what differs. Run `install --dry-run` first
 to see what that is.
 
+It also repairs these:
+
+- A missing `/etc/n8n/encryption-key` is put back from `/etc/n8n/n8n.env` (step `n8n encryption key`,
+  `put /etc/n8n/encryption-key back from /etc/n8n/n8n.env`). No new key is made while n8n's env file
+  holds one.
+- A missing `/etc/qdrant/api-key` is put back from `/etc/qdrant/qdrant.env` (step `qdrant API key`),
+  so qdrant's clients keep working.
+- A unit file of n8n, qdrant or the backup timer that systemd has not read, for example after a run
+  that died right after writing it: the step says `systemd has not read the current <file>` and runs
+  `daemon-reload`. A restart that the earlier run still owed is done too.
+
+After a `restore` or `rollback` that was cut off or failed half-way, `install` changes nothing and
+prints what to do, also as a dry run ([backup-restore.md](backup-restore.md), section 4).
+
 ## 7. qdrant Web UI (optional)
 
 The qdrant release tarball has no Web UI. Without it, qdrant logs `Static content folder for Web
@@ -486,8 +500,9 @@ you want them gone.
 
 ## 8. If something fails
 
-Exit codes: 0 success. 1 a check or step failed, preflight refused, the question was declined, or
-the lock is held. 2 usage, config or unexpected error (one line, no stack trace).
+Exit codes: 0 success. 1 a check or step failed, preflight refused, the question was declined,
+the lock is held, or a restore or rollback is unfinished. 2 usage, config or unexpected error (one
+line, no stack trace).
 
 Preflight refusals print `ERROR preflight: <problem>`, then `ERROR install stopped before changing
 anything`. Exit 1, nothing changed. Fix every problem listed, then run again.
@@ -506,11 +521,24 @@ anything`. Exit 1, nothing changed. Fix every problem listed, then run again.
 | `n8n <version> is not in the npm registry` | With a Node.js installed, preflight asks the registry which Node.js the n8n version needs |
 | `/etc/nginx/sites-enabled/n8n exists and is not n8c's link ...` | Setup B: a foreign nginx site |
 | `<dir> exists, is ... and was not created by n8c ...` | The backup folder exists with another owner or mode |
+| `/etc/n8n/encryption-key holds a backslash, which systemd would change ...` | A key you put there would reach n8n changed; a quote at its start and a line break count too. [discover.md](discover.md), section 4, step 1 |
 | `cannot check ports in use: ...` | `ss` is missing or failed |
 | `cannot check what n8c installed: ...` | The state file `/var/lib/n8nctl/state.json` cannot be read |
 
+On a host where n8n already runs with such a key, `install` does not refuse. It prints
+`WARN /etc/n8n/encryption-key holds ..., which systemd changes on the way to n8n: ...` after
+`preflight passed`, on each run, and leaves the key and `n8n.env` as they are. n8n uses another key
+than the file holds, the one in `/var/lib/n8n/.n8n/config`.
+
+`ERROR the restore of <name>, started at <time>, has not finished; ...` (or `the rollback to <name>`),
+then `ERROR install stopped before changing anything`: do what the lines in between say
+([backup-restore.md](backup-restore.md), section 4).
+
 A failed step prints `ERROR install failed at step "<step>": <detail>`, exit 1. Earlier steps stay
-installed. Fix the cause and run the same command again: steps already done are skipped.
+installed. Fix the cause and run the same command again: steps already done are skipped. A step
+`qdrant folders` that ends with `is a symbolic link, so its mode and owner were left alone` means
+that `/var/lib/qdrant/storage` or `snapshots` is a link whose target has another owner or mode: set
+them on the target (`qdrant:qdrant`, 750).
 
 The run log is `/var/log/n8nctl/<time>-install.log`, readable by root only. It holds the console
 lines plus every command run and its exit code. It holds no secrets.

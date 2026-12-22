@@ -312,6 +312,28 @@ test("folders: created with owners and modes; wrong mode is needed again", async
   assert(res.state === "needed" && res.reason.includes("/var/lib/qdrant/storage"));
 });
 
+test("folders: a link in qdrant's own folder is not followed, and a right one is left alone", async () => {
+  const r = new QdrantHost();
+  const made: [string, boolean | undefined][] = [];
+  const mkdir = r.mkdir.bind(r);
+  r.mkdir = (path, opts) => {
+    made.push([path, opts?.noFollow]);
+    return mkdir(path, opts);
+  };
+  const s = step(stepsFor(r), "qdrant folders");
+  await s.apply();
+  assertEquals(made, [
+    ["/etc/qdrant", undefined],
+    ["/var/lib/qdrant", undefined],
+    ["/var/lib/qdrant/storage", true],
+    ["/var/lib/qdrant/snapshots", true],
+  ]);
+  made.length = 0;
+  r.dirs.set("/var/lib/qdrant/snapshots", { mode: 0o755, owner: "root:root" });
+  await s.apply();
+  assertEquals(made, [["/var/lib/qdrant/snapshots", true]]);
+});
+
 test("API key: generated once, root:qdrant 640, never overwritten", async () => {
   const r = new QdrantHost();
   r.dirs.set("/etc/qdrant", { mode: 0o750, owner: "root:qdrant" });
@@ -338,6 +360,35 @@ test("API key: an existing key is kept; only its owner and mode are fixed", asyn
     `chown root:qdrant ${QDRANT_KEY_PATH}`,
     `chmod 640 ${QDRANT_KEY_PATH}`,
   ]);
+});
+
+test("API key: a lost key file comes back from the env file, never as a new key", async () => {
+  const r = await installedHost();
+  const key = r.files.get(QDRANT_KEY_PATH)!;
+  const env = r.files.get(QDRANT_ENV_PATH);
+  const starts = r.starts;
+  await r.remove(QDRANT_KEY_PATH);
+  const s = step(stepsFor(r), "qdrant API key");
+  assertEquals(await s.check(), {
+    state: "needed",
+    reason: `put ${QDRANT_KEY_PATH} back from ${QDRANT_ENV_PATH}`,
+  });
+  const log = new MemoryLogger();
+  await runSteps(stepsFor(r), { dryRun: false, log });
+  assertEquals(r.files.get(QDRANT_KEY_PATH), key);
+  assertEquals(r.fileOptions.get(QDRANT_KEY_PATH), { mode: 0o640, owner: "root:qdrant" });
+  assertEquals(r.files.get(QDRANT_ENV_PATH), env);
+  assertEquals(r.starts, starts, "qdrant keeps running");
+  assert(!log.lines.join("\n").includes(key.trim()));
+});
+
+test("API key: an env file without a key gives no key back", async () => {
+  for (const env of ["# no key here\n", "QDRANT__SERVICE__API_KEY=\n", "QDRANT__SERVICE__API_KEY= \n"]) {
+    const r = new QdrantHost();
+    r.files.set(QDRANT_ENV_PATH, env);
+    await step(stepsFor(r), "qdrant API key").apply();
+    assert(/^[0-9a-f]{64}\n$/.test(r.files.get(QDRANT_KEY_PATH)!), JSON.stringify(env));
+  }
 });
 
 test("env file: needs the key; written root 600 with the key; rewritten when the key differs", async () => {
@@ -382,6 +433,26 @@ test("unit: written via writeUnit with daemon-reload", async () => {
   await s.apply();
   assertEquals(r.files.get(UNIT_PATH), qdrantUnit());
   assertEquals(lines(r), ["systemctl daemon-reload"]);
+  assertEquals(await s.check(), { state: "done" });
+});
+
+test("unit: a current file systemd has not read yet is loaded", async () => {
+  const r = await installedHost();
+  const run = r.run.bind(r);
+  let stale = true;
+  r.run = async (cmd, args, opts) => {
+    const res = await run(cmd, args, opts);
+    if (args[0] === "daemon-reload") stale = false;
+    return args[2] === "--property=NeedDaemonReload"
+      ? { ...res, stdout: `NeedDaemonReload=${stale ? "yes" : "no"}\n` }
+      : res;
+  };
+  const s = step(stepsFor(r), "qdrant unit");
+  assertEquals(await s.check(), {
+    state: "needed",
+    reason: `systemd has not read the current ${UNIT_PATH}`,
+  });
+  await s.apply();
   assertEquals(await s.check(), { state: "done" });
 });
 
@@ -525,8 +596,9 @@ test("the API key appears in no command line, env value, log line or file-log li
     });
   await run();
   const keys = [(fake.files.get(QDRANT_KEY_PATH) ?? "").trim()];
-  // A lost key file: a new key is made, the env file rewritten, qdrant restarted and probed.
+  // Both files that hold the key lost: a new key is made, qdrant restarted and probed.
   fake.files.delete(QDRANT_KEY_PATH);
+  fake.files.delete(QDRANT_ENV_PATH);
   await run();
   keys.push((fake.files.get(QDRANT_KEY_PATH) ?? "").trim());
   assert(lines(fake).includes("systemctl restart qdrant"));

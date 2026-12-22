@@ -17,6 +17,7 @@ import { RealRunner } from "./core/real-runner.ts";
 import type { Runner } from "./core/runner.ts";
 import { openState } from "./core/state.ts";
 import type { Step } from "./core/step.ts";
+import { unfinishedLines } from "./core/unfinished.ts";
 import { EXACT_VERSION } from "./core/version.ts";
 import { PermissionDeniedError } from "./core/errors.ts";
 
@@ -486,14 +487,15 @@ function absolute(path: string): string {
  * The flow every command that changes the host shares. A dry run takes no lock and writes no
  * log. A real run takes the lock; with `ask` and without `--yes` it shows the dry run as the
  * plan and asks once (no terminal: exit 2); then it opens the run log and runs. A real run of a
- * GUARDED command also holds a signal guard from the lock to the end.
+ * GUARDED command also holds a signal guard from the lock to the end. Over an unfinished restore
+ * or rollback (`src/ctl/core/unfinished.ts`) no command runs, a dry run included: it says what to do.
  */
 async function mutating(
   command: string,
   cfg: Config,
   opts: { dryRun: boolean; yes: boolean; ask: boolean; configPath: string },
   deps: Deps,
-  run: (ctx: InstallContext, dryRun: boolean, watch?: ActionWatch) => Promise<number>,
+  runCommand: (ctx: InstallContext, dryRun: boolean, watch?: ActionWatch) => Promise<number>,
 ): Promise<number> {
   const { runner, out, now } = deps;
   const context = (r: Runner, log: Logger): InstallContext => ({
@@ -505,6 +507,13 @@ async function mutating(
     configPath: opts.configPath,
   });
   const screen = new ConsoleLogger(out);
+  const run: typeof runCommand = async (ctx, dryRun, watch) => {
+    const unfinished = await unfinishedLines(ctx.runner);
+    if (unfinished === null) return await runCommand(ctx, dryRun, watch);
+    for (const line of unfinished) ctx.log.error(line);
+    ctx.log.error(`${command} stopped before changing anything`);
+    return 1;
+  };
 
   if (opts.dryRun) return await run(context(runner, screen), true);
 

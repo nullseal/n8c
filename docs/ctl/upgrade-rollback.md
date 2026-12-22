@@ -78,6 +78,9 @@ It refuses, with one `ERROR preflight:` line each and before it changes anything
   database role, or there is not enough disk.
 - The `version:` line of the config cannot be edited (section 7).
 
+It also stops, before these checks, after a `restore` or `rollback` that was cut off or failed
+half-way, and prints what to do ([backup-restore.md](backup-restore.md), section 4).
+
 Then run it. Without `--yes` it shows the plan and asks `Proceed? [y/N]`.
 
 ```bash
@@ -145,7 +148,7 @@ lacks. It never changes Node.js.
 
 What it does, in order:
 
-1. `n8n: stop`.
+1. `n8n: stop`. From here to step 5 n8n cannot start, also after a reboot.
 2. `n8n: npm install -g n8n@<version>`: only when the installed version differs. It runs before any
    data is touched, because it is the step that needs the network.
 3. `config: n8n.version <version> in /etc/n8nctl/config.yaml`: only when it differs.
@@ -159,6 +162,10 @@ hold a full second copy. Then run `sudo n8c ctl install --dry-run`; it should sh
 A failed rollback prints what a failed restore prints: either
 `nothing was changed; n8n was started again`, or the steps that finished and the commands that put
 them back, in order. The line for the config is a comment that says which value to put back.
+
+A rollback that failed after a change, or that a reboot or `kill -9` cut off, keeps n8n from starting
+until the host is put back, and `n8c ctl` refuses other runs meanwhile and prints the commands to run:
+see the end of section 4 of [backup-restore.md](backup-restore.md).
 
 ## 4. The rollback point and retention
 
@@ -190,7 +197,8 @@ exit 1: `ERROR SIGINT: stopped before changing anything` (`SIGTERM` for `kill`).
 During the steps it prints `ERROR stopping after "<step>" finishes; the host is left consistent`,
 lets that step finish, and stops before the next one. The report is that of a failure at the next step
 (section 7), with the reason `stopped by SIGINT before this action`. A second Ctrl-C repeats the
-line; it does not cut the step short.
+line; it does not cut the step short. A `restore` or `rollback` stopped after it changed data keeps
+n8n from starting until you have run the printed commands.
 
 ## 7. If something fails
 
@@ -214,6 +222,8 @@ Keep the output and the log `/var/log/n8nctl/<time>-<command>.log` of any failed
 | `ERROR preflight: no upgrade is recorded on this host; name the backup to go back to …` | Name a backup: `sudo n8c ctl rollback <name>` |
 | `ERROR preflight: <name> is of n8n X, newer than the installed Y; to move to a newer n8n, run \`n8c ctl upgrade X\`` | `rollback` only goes back |
 | `ERROR rollback failed at "<step>": …` | As a failed restore: run the printed commands in order |
+| `ERROR the rollback to <name>, started at <time>, has not finished; …` (or `the restore of <name>`) | A rollback or restore was cut off or failed, and the host was not put back. Do what the lines below it say |
+| `ERROR preflight: the database <name> is missing, …` | `rollback` needs a live database to put aside. See section 8 of [backup-restore.md](backup-restore.md), then run `rollback` again |
 
 After an upgrade that ended in `still migrating`, the state file says the upgrade is `running`
 until the next one; `rollback` without a name still takes its backup.

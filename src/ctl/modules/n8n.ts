@@ -12,9 +12,18 @@ import {
   OPERATOR_SECRETS_PATH,
   readOperatorSecrets,
   readSecret,
+  secretInEnvFile,
 } from "../core/secrets.ts";
 import type { Step } from "../core/step.ts";
-import { enableAndStart, restart, UNIT_DIR, waitReady, writeUnit } from "../core/systemd.ts";
+import {
+  enableAndStart,
+  needsReload,
+  notLoaded,
+  restart,
+  UNIT_DIR,
+  waitReady,
+  writeUnit,
+} from "../core/systemd.ts";
 import { n8nEnv, n8nUnit } from "../templates/n8n.ts";
 import { parseProperties, serviceCheck, versionCheck } from "./system.ts";
 import { NotFoundError } from "../core/errors.ts";
@@ -138,7 +147,9 @@ const NOT_FOUND = 127;
  */
 async function npmReady(runner: Runner): Promise<boolean> {
   const args = ["prefix", "-g"];
-  const res = await runner.run("npm", args, { env: NPM_ENV });
+  // Checks and dry runs ask this too: without it npm writes a log file in root's home each time.
+  const env = { ...NPM_ENV, npm_config_logs_max: "0" };
+  const res = await runner.run("npm", args, { env });
   if (res.code === NOT_FOUND) return false;
   if (res.code !== 0) throw new Error(failure("npm", args, res));
   const prefix = res.stdout.trim().replace(/\/+$/, "");
@@ -395,19 +406,81 @@ export function n8nPackageAction(
   };
 }
 
+/**
+ * The encryption key in the env file, as `n8nEnv` wrote it, or null. When the key file is gone
+ * this is the key n8n's credentials are encrypted with; a new one could not read them.
+ */
+function keyInEnvFile(runner: Runner): Promise<string | null> {
+  return secretInEnvFile(runner, N8N_ENV_PATH, "N8N_ENCRYPTION_KEY");
+}
+
+/**
+ * What systemd changes in `key` when it reads it from its unquoted line in the env file (seen on 249
+ * and 255): it drops backslashes and a quote at the start, and a line break ends the value. Every
+ * other character arrives as written.
+ */
+function changedBySystemd(key: string): string[] {
+  return [
+    ...(key.includes("\\") ? ["a backslash"] : []),
+    ...(/^['"]/.test(key) ? ["a quote at its start"] : []),
+    ...(/[\r\n]/.test(key) ? ["a line break"] : []),
+  ];
+}
+
+/**
+ * Whether the encryption key file holds a key that would reach n8n changed. `problem`: n8n does not
+ * run with it yet, so install must stop. `warning`: the env file has it already; n8n keeps the key it
+ * first got in its own config and refuses another, so nothing may be changed. Null when all is well.
+ * Neither text shows the key.
+ */
+export async function encryptionKeyTrouble(
+  runner: Runner,
+): Promise<{ problem: string } | { warning: string } | null> {
+  if (!(await runner.exists(N8N_KEY_PATH))) return null;
+  const key = (await runner.readFile(N8N_KEY_PATH)).trim();
+  const found = changedBySystemd(key);
+  if (found.length === 0) return null;
+  const what = [found.slice(0, -1).join(", "), found.at(-1)].filter((w) => w).join(" and ");
+  const env = await runner.exists(N8N_ENV_PATH) ? await runner.readFile(N8N_ENV_PATH) : "";
+  if (env.includes(`\nN8N_ENCRYPTION_KEY=${key}\n`)) {
+    return {
+      warning: `${N8N_KEY_PATH} holds ${what}, which systemd changes on the way to n8n: n8n runs ` +
+        "with another key than the file holds and cannot read credentials saved with the file's. " +
+        "Install leaves both as they are, because n8n does not start with another key than its " +
+        `first; the key it uses is encryptionKey in ${N8N_HOME}/.n8n/config`,
+    };
+  }
+  return {
+    problem: `${N8N_KEY_PATH} holds ${what}, which systemd would change on the way to n8n: n8n ` +
+      "would run with another key and could not read the credentials saved with this one. Delete " +
+      "the file, so that install makes a new key, and move the credentials with n8n's own export " +
+      "and import (docs/ctl/discover.md, section 4)",
+  };
+}
+
 function keyStep(ctx: InstallContext): Step {
   const { runner } = ctx;
   return {
     name: "n8n encryption key",
     async check() {
       const st = await runner.stat(N8N_KEY_PATH);
-      if (st === null) return { state: "needed", reason: `generate ${N8N_KEY_PATH}` };
+      if (st === null) {
+        const reason = await keyInEnvFile(runner) === null
+          ? `generate ${N8N_KEY_PATH}`
+          : `put ${N8N_KEY_PATH} back from ${N8N_ENV_PATH}`;
+        return { state: "needed", reason };
+      }
       if (!sameOwnerMode(st, 0o600, "root", "root", false)) {
         return { state: "needed", reason: `set ${N8N_KEY_PATH} to root:root 600` };
       }
       return { state: "done" };
     },
     async apply() {
+      const lost = await runner.exists(N8N_KEY_PATH) ? null : await keyInEnvFile(runner);
+      if (lost !== null) {
+        await runner.writeFile(N8N_KEY_PATH, `${lost}\n`, SECRET_FILE);
+        return;
+      }
       const how = await ensureSecretFile(runner, N8N_KEY_PATH, SECRET_FILE);
       if (how === "kept") {
         // Never rewrite an existing key; only fix its owner and mode.
@@ -478,6 +551,7 @@ function unitStep(ctx: InstallContext): Step {
       if (current !== n8nUnit(cfg, N8N_BIN)) {
         return { state: "needed", reason: `write ${path}` };
       }
+      if (await needsReload(runner, UNIT)) return { state: "needed", reason: notLoaded(UNIT) };
       return { state: "done" };
     },
     async apply() {

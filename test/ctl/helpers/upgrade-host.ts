@@ -114,9 +114,10 @@ export class UpgradeHost extends FakeRunner {
           "LISTEN 0 128 0.0.0.0:22 0.0.0.0:*",
         ].join("\n"),
       })
-      .on(/^(systemctl|systemd-run|cp|chmod|chown|tar|mv|pg_dump|pg_restore|sh|apt-get) /)
+      .on(/^(systemctl|systemd-run|cp|chmod|chown|tar|mv|pg_dump|pg_restore|sh|apt-get|sync|rmdir) /)
       .on(/^psql /)
       .on(/^psql .*pg_database_size/, { stdout: "8000000\n" })
+      .on(/^psql .*SELECT 1 FROM pg_database WHERE datname = /, { stdout: "1\n" })
       .on(/^psql .*SHOW server_version/, { stdout: "16.4\n" })
       .on(/^du -sk /, { stdout: "1000\tx\n" })
       .on(/^df -Pk /, { stdout: DF(20_000_000) })

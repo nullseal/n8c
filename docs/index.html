@@ -247,7 +247,7 @@
       <div class="card">
         <div class="ic">⚡</div>
         <h3>Lightweight, no server needed</h3>
-        <p>Install in seconds — dependency-light (just <code>commander</code>). History goes into a single <b>SQLite</b> file by default (built-in <code>node:sqlite</code>, zero setup); switch to <b>MongoDB</b> when a team needs to share it.</p>
+        <p>Install in seconds — dependency-light (<code>commander</code> is all the workflow commands need). History goes into a single <b>SQLite</b> file by default (built-in <code>node:sqlite</code>, zero setup); switch to <b>MongoDB</b> when a team needs to share it.</p>
       </div>
     </div>
   </div>
@@ -476,8 +476,14 @@ n8c.overlay.&lt;env&gt;.ts    # optional: what differs in one environment</code>
         <tr><td class="c">n8c db export</td><td class="d">Dump all n8c collections to a backup file (MongoDB only).</td></tr>
         <tr><td class="c">n8c db import</td><td class="d">Recreate + re-import collections from a backup file (MongoDB only).</td></tr>
         <tr><td class="c">n8c mcp</td><td class="d">Start an MCP (stdio) server exposing the loop as agent tools.</td></tr>
+        <tr><td class="c">n8c ctl &lt;command&gt;</td><td class="d">Install and operate the n8n server itself, as root on that host: <code>install</code>, <code>status</code>, <code>backup</code>, <code>restore</code>, <code>upgrade</code>, <code>rollback</code>, <code>discover</code>.</td></tr>
       </table>
       </div>
+    </div>
+
+    <div class="callout" style="border-left-color: var(--blue)">
+      <span class="ci">🖥️</span>
+      <p><b>The server too (new in 0.8.0).</b> <code>n8c ctl</code> sets up one Ubuntu 22.04 or 24.04 host with n8n, Postgres, qdrant, optionally nginx, and nightly backups, then backs it up, restores, upgrades and rolls it back. It runs from a server binary that you build from the source (<code>npm run build:server</code>) and never takes over software it did not install. <a href="https://github.com/nullseal/n8c/blob/main/docs/ctl/README.md" target="_blank" rel="noopener">The <code>n8c ctl</code> guide</a>.</p>
     </div>
 
     <div class="callout" style="border-left-color: var(--green)">

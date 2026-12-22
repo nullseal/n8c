@@ -176,8 +176,8 @@ x "$main" sh -c "
     grep -q \"\$sum\" manifest.json || { echo \"\$f: sha256 not in the manifest\"; exit 1; }
   done
   pg_restore -l db.dump | grep -q 'TABLE DATA public e2e_marker'
-  tar -tzf etc-n8n.tar.gz | grep -qx 'etc/n8n/encryption-key'
-  tar -tzf var-lib-n8n.tar.gz | grep -qx 'var/lib/n8n/e2e-marker'
+  tar -tzf etc-n8n.tar.gz | grep -qx 'etc/n8n/./encryption-key'
+  tar -tzf var-lib-n8n.tar.gz | grep -qx 'var/lib/n8n/./e2e-marker'
   tar -tf qdrant.snapshot | grep -q '^e2e-'
 " || fail "the backup folder is not as it should be"
 left="$(x "$main" find /var/lib/qdrant/snapshots -type f)"

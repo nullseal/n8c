@@ -17,6 +17,8 @@ it is root:root 600.
 | `qdrant.snapshot` | Every qdrant collection and alias: a full snapshot through the qdrant API, checked against qdrant's sha256 |
 | `manifest.json` | Versions, size and sha256 of each file, `complete` or `incomplete` |
 
+The two archives hold the folders' contents, also when a folder is a symbolic link to another disk.
+
 A backup does **not** hold `/etc/qdrant` (the qdrant API key) or `/etc/n8nctl` (the config and the
 SMTP password). Keep a copy of `/etc/n8nctl/config.yaml` and `/etc/n8nctl/secrets.yaml` yourself.
 
@@ -30,8 +32,9 @@ How a backup runs:
 - It checks free disk first: the size of the database, of `/etc/n8n`, `/var/lib/n8n` and qdrant's
   storage, plus 256 MB. When there is not enough, it stops before writing anything and says how
   much it needs. It never deletes an old backup to make room.
-- `manifest.json` is written first as `incomplete` and rewritten as `complete` at the very end. A
-  run that fails or dies leaves an incomplete backup.
+- `manifest.json` is written first as `incomplete` and rewritten as `complete` at the very end, once
+  the backup's files are flushed to the disk (`sync`). Old backups are deleted only after that. A run
+  that fails or dies, also in a power cut, leaves an incomplete backup.
 - If a file in `/var/lib/n8n` changed while it was archived (n8n writes its event log all the
   time), the backup is still complete, and the output and the manifest have a `WARN` line.
 - Each run is logged in `/var/log/n8nctl/<time>-backup.log`.
@@ -79,7 +82,9 @@ incomplete, or when it is older than 48 hours.
 After a complete backup, `backup` keeps the newest `backup.keep` complete backups. It deletes the
 older ones and every incomplete one (a folder named like a backup whose manifest is missing or
 unreadable counts as incomplete), each with a `pruned <name> (...)` line. It never deletes the
-backup it just wrote, and never anything in the folder whose name is not a backup's.
+backup it just wrote, and never anything in the folder whose name is not exactly a backup's
+(`<time>_<n8n version>`, or `<time>_unknown` when the version could not be read). A copy you name `<backup>-copy` is neither counted nor deleted, and
+`status` and `restore` do not take it for a backup either.
 
 The backup of the last `upgrade` is the rollback point ([upgrade-rollback.md](upgrade-rollback.md)).
 It stays even beyond `backup.keep`, until the next upgrade names another, with the line
@@ -125,7 +130,8 @@ sudo n8c ctl restore <name>
 
 What it does, in order:
 
-1. Stops n8n.
+1. Stops n8n, and keeps it from starting until step 6, also after a reboot ("If the run is cut
+   off" below).
 2. Renames the database `<database>` to `<database>_pre_restore_<time>` and restores `db.dump`
    into a new `<database>`. If that fails, it drops the new database, renames the old one back,
    starts n8n and says `nothing was changed; n8n was started again`.
@@ -133,17 +139,20 @@ What it does, in order:
 4. Stops qdrant, renames `/var/lib/qdrant/storage` to `storage.pre-restore-<time>`, loads the
    snapshot into an empty storage, and starts qdrant.
 5. Sets the n8n database role's password to the one in the restored `/etc/n8n/n8n.env`.
-6. Starts n8n, waits until it is ready (up to 15 minutes: an older backup means migrations), prints
-   `restore complete from <name>` and the `kept` lines below, and then the status report.
+6. Lets n8n start again, starts it and waits until it is ready (up to 15 minutes: an older backup
+   means migrations). Then it prints `restore complete from <name>`, the `kept` lines below and the
+   status report.
 
 `--db-only` does steps 1, 2 and 6 only: `/etc/n8n`, `/var/lib/n8n` and qdrant stay as they are.
+So the encryption key stays too: with a backup from a server that had another key (section 5), n8n
+cannot decrypt the credentials in the restored database. Restore such a backup without `--db-only`.
 
 It refuses, before it changes anything, a backup that is incomplete, has a file whose size or
 sha256 differs from the manifest, holds another database than `postgres.database`, or was made by a
 newer n8n (or, without `--db-only`, a newer qdrant) than the installed one. It also refuses when a
-file is missing, `/etc/n8n/n8n.env` holds no database password, Postgres is down, or there is not
-enough free disk. A backup of an older n8n
-is allowed, with a `NOTE`: n8n migrates the database when it starts.
+file is missing, `/etc/n8n/n8n.env` holds no database password, Postgres is down, the live database is
+missing (section 8), or there is not enough free disk. A backup of an older n8n is allowed,
+with a `NOTE`: n8n migrates the database when it starts.
 
 Nothing is deleted. At the end it prints one `kept` line for each thing it renamed aside, with the
 command that removes it. Check n8n first (log in, open a workflow, run a credential test), then
@@ -157,8 +166,42 @@ kept  /etc/n8n.pre-restore-<time>: remove with: rm -rf /etc/n8n.pre-restore-<tim
 The next restore's preflight lists, as `NOTE` lines, what earlier restores kept aside.
 
 If a restore fails after it changed something, it prints `ERROR restore failed at "<step>"`, the
-steps that finished, and the exact commands, in order, that put the host back as it was. Run them
-as root. The log `/var/log/n8nctl/<time>-restore.log` has every line.
+steps that finished, and the exact commands, in order, that put the host back as it was. A step
+marked `(part of it)` failed and could not undo itself; n8n then stays stopped. Run the commands as
+root, one line at a time, and stop at a line that prints an error. A line that deletes or renames your
+data acts only while the kept copy is there, so running the lines a second time does no harm. A line
+that starts with `#` is for you to do by hand.
+The log `/var/log/n8nctl/<time>-restore.log` has every line.
+
+Until the commands have put the host back, n8n does not start, also after a reboot, and `n8c ctl`
+refuses every run that would change the host. The last two commands let n8n start again
+(`rm -f /var/lib/n8nctl/pending/restore ...`) and start it. Only a restore that failed at its last
+step, the start of n8n and the wait for it, has let n8n start already: its data is all in place then,
+and `n8c ctl` runs as usual.
+
+**If the run is cut off** (a reboot, a power cut, `kill -9`), nothing is reported at that moment. The
+run has left two files: `/var/lib/n8nctl/pending/restore`, its record, and the drop-in
+`/etc/systemd/system/n8n.service.d/n8nctl-restore.conf`, with which systemd refuses to start n8n while
+the record is there:
+
+```text
+Assertion failed on job for n8n.service.
+```
+
+So n8n never starts on a database that is still empty, where it would show its owner setup page. Ask
+what to do; this changes nothing:
+
+```bash
+sudo n8c ctl install --dry-run
+```
+
+It exits 1 and prints `ERROR the restore of <name>, started at <time>, has not finished; ...`, what the
+run kept (the database `<database>_pre_restore_<time>` and the `.pre-restore-<time>` folders), a
+`pgrep` command that shows whether a program of the run, such as `pg_restore`, still runs, and the
+commands that put the host back. Wait until that `pgrep` prints nothing, then run the commands as
+above. They are right whichever step the run was cut off in. Then restore again. `install`, `backup`
+(also the nightly one), `restore`, `upgrade` and `rollback` say the same and stop, and `status` fails
+with `unfinished restore`.
 
 After a restore, run `sudo n8c ctl install --dry-run`. It should show 0 steps. If the config changed
 since the backup was made (for example the SMTP settings), it shows the env file step: run
@@ -201,7 +244,7 @@ sha256 values let `restore --dry-run` prove that the copy is whole.
 `restore` goes on when the SSH session drops: it ignores the hangup, and so do the programs it runs
 (`pg_restore`, `tar`). Log in again and follow it with `sudo tail -f` on the log that the run named.
 Ctrl-C stops it between two steps, with the same report as a failure. See section 6 of
-[upgrade-rollback.md](upgrade-rollback.md).
+[upgrade-rollback.md](upgrade-rollback.md). A reboot or `kill -9` cuts it off: see the end of section 4.
 
 `backup` run by hand does not survive a dropped connection: the hangup ends it and leaves an
 incomplete backup, which the next good backup deletes. Run it in `tmux` or `screen`, or start the
@@ -221,11 +264,16 @@ timer's unit instead: `sudo systemctl start n8nctl-backup.service`.
 | `FAIL newest backup ... <name>, N hours old` | No backup for 48 hours: the timer is not running, or it keeps failing |
 | `ERROR preflight: <name> is not a backup in <dir>; complete backups: ...` | Use one of the names listed |
 | `ERROR preflight: ... does not match its sha256 in the manifest` | The file changed or the copy is broken; use another backup |
+| `ERROR the restore of <name>, started at <time>, has not finished; ...` (or `the rollback to <name>`) | A restore or rollback was cut off or failed, and the host was not put back. Do what the lines below it say (end of section 4) |
+| `ERROR preflight: the database <name> is missing, ...` | Run `sudo systemctl stop n8n`, then `sudo n8c ctl install`: it creates the database, empty, and starts n8n on it. Restore right after that: until then n8n shows its owner setup page. If a `NOTE` names a database an earlier restore kept, that is the old data |
 
 ## 9. Known limits
 
 - A backup while n8n runs is not one point in time: the database is dumped first, the files and
   qdrant seconds later. The backup that `upgrade` makes stops n8n first.
 - Backups stay on the server's disk. Copies elsewhere are up to you.
+- When `/etc/n8n`, `/var/lib/n8n` or `/var/lib/qdrant/storage` is a symbolic link, a restore renames
+  the link and puts a real folder in its place. Removing the kept `.pre-restore-<time>` then removes
+  only the link; the old data stays where it pointed. The free-disk check counts such a folder as 0.
 - `npm run e2e:ctl:backup` runs backup and restore in containers (Ubuntu 24.04, and 22.04 with
   `UBUNTU=22.04`, x86_64) with real Postgres, n8n and qdrant. No test runs them on a real server.

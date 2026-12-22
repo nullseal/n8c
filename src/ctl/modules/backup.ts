@@ -4,15 +4,26 @@ import type { InstallContext } from "../core/context.ts";
 import { lastLines } from "../core/exec.ts";
 import type { Runner } from "../core/runner.ts";
 import type { CheckResult, Step } from "../core/step.ts";
-import { enableAndStart, restart, UNIT_DIR, writeUnit } from "../core/systemd.ts";
+import {
+  enableAndStart,
+  needsReload,
+  notLoaded,
+  restart,
+  UNIT_DIR,
+  writeUnit,
+} from "../core/systemd.ts";
 import { backupService, backupTimer } from "../templates/backup.ts";
 import { NotFoundError } from "../core/errors.ts";
 
 export const BACKUP_TIMER = "n8nctl-backup.timer";
 export const BACKUP_SERVICE = "n8nctl-backup.service";
 
-/** Backup folders are named <UTC timestamp>_<n8n version>; anything else is ignored. */
-export const BACKUP_NAME = /^\d{8}T\d{6}Z_/;
+/**
+ * A backup folder name as `backup` writes it: <UTC timestamp>_<n8n version>, where `unknown` stands
+ * for the version of an n8n whose package.json could not be read. Restore takes nothing else, and
+ * retention and status ignore anything else, such as an operator's copy with a suffix.
+ */
+export const BACKUP_NAME = /^\d{8}T\d{6}Z_(\d+\.\d+\.\d+|unknown)$/;
 
 /** The data files of a backup, besides manifest.json. */
 export const BACKUP_FILES = [
@@ -241,6 +252,7 @@ export function backupTimerInstallSteps(ctx: InstallContext): Step[] {
           const current = await readOrNull(runner, `${UNIT_DIR}/${name}`);
           if (current === null) return needed(`${UNIT_DIR}/${name} is missing`);
           if (current !== content) return needed(`${UNIT_DIR}/${name} differs from the config`);
+          if (await needsReload(runner, name)) return needed(notLoaded(name));
         }
         if (!(await ctx.state.has("backupTimer"))) {
           return needed("the backup timer is not recorded in the state file");

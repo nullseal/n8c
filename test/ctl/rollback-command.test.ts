@@ -4,6 +4,7 @@ import type { ActionWatch } from "../../src/ctl/core/action.ts";
 import { DEFAULT_CONFIG_PATH } from "../../src/ctl/core/config.ts";
 import { MemoryLogger } from "../../src/ctl/core/log.ts";
 import { STATE_PATH, type UpgradeRecord } from "../../src/ctl/core/state.ts";
+import { HOLD_PATH, UNFINISHED_PATH, unfinishedLines } from "../../src/ctl/core/unfinished.ts";
 import { runRollback } from "../../src/ctl/commands/rollback.ts";
 import { npmVersionUrl } from "../../src/ctl/modules/system.ts";
 import { QDRANT_STORAGE } from "../../src/ctl/templates/qdrant.ts";
@@ -201,6 +202,16 @@ test("rollback refuses what restore refuses, checked against the version it inst
   ]);
 });
 
+test("rollback refuses a missing live database in its own words", async () => {
+  const r = await upgraded();
+  r.on(/^psql .*SELECT 1 FROM pg_database WHERE datname = /, { stdout: "\n" });
+  assertEquals(await refused(r), [
+    "the database n8n is missing, and the rollback needs one to put aside; run " +
+    "`systemctl stop n8n`, then `n8c ctl install`, which creates it empty and starts n8n on it, " +
+    "then run the rollback again right away",
+  ]);
+});
+
 test("rollback refuses a backup of a newer n8n and points to upgrade", async () => {
   const r = await new UpgradeHost(FROM).withVerifier();
   const newer = `20261214T023000Z_${TO}`;
@@ -270,8 +281,10 @@ test("an npm that changed the package lists it and how to put it back", async ()
     "ERROR changed so far:",
     "ERROR   n8n: stop",
     `ERROR   ${NPM}`,
+    "ERROR n8n is kept from starting until the host is put back, also after a reboot",
     "ERROR to put the host back as it was, run as root, in this order:",
     `ERROR   sh -c 'umask 022 && npm install -g n8n@${TO}'`,
+    `ERROR   rm -f ${UNFINISHED_PATH} ${HOLD_PATH} && systemctl daemon-reload`,
     "ERROR   systemctl start n8n",
   ]);
 });
@@ -291,9 +304,10 @@ test("a rollback whose n8n does not start lists every change with its undo line"
       "ERROR to put the host back as it was, run as root, in this order:",
     ) + 1,
   );
-  assertEquals(undo.slice(-3), [
+  assertEquals(undo.slice(-4), [
     `ERROR   # in ${DEFAULT_CONFIG_PATH}, set n8n.version back to ${TO}`,
     `ERROR   sh -c 'umask 022 && npm install -g n8n@${TO}'`,
+    `ERROR   rm -f ${UNFINISHED_PATH} ${HOLD_PATH} && systemctl daemon-reload`,
     "ERROR   systemctl start n8n",
   ]);
   assertEquals(r.lastUpgrade(), RECORD);
@@ -308,8 +322,9 @@ test("a signal during the package stops before the data and lists the change", a
       "this action",
   ));
   assert(!r.calls.some((c) => c.cmd === "pg_restore"));
-  assertEquals(res.lines.slice(-2), [
+  assertEquals(res.lines.slice(-3), [
     `ERROR   sh -c 'umask 022 && npm install -g n8n@${TO}'`,
+    `ERROR   rm -f ${UNFINISHED_PATH} ${HOLD_PATH} && systemctl daemon-reload`,
     "ERROR   systemctl start n8n",
   ]);
 });
@@ -405,4 +420,29 @@ test("a rollback that cannot record itself in the state file says so and exits 1
   assertEquals(r.installed(), FROM);
   assertEquals(r.lastUpgrade(), RECORD);
   assert(res.lines.includes("status:"));
+});
+
+test("a rollback killed while npm runs is known, with the version and the config to put back", async () => {
+  const r = await upgraded();
+  const run = r.run.bind(r);
+  // The kill: npm never returns and nothing runs after it, which a watch cannot see either.
+  const killed = new Promise<void>((resolve) => {
+    r.run = (cmd, args, opts) => {
+      if (cmd !== "sh") return run(cmd, args, opts);
+      resolve();
+      return new Promise(() => {});
+    };
+  });
+  void rollback(r);
+  await killed;
+  assert(r.files.has(HOLD_PATH));
+  const lines = (await unfinishedLines(r))!;
+  assertStringIncludes(lines[0], `the rollback to ${NAME}, started at 2026-12-13T03:00:00.000Z, has not`);
+  assertEquals(lines.slice(-5), [
+    `  # in ${DEFAULT_CONFIG_PATH}, set n8n.version back to ${TO}`,
+    `  sh -c 'umask 022 && npm install -g n8n@${TO}'`,
+    `  rm -f ${UNFINISHED_PATH} ${HOLD_PATH} && systemctl daemon-reload`,
+    "  systemctl start n8n",
+    "then run the rollback again, if you still want it",
+  ]);
 });

@@ -1,6 +1,6 @@
 import { type Action, ActionError, runActions } from "../core/action.ts";
 import type { InstallContext } from "../core/context.ts";
-import { freeKb, sha256File, usedKb } from "../core/disk.ts";
+import { flush, freeKb, sha256File, usedKb } from "../core/disk.ts";
 import type { Runner } from "../core/runner.ts";
 import {
   BACKUP_FILES,
@@ -198,9 +198,17 @@ export async function backupActions(
           if (!st?.isFile) throw new Error(`${folder}/${f} is missing`);
           manifest.files[f] = { size: st.size, sha256: await sha256File(runner, `${folder}/${f}`) };
         }
+        // On disk before the manifest says so, and that before retention deletes an older backup: a
+        // power cut must not cost both.
+        await flush(runner, [
+          ...BACKUP_FILES.map((f) => `${folder}/${f}`),
+          folder,
+          cfg.backup.directory,
+        ]);
         manifest.status = "complete";
         manifest.finishedAt = ctx.now().toISOString();
         await writeManifest();
+        await flush(runner, [folder]);
       },
     },
   ];

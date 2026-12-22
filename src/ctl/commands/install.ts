@@ -6,6 +6,7 @@ import type { Component } from "../core/state.ts";
 import { runSteps, type Step, StepError } from "../core/step.ts";
 import { backupDirectoryCheck, backupTimerInstallSteps } from "../modules/backup.ts";
 import {
+  encryptionKeyTrouble,
   installedN8nVersion,
   N8N_PACKAGE_JSON,
   n8nInstallSteps,
@@ -232,6 +233,8 @@ export async function preflight(ctx: InstallContext): Promise<string[]> {
   if (!(await isRoot(ctx))) return [...problems, "install must run as root (use sudo)"];
   problems.push(...await certificateProblems(ctx));
   problems.push(...await smtpProblems(ctx));
+  const key = await encryptionKeyTrouble(ctx.runner);
+  if (key && "problem" in key) problems.push(key.problem);
   problems.push(...await foreignStateProblems(ctx));
   return problems;
 }
@@ -253,6 +256,8 @@ export async function runInstall(
     return 1;
   }
   log.info("preflight passed");
+  const key = await encryptionKeyTrouble(ctx.runner);
+  if (key && "warning" in key) log.info(`WARN ${key.warning}`);
   if (ctx.cfg.n8n.listenAddress === ALL_INTERFACES) {
     log.info(
       `WARN n8n listens on all interfaces (n8n.listenAddress is ${ALL_INTERFACES}): anyone who ` +

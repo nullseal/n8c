@@ -92,8 +92,12 @@ test("the restore renames the live database aside, then restores into a new one"
   );
   assertEquals(restore.opts.env?.PGPASSWORD, PW);
   assertEquals(action.undo, [
-    'runuser -u postgres -- psql -c "DROP DATABASE IF EXISTS n8n"',
-    'runuser -u postgres -- psql -c "ALTER DATABASE n8n_pre_restore_20261220t023000z RENAME TO n8n"',
+    `printf '%s\\n' "SELECT 'DROP DATABASE IF EXISTS \\"n8n\\"' WHERE EXISTS (SELECT FROM ` +
+    `pg_database WHERE datname = 'n8n_pre_restore_20261220t023000z') \\gexec" | ` +
+    "runuser -u postgres -- psql -X -v ON_ERROR_STOP=1",
+    `printf '%s\\n' "SELECT 'ALTER DATABASE \\"n8n_pre_restore_20261220t023000z\\" RENAME TO ` +
+    `\\"n8n\\"' WHERE EXISTS (SELECT FROM pg_database WHERE datname = ` +
+    `'n8n_pre_restore_20261220t023000z') \\gexec" | runuser -u postgres -- psql -X -v ON_ERROR_STOP=1`,
   ]);
 });
 

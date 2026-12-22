@@ -1,4 +1,4 @@
-import type { Action } from "../core/action.ts";
+import { type Action, putBackLines } from "../core/action.ts";
 import type { Config } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
 import { LONG_TIMEOUT_MS, sha256File } from "../core/disk.ts";
@@ -144,28 +144,45 @@ export function restoreQdrantActions(
     await runner.run("systemctl", ["reset-failed", RESTORE_UNIT]);
   };
 
+  const keepStorage: Action = {
+    name: `qdrant: keep ${QDRANT_STORAGE} as ${aside}, start from an empty one`,
+    undo: putBackLines(QDRANT_STORAGE, aside),
+    async run() {
+      await runner.rename(QDRANT_STORAGE, aside);
+      try {
+        await runner.mkdir(QDRANT_STORAGE, { mode: 0o750, owner: "qdrant:qdrant" });
+      } catch (e) {
+        const why = (e as Error).message;
+        try {
+          if (await runner.exists(QDRANT_STORAGE)) await runner.remove(QDRANT_STORAGE);
+          await runner.rename(aside, QDRANT_STORAGE);
+        } catch (e2) {
+          keepStorage.leftChanged = true;
+          throw new Error(
+            `${why}; then could not put ${QDRANT_STORAGE} back (${(e2 as Error).message}): it is ` +
+              `kept as ${aside}`,
+          );
+        }
+        throw new Error(`${why}; ${QDRANT_STORAGE} is as it was`);
+      }
+    },
+  };
+
   return [
     {
       name: "qdrant: stop",
       undo: ["systemctl start qdrant"],
+      leftChanged: true, // a stop that fails may still have stopped it
       run: async () => void await runChecked(runner, "systemctl", ["stop", "qdrant"]),
     },
-    {
-      name: `qdrant: keep ${QDRANT_STORAGE} as ${aside}, start from an empty one`,
-      undo: [`rm -rf ${QDRANT_STORAGE}`, `mv ${aside} ${QDRANT_STORAGE}`],
-      async run() {
-        await runner.rename(QDRANT_STORAGE, aside);
-        try {
-          await runner.mkdir(QDRANT_STORAGE, { mode: 0o750, owner: "qdrant:qdrant" });
-        } catch (e) {
-          await runner.remove(QDRANT_STORAGE).catch(() => {});
-          await runner.rename(aside, QDRANT_STORAGE);
-          throw new Error(`${(e as Error).message}; ${QDRANT_STORAGE} is as it was`);
-        }
-      },
-    },
+    keepStorage,
     {
       name: "qdrant: load qdrant.snapshot",
+      // A pattern, so that a unit that is not there is no error.
+      undoIfKilled: [
+        `systemctl stop '${RESTORE_UNIT}*'; systemctl reset-failed '${RESTORE_UNIT}*'`,
+        `rm -f ${copy}`,
+      ],
       async run() {
         await runChecked(runner, "cp", [file, copy], { timeoutMs: LONG_TIMEOUT_MS });
         try {
@@ -206,6 +223,9 @@ export function restoreQdrantActions(
     },
     {
       name: "qdrant: start",
+      // The storage must not be replaced under a running qdrant.
+      undo: ["systemctl stop qdrant"],
+      leftChanged: true,
       async run() {
         await runChecked(runner, "systemctl", ["start", "qdrant"]);
         if (!(await waitReady(ready, t))) {

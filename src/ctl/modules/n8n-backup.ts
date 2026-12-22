@@ -1,4 +1,4 @@
-import type { Action } from "../core/action.ts";
+import { type Action, putBackLines } from "../core/action.ts";
 import type { InstallContext } from "../core/context.ts";
 import { LONG_TIMEOUT_MS } from "../core/disk.ts";
 import { failure, lastLines, runChecked } from "../core/exec.ts";
@@ -24,7 +24,9 @@ export async function archiveN8nFiles(
   const warnings: string[] = [];
   for (const [name, path] of N8N_ARCHIVES) {
     const file = `${folder}/${name}`;
-    const args = ["-czf", file, "-C", "/", path];
+    // `/.`: the folder's content, also where the folder is a symlink to another disk; tar would
+    // store only the link.
+    const args = ["-czf", file, "-C", "/", `${path}/.`];
     const res = await runner.run("tar", args, { timeoutMs: LONG_TIMEOUT_MS });
     const changedWhileRunning = res.code === 1 && !res.timedOut && n8nRunning &&
       path === "var/lib/n8n";
@@ -40,7 +42,7 @@ export async function archiveN8nFiles(
 /**
  * One action per n8n folder: rename it to `<path>.pre-restore-<ts>` (when it exists), then unpack
  * its archive from `folder` into /. A failed unpack removes what it wrote and renames the folder
- * back. n8n must be stopped.
+ * back; when that fails too, the action counts as changed (`leftChanged`). n8n must be stopped.
  */
 export function restoreN8nFilesActions(ctx: InstallContext, folder: string, ts: string): Action[] {
   const { runner } = ctx;
@@ -49,20 +51,34 @@ export function restoreN8nFilesActions(ctx: InstallContext, folder: string, ts: 
     const aside = `${path}.pre-restore-${ts}`;
     const action: Action = {
       name: `n8n files: keep ${path} as ${aside}, unpack ${name}`,
-      undo: [`rm -rf ${path}`, `mv ${aside} ${path}`],
+      undo: putBackLines(path, aside),
       async run() {
         const existed = await runner.exists(path);
         if (existed) await runner.rename(path, aside);
-        else action.undo = [`rm -rf ${path}`];
+        else {
+          // Without a kept copy a line that deletes could not tell a first run from a second.
+          action.undo = [`# ${path} was not there before; delete it by hand if you do not want it`];
+        }
         try {
           await runChecked(runner, "tar", ["-xzpf", `${folder}/${name}`, "-C", "/"], {
             timeoutMs: LONG_TIMEOUT_MS,
           });
         } catch (e) {
           // Put the folder back as it was, so the failed action leaves nothing to undo.
-          await runner.remove(path).catch(() => {});
-          if (existed) await runner.rename(aside, path);
-          throw new Error(`${(e as Error).message}; ${path} is as it was`);
+          const why = (e as Error).message;
+          try {
+            if (await runner.exists(path)) await runner.remove(path);
+            if (existed) await runner.rename(aside, path);
+          } catch (e2) {
+            action.leftChanged = true;
+            const reason = (e2 as Error).message;
+            throw new Error(
+              existed
+                ? `${why}; then could not put ${path} back (${reason}): it is kept as ${aside}`
+                : `${why}; then could not remove ${path} (${reason})`,
+            );
+          }
+          throw new Error(`${why}; ${path} is as it was`);
         }
       },
     };

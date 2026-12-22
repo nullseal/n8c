@@ -48,7 +48,7 @@ function host(r: BackupHost = new BackupHost()): BackupHost {
     .on("node --version", { stdout: "v24.1.0\n" })
     .on("/usr/local/bin/qdrant --version", { stdout: "qdrant 1.18.1\n" })
     .on("systemctl is-active n8n", { stdout: "active\n" })
-    .on(/^(pg_dump|pg_restore|chmod|chown|tar|mv) /)
+    .on(/^(pg_dump|pg_restore|chmod|chown|tar|mv|sync) /)
     .on(/^sha256sum /, { stdout: `${SUM}  f\n` });
   const base = "http://127.0.0.1:6333";
   r.responses.set(`GET ${base}/readyz`, { status: 200, body: "" });
@@ -121,6 +121,49 @@ test("a backup writes the four files and a complete manifest, in order", async (
   assert(r.calls.every((c) => !c.line.includes(PW) && !c.line.includes(KEY)));
 });
 
+/** The backup's files, as `sync` gets them. */
+const SYNC_FILES = `sync ${F}/db.dump ${F}/etc-n8n.tar.gz ${F}/var-lib-n8n.tar.gz ` +
+  `${F}/qdrant.snapshot ${F} ${DIR}`;
+
+test("the files are on disk before the manifest says complete, the manifest before a prune", async () => {
+  const r = host();
+  const old = `${DIR}/20261201T023000Z_2.49.9`;
+  r.files.set(`${old}/manifest.json`, "{");
+  const events: string[] = [];
+  const run = r.run.bind(r);
+  r.run = (cmd, args, opts) => {
+    if (cmd === "sync") events.push([cmd, ...args].join(" "));
+    return run(cmd, args, opts);
+  };
+  const write = r.writeFile.bind(r);
+  r.writeFile = (path, content, opts) => {
+    if (path === `${F}/manifest.json`) events.push(JSON.parse(content).status);
+    return write(path, content, opts);
+  };
+  const remove = r.remove.bind(r);
+  r.remove = (path) => {
+    if (path === old) events.push("prune");
+    return remove(path);
+  };
+  assertEquals((await backup(r)).code, 0);
+  assertEquals(events, ["incomplete", SYNC_FILES, "complete", `sync ${F}`, "prune"]);
+});
+
+test("a backup that cannot be flushed is not complete, and nothing is pruned", async () => {
+  const old = `${DIR}/20261201T023000Z_2.49.9/manifest.json`;
+  const r = host().on(SYNC_FILES, { code: 1, stderr: "Input/output error" });
+  r.files.set(old, "{");
+  const res = await backup(r);
+  assertEquals(res.code, 1);
+  assertEquals(res.lines.slice(-2), [
+    `ERROR backup failed at "manifest: sizes, sha256, complete": ${SYNC_FILES} exited 1: ` +
+    "Input/output error",
+    `ERROR backup incomplete: ${F}`,
+  ]);
+  assertEquals(JSON.parse(r.files.get(`${F}/manifest.json`)!).status, "incomplete");
+  assert(r.files.has(old));
+});
+
 test("a dry run checks and lists, and writes nothing", async () => {
   const r = host();
   const res = await backup(r, true);
@@ -162,6 +205,29 @@ test("retention keeps backup.keep complete backups and drops incomplete ones", a
     7,
   );
   assert(r.dirs.has(`${DIR}/operator-notes`));
+});
+
+test("retention neither counts nor prunes a folder whose name restore refuses", async () => {
+  const r = host();
+  const foreign = [
+    "20261221T023000Z_2.49.9-copy",
+    "20261221T023000Z_",
+    "20261221T023000Z_notes",
+    "20261221T023000Z_2.49.9.old",
+  ];
+  for (let d = 1; d <= 7; d++) {
+    const n = `2026120${d}T023000Z_2.49.9`;
+    r.files.set(`${DIR}/${n}/manifest.json`, complete(n));
+  }
+  // One holds a complete manifest, as a copy does; the others have none.
+  r.files.set(`${DIR}/${foreign[0]}/manifest.json`, complete(foreign[0]));
+  for (const n of foreign.slice(1)) r.dirs.set(`${DIR}/${n}`, {});
+  const res = await backup(r);
+  assertEquals(res.code, 0);
+  assertEquals(res.lines.filter((l) => l.startsWith("pruned")), [
+    "pruned 20261201T023000Z_2.49.9 (more than backup.keep 7)",
+  ]);
+  for (const n of foreign) assert(await r.exists(`${DIR}/${n}`), n);
 });
 
 test("retention spares the backup of the last upgrade and says so", async () => {

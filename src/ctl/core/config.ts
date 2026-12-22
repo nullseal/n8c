@@ -243,7 +243,8 @@ export function parseConfig(text: string): Config {
   let raw: unknown;
   try {
     // Merge keys (`<<: *anchor`) as n8nctl read them; YAML 1.2 alone keeps `<<` as a key.
-    raw = parse(text, { merge: true });
+    // No YAML warnings: they quote the file's lines, and messages name keys, never values.
+    raw = parse(text, { merge: true, logLevel: "error" });
   } catch (e) {
     const line = /line (\d+)/.exec(e instanceof Error ? e.message : "");
     throw new ConfigError([line ? `not valid YAML at line ${line[1]}` : "not valid YAML"]);

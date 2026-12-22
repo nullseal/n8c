@@ -1,7 +1,7 @@
 import { type Action, ActionError, type ActionWatch, runActions } from "../core/action.ts";
 import { ConfigEditError, setN8nVersion, writeN8nVersion } from "../core/config-edit.ts";
 import type { InstallContext } from "../core/context.ts";
-import { listBackups, type Manifest, readManifest } from "../modules/backup.ts";
+import { BACKUP_NAME, listBackups, type Manifest, readManifest } from "../modules/backup.ts";
 import {
   installedN8nVersion,
   N8N_PACKAGE_JSON,
@@ -17,7 +17,6 @@ import {
 } from "../modules/system.ts";
 import { isRoot } from "./backup.ts";
 import {
-  BACKUP_NAME,
   keptLines,
   newerVersion,
   reportRestoreFailure,
@@ -25,7 +24,7 @@ import {
   restorePreflight,
   restoreStamp,
   startN8nAction,
-  stopN8nAction,
+  stopAndHoldN8nAction,
 } from "./restore.ts";
 import { runStatus } from "./status.ts";
 import { LONG_READY_TIMEOUT_MS } from "./upgrade.ts";
@@ -221,19 +220,20 @@ export async function runRollback(
   const pkg = plan.packageChange
     ? n8nPackageAction(ctx, v, plan.installed ?? null, opts.npm)
     : null;
-  const actions: Action[] = [stopN8nAction(ctx)];
-  if (pkg) actions.push(pkg);
+  const changes: Action[] = pkg ? [pkg] : [];
   if (plan.configChange) {
-    actions.push({
+    changes.push({
       name: `config: n8n.version ${v} in ${ctx.configPath}`,
       undo: [`# in ${ctx.configPath}, set n8n.version back to ${cfg.n8n.version}`],
       run: () => writeN8nVersion(runner, ctx.configPath, v),
     });
   }
-  actions.push(
-    ...restoreDataActions(ctx, folder, manifest, ts, { dbOnly: false }),
+  changes.push(...restoreDataActions(ctx, folder, manifest, ts, { dbOnly: false }));
+  const actions: Action[] = [
+    stopAndHoldN8nAction(ctx, { command: "rollback", backup: name, ts, dbOnly: false }, changes),
+    ...changes,
     startN8nAction(ctx, opts.n8nReadyTimeoutMs ?? LONG_READY_TIMEOUT_MS),
-  );
+  ];
 
   if (opts.dryRun) {
     log.info(`rollback from ${folder} (dry run)`);

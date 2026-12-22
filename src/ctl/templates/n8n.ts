@@ -18,8 +18,9 @@ export function envQuote(value: string): string {
 
 /**
  * The n8n env file (`/etc/n8n/n8n.env`, root:root 600), read by systemd (as root)
- * through `EnvironmentFile=`; n8n gets the values from its environment. The database password and the encryption key are hex and
- * written unquoted (`readDbPassword` reads the password back from here); SMTP
+ * through `EnvironmentFile=`; n8n gets the values from its environment. The database password (hex)
+ * and the encryption key are written unquoted (`readDbPassword` reads the password back from here;
+ * install refuses a key that systemd would change, see `encryptionKeyTrouble`); SMTP
  * values come from the operator and are quoted. N8N_SMTP_STARTTLS is left at
  * n8n's default (true), which suits STARTTLS on port 587.
  */

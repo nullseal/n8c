@@ -1,7 +1,7 @@
 {
   "name": "@nullseal/n8c",
   "version": "0.8.0",
-  "description": "Terraform-style, code-first CLI to version and deploy n8n workflows, prompts and credentials from a database.",
+  "description": "Terraform-style, code-first CLI to version and deploy n8n workflows, prompts and credentials from a database, and to install and operate the n8n server.",
   "type": "module",
   "license": "MIT",
   "author": "ltmin",
@@ -13,6 +13,8 @@
     "workflow",
     "automation",
     "terraform",
+    "self-hosted",
+    "backup",
     "mongodb",
     "sqlite"
   ],

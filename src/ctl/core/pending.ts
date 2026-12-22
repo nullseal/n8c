@@ -7,20 +7,22 @@ import { STATE_PATH } from "./state.ts";
  * the step that restarts or reloads the service settles it afterwards. So a run
  * that dies in between (crash, Ctrl-C, a failed later step) leaves the debt on
  * disk, and the next run's check sees it, although the file itself is current.
+ *
+ * `restore` is a debt of another kind: the end of a restore or rollback (see `unfinished.ts`).
  */
-export type Owed = "n8n-restart" | "qdrant-restart" | "nginx-reload";
+export type Owed = "n8n-restart" | "qdrant-restart" | "nginx-reload" | "restore";
 
 const STATE_DIR = STATE_PATH.slice(0, STATE_PATH.lastIndexOf("/"));
-/** One empty marker file per debt (folder root 700, files root 600). */
+/** One marker file per debt (folder root 700, files root 600), empty but for `restore`. */
 export const PENDING_DIR = `${STATE_DIR}/pending`;
 
 const marker = (what: Owed) => `${PENDING_DIR}/${what}`;
 
 /** Record the debt. Call it before writing the file that causes it. */
-export async function owe(runner: Runner, what: Owed): Promise<void> {
+export async function owe(runner: Runner, what: Owed, content = ""): Promise<void> {
   await runner.mkdir(STATE_DIR, { mode: 0o700, owner: "root:root" });
   await runner.mkdir(PENDING_DIR, { mode: 0o700, owner: "root:root" });
-  await runner.writeFile(marker(what), "", { mode: 0o600, owner: "root:root" });
+  await runner.writeFile(marker(what), content, { mode: 0o600, owner: "root:root" });
 }
 
 export function isOwed(runner: Runner, what: Owed): Promise<boolean> {

@@ -130,6 +130,25 @@ sudo sh -c 'umask 077 && cat >/etc/n8n/encryption-key'
 
    `install` keeps that key. It sets the file to root:root 600 and the folder to root:n8n 750.
 
+   n8n gets the key through systemd, which changes some keys: it drops every backslash and a quote
+   (`'` or `"`) at the start, and a line break ends the key. n8n would run with another key and could
+   not read the old credentials. `install` refuses such a key before it changes anything, with
+   `/etc/n8n/encryption-key holds a backslash, which systemd would change …`. The keys n8n makes
+   itself never hold these characters. For a key that does:
+
+   - Delete `/etc/n8n/encryption-key`, so that `install` makes a new key.
+   - Do step 2. The credentials then arrive, but n8n cannot read them yet.
+   - Move the credentials decrypted, with n8n's own CLI. On the old host, as the user n8n runs as and
+     with n8n's settings: `n8n export:credentials --backup --decrypted --output=<folder>`. The files
+     hold **every credential in plain text**. On the new host, with its n8n's settings:
+     `n8n import:credentials --separate --input=<folder>`, which replaces the credentials of the same
+     ID and encrypts them with the new key. Delete the folder on both hosts afterwards.
+
+   On a host where n8n already runs with such a key, `install` changes nothing about it, because n8n
+   does not start with another key than its first. It prints a `WARN` line on each run. The key n8n
+   really uses is `encryptionKey` in `/var/lib/n8n/.n8n/config`. Credentials that were saved with the
+   key in the file must be entered again, or moved decrypted as above.
+
 2. **The database, from Postgres to Postgres.** Stop n8n on the old host, so that the dump is one
    point in time. Dump the old database in custom format:
 
@@ -192,6 +211,7 @@ sudo systemctl start n8n
 | `` `nginx -T` failed (exit <code>): … `` | Run `sudo nginx -t` to see why. Fix nginx's config and run discover again, or add the nginx block by hand |
 | `… proxy_pass <target> names its target with a variable …` in the nginx comment | Find the server that proxies to n8n by hand and add the nginx block from it |
 | `qdrant.sha256` open, with a download URL | The running qdrant is not a version n8c knows. Download that file, run `sha256sum` on it, and put the digest there. Or set `qdrant.version` to 1.18.1 and use the digest in [example.yaml](example.yaml) |
+| `ERROR preflight: /etc/n8n/encryption-key holds a backslash, which systemd would change …` (from `install`, exit 1) | The old key has a character that does not reach n8n as it is. Section 4, step 1 |
 | `config: <key>: still FILL IN; …` (exit 2) | Put in the value the comment above `<key>` asks for |
 | `config: n8n.domain: must be a host name, not an IP address` (exit 2) | Put the host name of n8n's editor URL there |
 | `config: <key>: …` (exit 2) | The value is not one `n8c ctl` takes. The message says why |

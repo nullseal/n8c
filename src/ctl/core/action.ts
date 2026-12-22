@@ -3,24 +3,50 @@ import type { Logger } from "./log.ts";
 /**
  * One thing a backup or restore does. Unlike a Step it is never "already done": a backup
  * writes a new folder each time. `undo` holds shell lines an operator can run to put the
- * change back by hand; they never hold a secret.
+ * change back by hand; they never hold a secret, and running them a second time does no harm.
  */
 export interface Action {
   name: string;
   run(): Promise<void>;
   undo?: string[];
+  /**
+   * More undo lines, after `undo`, for a run that was killed: what the action's own clean-up, or a
+   * later action, would have seen to. Only the record of an unfinished run has them.
+   */
+  undoIfKilled?: string[];
+  /**
+   * What a `run` that throws may leave changed: true from the start for an action that never puts
+   * its change back (a service start), or set by a `run` whose own clean-up failed. The action's
+   * `undo` then belongs to the report, although the action did not finish.
+   */
+  leftChanged?: boolean;
 }
 
-/** A run stopped at `action`; `done` lists the actions that finished, `cause` what it threw. */
+/**
+ * The undo lines of a folder that was renamed to `aside`: remove what stands at `path`, and rename
+ * the kept copy back. Both act only while the kept copy is there, so a second round leaves alone
+ * what the first one put back.
+ */
+export function putBackLines(path: string, aside: string): string[] {
+  const kept = `[ ! -e ${aside} ] ||`;
+  return [`${kept} rm -rf ${path}`, `${kept} mv -T ${aside} ${path}`];
+}
+
+/**
+ * A run stopped at `action`; `done` lists the actions that finished, `cause` what it threw, `partly`
+ * the action itself when it ran and left its change in place.
+ */
 export class ActionError extends Error {
   readonly action: string;
   readonly detail: string;
   readonly done: Action[];
-  constructor(action: string, detail: string, done: Action[], cause?: unknown) {
+  readonly partly?: Action;
+  constructor(action: string, detail: string, done: Action[], cause?: unknown, partly?: Action) {
     super(`${action}: ${detail}`, cause === undefined ? undefined : { cause });
     this.action = action;
     this.detail = detail;
     this.done = done;
+    this.partly = partly;
     this.name = "ActionError";
   }
 }
@@ -58,7 +84,8 @@ export async function runActions(
     try {
       await a.run();
     } catch (e) {
-      throw new ActionError(a.name, e instanceof Error ? e.message : String(e), done, e);
+      const detail = e instanceof Error ? e.message : String(e);
+      throw new ActionError(a.name, detail, done, e, a.leftChanged ? a : undefined);
     }
     done.push(a);
   }
