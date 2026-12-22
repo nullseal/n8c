@@ -651,7 +651,18 @@ export function preRestoreName(database: string, ts: string): string {
   return name;
 }
 
-const psqlLine = (sql: string) => `runuser -u postgres -- psql -c "${sql}"`;
+/** `text` inside double quotes in a shell line. */
+const inQuotes = (text: string) => text.replaceAll('"', '\\"');
+
+/**
+ * The shell line that runs `sql` as the `postgres` system user, but only while the database `kept`
+ * exists: psql's \gexec runs what the SELECT returns. So a second round of undo lines does nothing.
+ */
+function whileKeptLine(kept: string, sql: string): string {
+  const select = `SELECT ${sqlLiteral(sql)} WHERE EXISTS ` +
+    `(SELECT FROM pg_database WHERE datname = ${sqlLiteral(kept)}) \\gexec`;
+  return `printf '%s\\n' "${inQuotes(select)}" | runuser -u postgres -- psql -X -v ON_ERROR_STOP=1`;
+}
 
 async function terminateSessions(runner: Runner, database: string): Promise<void> {
   await adminQuery(
@@ -688,8 +699,8 @@ export function restoreDatabaseAction(ctx: InstallContext, file: string, ts: str
   const action: Action = {
     name: `postgres: keep ${database} as ${aside}, restore db.dump into a new ${database}`,
     undo: [
-      psqlLine(`DROP DATABASE IF EXISTS ${database}`),
-      psqlLine(`ALTER DATABASE ${aside} RENAME TO ${database}`),
+      whileKeptLine(aside, `DROP DATABASE IF EXISTS ${sqlIdent(database)}`),
+      whileKeptLine(aside, `ALTER DATABASE ${sqlIdent(aside)} RENAME TO ${sqlIdent(database)}`),
     ],
     async run() {
       refuseReserved(ctx);
@@ -748,7 +759,8 @@ export function restoreDatabaseAction(ctx: InstallContext, file: string, ts: str
  * put the env file back by hand. The password goes through the pipe, never into a command line.
  */
 export function rolePasswordLine(cfg: Config): string {
-  return `sed -n "s/^${DB_PASSWORD_KEY}=\\(.*\\)/ALTER ROLE ${cfg.postgres.user} PASSWORD '\\1';/p" ` +
+  const role = inQuotes(sqlIdent(cfg.postgres.user));
+  return `sed -n "s/^${DB_PASSWORD_KEY}=\\(.*\\)/ALTER ROLE ${role} PASSWORD '\\1';/p" ` +
     `${N8N_ENV_PATH} | runuser -u postgres -- psql`;
 }
 

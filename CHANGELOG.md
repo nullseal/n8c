@@ -75,6 +75,9 @@
   (`NeedDaemonReload`), and runs `daemon-reload` when it has not. After a run that died right after it wrote
   a unit file, the old memory cap or backup schedule used to stay until a reboot. `install --dry-run` and
   the preflight of `upgrade` name such a step: `systemd has not read the current <file>`.
+- The commands that a failed `restore` or `rollback` prints may be run twice. Each line that deletes or
+  renames acts only while the kept copy is there; a second round used to delete what the first one had put
+  back. They also quote the names of the database and its user, so names such as `order` and `user` work.
 
 ### Known limits
 

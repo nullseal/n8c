@@ -1,4 +1,4 @@
-import type { Action } from "../core/action.ts";
+import { type Action, putBackLines } from "../core/action.ts";
 import type { Config } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
 import { LONG_TIMEOUT_MS, sha256File } from "../core/disk.ts";
@@ -146,7 +146,7 @@ export function restoreQdrantActions(
 
   const keepStorage: Action = {
     name: `qdrant: keep ${QDRANT_STORAGE} as ${aside}, start from an empty one`,
-    undo: [`rm -rf ${QDRANT_STORAGE}`, `mv ${aside} ${QDRANT_STORAGE}`],
+    undo: putBackLines(QDRANT_STORAGE, aside),
     async run() {
       await runner.rename(QDRANT_STORAGE, aside);
       try {

@@ -164,7 +164,9 @@ The next restore's preflight lists, as `NOTE` lines, what earlier restores kept 
 If a restore fails after it changed something, it prints `ERROR restore failed at "<step>"`, the
 steps that finished, and the exact commands, in order, that put the host back as it was. A step
 marked `(part of it)` failed and could not undo itself; n8n then stays stopped. Run the commands as
-root, each **once**: a second `rm -rf` or `DROP DATABASE` would delete what the first round put back.
+root, one line at a time, and stop at a line that prints an error. A line that deletes something acts
+only while the kept copy is there, so running the lines a second time changes nothing. A line that
+starts with `#` is for you to do by hand.
 The log `/var/log/n8nctl/<time>-restore.log` has every line.
 
 After a restore, run `sudo n8c ctl install --dry-run`. It should show 0 steps. If the config changed

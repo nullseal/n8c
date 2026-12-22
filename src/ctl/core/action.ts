@@ -3,7 +3,7 @@ import type { Logger } from "./log.ts";
 /**
  * One thing a backup or restore does. Unlike a Step it is never "already done": a backup
  * writes a new folder each time. `undo` holds shell lines an operator can run to put the
- * change back by hand; they never hold a secret.
+ * change back by hand; they never hold a secret, and running them a second time does no harm.
  */
 export interface Action {
   name: string;
@@ -15,6 +15,16 @@ export interface Action {
    * `undo` then belongs to the report, although the action did not finish.
    */
   leftChanged?: boolean;
+}
+
+/**
+ * The undo lines of a folder that was renamed to `aside`: remove what stands at `path`, and rename
+ * the kept copy back. Both act only while the kept copy is there, so a second round leaves alone
+ * what the first one put back.
+ */
+export function putBackLines(path: string, aside: string): string[] {
+  const kept = `[ ! -e ${aside} ] ||`;
+  return [`${kept} rm -rf ${path}`, `${kept} mv -T ${aside} ${path}`];
 }
 
 /**
