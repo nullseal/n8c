@@ -71,6 +71,10 @@
   on a slow disk takes longer; one that cannot be flushed fails and deletes nothing.
 - A missing `/etc/qdrant/api-key` is put back from `/etc/qdrant/qdrant.env`. `install` used to make a new
   key, and every client with the old one, n8n's qdrant credentials included, got HTTP 401.
+- `install` asks systemd whether it has read the unit files of n8n, qdrant and the backup timer
+  (`NeedDaemonReload`), and runs `daemon-reload` when it has not. After a run that died right after it wrote
+  a unit file, the old memory cap or backup schedule used to stay until a reboot. `install --dry-run` and
+  the preflight of `upgrade` name such a step: `systemd has not read the current <file>`.
 
 ### Known limits
 

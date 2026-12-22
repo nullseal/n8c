@@ -15,7 +15,15 @@ import {
   secretInEnvFile,
 } from "../core/secrets.ts";
 import type { Step } from "../core/step.ts";
-import { enableAndStart, restart, UNIT_DIR, waitReady, writeUnit } from "../core/systemd.ts";
+import {
+  enableAndStart,
+  needsReload,
+  notLoaded,
+  restart,
+  UNIT_DIR,
+  waitReady,
+  writeUnit,
+} from "../core/systemd.ts";
 import { n8nEnv, n8nUnit } from "../templates/n8n.ts";
 import { parseProperties, serviceCheck, versionCheck } from "./system.ts";
 import { NotFoundError } from "../core/errors.ts";
@@ -499,6 +507,7 @@ function unitStep(ctx: InstallContext): Step {
       if (current !== n8nUnit(cfg, N8N_BIN)) {
         return { state: "needed", reason: `write ${path}` };
       }
+      if (await needsReload(runner, UNIT)) return { state: "needed", reason: notLoaded(UNIT) };
       return { state: "done" };
     },
     async apply() {

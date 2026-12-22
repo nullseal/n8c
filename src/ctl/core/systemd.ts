@@ -7,10 +7,25 @@ export const UNIT_DIR = "/etc/systemd/system";
 const UNIT_NAME = /^[A-Za-z0-9@._-]+\.(service|timer|socket|path|mount|target)$/;
 
 /**
+ * Whether systemd has yet to read the unit's current file: a run died, or its daemon-reload failed,
+ * after the file was written. The file then looks current while the old settings still hold. False
+ * for a unit systemd does not know and on a host without systemctl.
+ */
+export async function needsReload(runner: Runner, name: string): Promise<boolean> {
+  const res = await runner.run("systemctl", ["show", name, "--property=NeedDaemonReload"]);
+  return res.stdout.trim() === "NeedDaemonReload=yes";
+}
+
+/** The reason a step gives when `needsReload`. */
+export function notLoaded(name: string): string {
+  return `systemd has not read the current ${UNIT_DIR}/${name}`;
+}
+
+/**
  * Write /etc/systemd/system/<name> (root 644, atomically) and run
  * `systemctl daemon-reload`, but only when the content differs from what is
- * there. Returns true when it changed. The caller decides whether a running
- * service needs a restart.
+ * there or systemd has not read it yet. Returns true when it reloaded. The caller
+ * decides whether a running service needs a restart.
  */
 export async function writeUnit(runner: Runner, name: string, content: string): Promise<boolean> {
   if (!UNIT_NAME.test(name) || name.startsWith(".")) {
@@ -24,8 +39,11 @@ export async function writeUnit(runner: Runner, name: string, content: string): 
     if (!(e instanceof NotFoundError)) throw e;
     current = null;
   }
-  if (current === content) return false;
-  await runner.writeFile(path, content, { mode: 0o644, owner: "root:root" });
+  if (current !== content) {
+    await runner.writeFile(path, content, { mode: 0o644, owner: "root:root" });
+  } else if (!(await needsReload(runner, name))) {
+    return false;
+  }
   await runChecked(runner, "systemctl", ["daemon-reload"]);
   return true;
 }

@@ -7,7 +7,15 @@ import { isOwed, owe, settle } from "../core/pending.ts";
 import type { FileOptions, FolderOptions, Runner } from "../core/runner.ts";
 import { ensureSecretFile, readSecret, secretInEnvFile } from "../core/secrets.ts";
 import type { CheckResult, Step } from "../core/step.ts";
-import { enableAndStart, restart, UNIT_DIR, waitReady, writeUnit } from "../core/systemd.ts";
+import {
+  enableAndStart,
+  needsReload,
+  notLoaded,
+  restart,
+  UNIT_DIR,
+  waitReady,
+  writeUnit,
+} from "../core/systemd.ts";
 import {
   QDRANT_BIN,
   QDRANT_CONFIG_DIR,
@@ -370,7 +378,8 @@ export function qdrantInstallSteps(
     async check() {
       const have = await readOrNull(runner, `${UNIT_DIR}/${UNIT}`);
       if (have === null) return needed(`${UNIT} is missing`);
-      return have === unitText ? done : needed(`${UNIT} differs from the template`);
+      if (have !== unitText) return needed(`${UNIT} differs from the template`);
+      return await needsReload(runner, UNIT) ? needed(notLoaded(UNIT)) : done;
     },
     async apply() {
       await changing(`${UNIT_DIR}/${UNIT}`, unitText);
