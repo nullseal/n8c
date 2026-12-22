@@ -80,6 +80,10 @@
   back. They also quote the names of the database and its user, so names such as `order` and `user` work.
 - `restore` and `rollback` refuse, before they change anything, when the live database is missing (exit 1),
   and say to run `systemctl stop n8n` and `install` first. They ended with an error of `psql` and exit 2.
+- `install` refuses a pasted n8n encryption key that systemd would hand to n8n changed: one with a
+  backslash, a quote at its start or a line break. n8n ran with another key and could not read migrated
+  credentials. On a host where n8n already runs with such a key, `install` leaves the key and `n8n.env`
+  as they are and prints a `WARN` line on each run. Keys that n8n or `install` generated are not affected.
 
 ### Known limits
 

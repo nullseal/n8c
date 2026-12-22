@@ -414,6 +414,50 @@ function keyInEnvFile(runner: Runner): Promise<string | null> {
   return secretInEnvFile(runner, N8N_ENV_PATH, "N8N_ENCRYPTION_KEY");
 }
 
+/**
+ * What systemd changes in `key` when it reads it from its unquoted line in the env file (seen on 249
+ * and 255): it drops backslashes and a quote at the start, and a line break ends the value. Every
+ * other character arrives as written.
+ */
+function changedBySystemd(key: string): string[] {
+  return [
+    ...(key.includes("\\") ? ["a backslash"] : []),
+    ...(/^['"]/.test(key) ? ["a quote at its start"] : []),
+    ...(/[\r\n]/.test(key) ? ["a line break"] : []),
+  ];
+}
+
+/**
+ * Whether the encryption key file holds a key that would reach n8n changed. `problem`: n8n does not
+ * run with it yet, so install must stop. `warning`: the env file has it already; n8n keeps the key it
+ * first got in its own config and refuses another, so nothing may be changed. Null when all is well.
+ * Neither text shows the key.
+ */
+export async function encryptionKeyTrouble(
+  runner: Runner,
+): Promise<{ problem: string } | { warning: string } | null> {
+  if (!(await runner.exists(N8N_KEY_PATH))) return null;
+  const key = (await runner.readFile(N8N_KEY_PATH)).trim();
+  const found = changedBySystemd(key);
+  if (found.length === 0) return null;
+  const what = [found.slice(0, -1).join(", "), found.at(-1)].filter((w) => w).join(" and ");
+  const env = await runner.exists(N8N_ENV_PATH) ? await runner.readFile(N8N_ENV_PATH) : "";
+  if (env.includes(`\nN8N_ENCRYPTION_KEY=${key}\n`)) {
+    return {
+      warning: `${N8N_KEY_PATH} holds ${what}, which systemd changes on the way to n8n: n8n runs ` +
+        "with another key than the file holds and cannot read credentials saved with the file's. " +
+        "Install leaves both as they are, because n8n does not start with another key than its " +
+        `first; the key it uses is encryptionKey in ${N8N_HOME}/.n8n/config`,
+    };
+  }
+  return {
+    problem: `${N8N_KEY_PATH} holds ${what}, which systemd would change on the way to n8n: n8n ` +
+      "would run with another key and could not read the credentials saved with this one. Delete " +
+      "the file, so that install makes a new key, and move the credentials with n8n's own export " +
+      "and import (docs/ctl/discover.md, section 4)",
+  };
+}
+
 function keyStep(ctx: InstallContext): Step {
   const { runner } = ctx;
   return {
