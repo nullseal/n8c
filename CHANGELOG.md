@@ -69,6 +69,8 @@
 - `backup` flushes the backup's files and folder to the disk (`sync`) before the manifest says `complete`
   and before it deletes old backups. A power cut could cost both the new backup and the old one. A backup
   on a slow disk takes longer; one that cannot be flushed fails and deletes nothing.
+- A missing `/etc/qdrant/api-key` is put back from `/etc/qdrant/qdrant.env`. `install` used to make a new
+  key, and every client with the old one, n8n's qdrant credentials included, got HTTP 401.
 
 ### Known limits
 

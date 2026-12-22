@@ -42,6 +42,20 @@ export async function readSecret(runner: Runner, path: string): Promise<string> 
   return secret;
 }
 
+/**
+ * The value of the line `name=…` in an env file n8c wrote (values unquoted), or null when the file or
+ * the value is missing. When a secret's own file is gone, this is the secret the service still uses.
+ */
+export async function secretInEnvFile(
+  runner: Runner,
+  path: string,
+  name: string,
+): Promise<string | null> {
+  if (!(await runner.exists(path))) return null;
+  const m = new RegExp(`^${name}=(.+)$`, "m").exec(await runner.readFile(path));
+  return m && m[1].trim() !== "" ? m[1] : null;
+}
+
 export interface OperatorSecrets {
   smtpPassword?: string;
 }

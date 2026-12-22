@@ -5,7 +5,7 @@ import type { InstallContext } from "../core/context.ts";
 import { runChecked } from "../core/exec.ts";
 import { isOwed, owe, settle } from "../core/pending.ts";
 import type { FileOptions, FolderOptions, Runner } from "../core/runner.ts";
-import { ensureSecretFile, readSecret } from "../core/secrets.ts";
+import { ensureSecretFile, readSecret, secretInEnvFile } from "../core/secrets.ts";
 import type { CheckResult, Step } from "../core/step.ts";
 import { enableAndStart, restart, UNIT_DIR, waitReady, writeUnit } from "../core/systemd.ts";
 import {
@@ -214,8 +214,8 @@ async function probeKey(runner: Runner, base: string): Promise<string | null> {
  * architecture, checked against `qdrant.sha256` before unpacking (records
  * `qdrant`; an installed qdrant of another version is refused, as upgrades are
  * not supported yet; one that does not run at all is replaced); system user and group `qdrant`; its folders; the API key
- * `/etc/qdrant/api-key` (generated once, root:qdrant 640, never overwritten);
- * the env file that hands the key to qdrant; the config; the unit; start (or
+ * `/etc/qdrant/api-key` (generated once, root:qdrant 640, never overwritten; a lost one comes back
+ * from the env file); the env file that hands the key to qdrant; the config; the unit; start (or
  * restart when the env file, config or unit changed); readiness and API key
  * enforcement. A changed env file, config or unit records an owed restart
  * (`src/core/pending.ts`) before the write; the service step restarts and
@@ -298,13 +298,27 @@ export function qdrantInstallSteps(
     },
   };
 
+  /** The key qdrant runs with when the key file is gone: a new one would lock out its clients. */
+  const lostKey = async () =>
+    await runner.exists(QDRANT_KEY_PATH)
+      ? null
+      : await secretInEnvFile(runner, QDRANT_ENV_PATH, "QDRANT__SERVICE__API_KEY");
+
   const apiKey: Step = {
     name: "qdrant API key",
     async check() {
+      if (await lostKey() !== null) {
+        return needed(`put ${QDRANT_KEY_PATH} back from ${QDRANT_ENV_PATH}`);
+      }
       const wrong = await wrongMode(runner, QDRANT_KEY_PATH, KEY_FILE);
       return wrong ? needed(wrong) : done;
     },
     async apply() {
+      const lost = await lostKey();
+      if (lost !== null) {
+        await runner.writeFile(QDRANT_KEY_PATH, `${lost}\n`, KEY_FILE);
+        return;
+      }
       if (await ensureSecretFile(runner, QDRANT_KEY_PATH, KEY_FILE) === "created") return;
       // An existing key is kept as it is; only its owner and mode are put right.
       if (await wrongMode(runner, QDRANT_KEY_PATH, KEY_FILE)) {

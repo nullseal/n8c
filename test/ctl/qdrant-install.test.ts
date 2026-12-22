@@ -576,8 +576,9 @@ test("the API key appears in no command line, env value, log line or file-log li
     });
   await run();
   const keys = [(fake.files.get(QDRANT_KEY_PATH) ?? "").trim()];
-  // A lost key file: a new key is made, the env file rewritten, qdrant restarted and probed.
+  // Both files that hold the key lost: a new key is made, qdrant restarted and probed.
   fake.files.delete(QDRANT_KEY_PATH);
+  fake.files.delete(QDRANT_ENV_PATH);
   await run();
   keys.push((fake.files.get(QDRANT_KEY_PATH) ?? "").trim());
   assert(lines(fake).includes("systemctl restart qdrant"));

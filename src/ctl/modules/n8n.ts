@@ -12,6 +12,7 @@ import {
   OPERATOR_SECRETS_PATH,
   readOperatorSecrets,
   readSecret,
+  secretInEnvFile,
 } from "../core/secrets.ts";
 import type { Step } from "../core/step.ts";
 import { enableAndStart, restart, UNIT_DIR, waitReady, writeUnit } from "../core/systemd.ts";
@@ -401,10 +402,8 @@ export function n8nPackageAction(
  * The encryption key in the env file, as `n8nEnv` wrote it, or null. When the key file is gone
  * this is the key n8n's credentials are encrypted with; a new one could not read them.
  */
-async function keyInEnvFile(runner: Runner): Promise<string | null> {
-  if (!(await runner.exists(N8N_ENV_PATH))) return null;
-  const m = /^N8N_ENCRYPTION_KEY=(.+)$/m.exec(await runner.readFile(N8N_ENV_PATH));
-  return m && m[1].trim() !== "" ? m[1] : null;
+function keyInEnvFile(runner: Runner): Promise<string | null> {
+  return secretInEnvFile(runner, N8N_ENV_PATH, "N8N_ENCRYPTION_KEY");
 }
 
 function keyStep(ctx: InstallContext): Step {
