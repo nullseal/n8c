@@ -41,8 +41,15 @@
   "scripts": {
     "test": "node --test",
     "test:cov": "c8 node --test",
+    "e2e:ctl": "bash test/e2e-ctl/run.sh",
+    "e2e:ctl:full": "bash test/e2e-ctl/full/run.sh",
+    "e2e:ctl:install": "bash test/e2e-ctl/install/run.sh",
+    "e2e:ctl:backup": "bash test/e2e-ctl/backup/run.sh",
+    "e2e:ctl:upgrade": "bash test/e2e-ctl/upgrade/run.sh",
+    "e2e:ctl:switch": "bash test/e2e-ctl/switch/run.sh",
     "start": "node src/cli.ts",
     "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "build:server": "node scripts/build-server.ts",
     "prepare": "npm run build",
     "prepublishOnly": "npm run build"
   },

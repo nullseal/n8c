@@ -12,3 +12,4 @@ n8c-scratch.mjs
 .superpowers/
 docs/plans/
 coverage/
+dist-server
