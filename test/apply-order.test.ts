@@ -8,7 +8,7 @@ import { apply, call, changes, connect, copy, deploy, environment, failOn, idOf,
 // What one apply sends, in which order, and what it does with the rest when a part
 // fails. Stopping and going on: test/apply-resume.test.ts.
 
-const VERSIONS: FakeN8nVersion[] = ['2.14', '2.22', '2.49', '3.3'];
+const VERSIONS: FakeN8nVersion[] = ['2.14', '2.22', '2.49', '3.3', '3.8'];
 const errorsOf = (s: State) => Object.fromEntries(s.applied!.failed.map((f) => [f.localId, f.error]));
 const cred = { name: 'Api', type: 'httpHeaderAuth', data: { name: 'X-Api-Key', value: 'token-for-the-api' } };
 const using = (extra: any = {}) => set('Use', {}, { credentials: { httpHeaderAuth: { id: 'api', name: 'Api' } }, ...extra });
@@ -349,7 +349,7 @@ onEach('what is unpublished or deleted goes last, and is unpublished before it i
   p.remove('credentials', 'api');
   const from = e.fake.calls.length;
   // n8n 2.49+ is still busy unpublishing it.
-  if (version === '2.49' || version === '3.3') failOn(e, 'POST Old/archive', { status: 409, body: { message: 'Workflow is still being unpublished. Please try again in a few moments.' } }, 2);
+  if (version !== '2.14' && version !== '2.22') failOn(e, 'POST Old/archive', { status: 409, body: { message: 'Workflow is still being unpublished. Please try again in a few moments.' } }, 2);
   const { result } = await quiet(() => deploy(p.root, e, { destroy: true }));
   assert.deepEqual(result.applied!.ok, ['a-main', 'c-stop', 'b-old', 'api']);
   const names = writes(e, from).map((w) => (/^\S+ Def/.test(w) ? w.replace(/Def\w+/, 'gone') : w));
@@ -588,5 +588,108 @@ test('n8n\'s static data of a workflow it runs is never sent back: only a new on
     const [put] = e.fake.calls.slice(again).filter((c) => c.method === 'PUT');
     assert.equal('staticData' in put.body, false);
     assert.deepEqual(onN8n(e, 'A').staticData, { cursor: 50 });
+  } finally { p.done(); }
+});
+
+// ---- timeSavedMode ---------------------------------------------------------------
+
+const timed = (name: string, timeSavedMode?: string, extra: any = {}) => wf(name, [start], { ...extra, ...(timeSavedMode ? { settings: { timeSavedMode } } : {}) });
+const puts = (e: Env, from = 0): [string, string | undefined][] => e.fake.calls.slice(from).filter((c) => c.method === 'PUT').map((c: any) => [c.body.name, c.body.settings.timeSavedMode]);
+const marks = async (e: Env): Promise<string[]> => Object.keys(await e.store.getDefinitions('default', 'refusedSettings'));
+const WARNED = /was saved without settings\.timeSavedMode/g;
+
+onEach('timeSavedMode is sent and stored', async (p, e) => {
+  p.workflow('a', timed('A', 'dynamic'));
+  const { said } = await quiet(() => deploy(p.root, e));
+  assert.equal(said, '');
+  assert.equal(onN8n(e, 'A').settings.timeSavedMode, 'dynamic');
+  assert.deepEqual(puts(e), [['A', 'dynamic']]);
+  assert.deepEqual(changes(await plan(p.root, e)), []);
+  assert.deepEqual(await marks(e), []);
+}, ['2.49', '3.3']);
+
+onEach('a refused timeSavedMode is left out, and is no change for ever', async (p, e) => {
+  for (const [id, name] of [['a', 'A'], ['b', 'B']]) p.workflow(id, timed(name, 'dynamic'));
+  const first = await quiet(() => deploy(p.root, e));
+  assert.deepEqual(puts(e), [['A', 'dynamic'], ['A', undefined], ['B', undefined]]);
+  assert.equal(first.said.match(WARNED)!.length, 2, 'once for each workflow');
+  assert.equal(onN8n(e, 'A').settings.timeSavedMode, undefined);
+  assert.deepEqual(await marks(e), ['a', 'b']);
+  assert.deepEqual(changes(await plan(p.root, e)), []);
+
+  // Sent again for another change: the mark stays.
+  p.workflow('a', wf('A', [start, set('More')], { settings: { timeSavedMode: 'dynamic' } }));
+  await quiet(() => deploy(p.root, e));
+  assert.deepEqual(await marks(e), ['a', 'b']);
+
+  // The files change the value, or drop it: the mark goes.
+  // An n8n without the key has nothing to change for that alone, so the workflow is
+  // sent, and its mark removed, only with its next change.
+  p.workflow('a', wf('A', [start], { settings: { timeSavedMode: 'fixed' } }));
+  p.workflow('b', wf('B', [start, set('More')]));
+  const second = await quiet(() => deploy(p.root, e));
+  assert.equal(second.said, '');
+  assert.deepEqual(await marks(e), []);
+  assert.deepEqual(changes(await plan(p.root, e)), []);
+}, ['2.14', '2.22']);
+
+onEach('a refused timeSavedMode "fixed" needs no word', async (p, e) => {
+  p.workflow('a', timed('A', 'fixed'));
+  const { said } = await quiet(() => deploy(p.root, e));
+  assert.equal(said, '');
+  assert.deepEqual(puts(e), [['A', 'fixed'], ['A', undefined]]);
+  assert.deepEqual(await marks(e), []);
+  assert.deepEqual(changes(await plan(p.root, e)), []);
+}, ['2.14', '2.22']);
+
+// The editor of an n8n before 2.33 can store the setting that its API refuses. Whatever
+// n8n stores then, n8c cannot change it: said once, and no change after that.
+onEach('a refused timeSavedMode settles as well when n8n stores another value', async (p, e) => {
+  p.workflow('a', wf('A', [start]));
+  p.workflow('b', wf('B', [start]));
+  p.workflow('c', timed('C', 'dynamic'));
+  await quiet(() => deploy(p.root, e));
+  onN8n(e, 'A').settings.timeSavedMode = 'fixed';
+  onN8n(e, 'B').settings.timeSavedMode = 'dynamic';
+  onN8n(e, 'C').settings.timeSavedMode = 'dynamic';
+  p.workflow('a', timed('A', 'dynamic'));
+  p.workflow('b', timed('B', 'fixed'));
+  p.workflow('c', wf('C', [start])); // taken out of the files: n8c would clear it with "fixed"
+  const state = await plan(p.root, e);
+  assert.deepEqual(changes(state), ['workflows:a:update', 'workflows:b:update', 'workflows:c:update']);
+  assert.deepEqual(state.resources.map((r) => r.fields), [['settings.timeSavedMode'], ['settings.timeSavedMode'], ['settings.timeSavedMode']]);
+  const { said } = await quiet(() => apply(p.root, e, state));
+  assert.deepEqual(said.match(/workflow "\w" (was saved without settings\.timeSavedMode|keeps settings\.timeSavedMode "dynamic" on n8n)/g),
+    ['workflow "A" was saved without settings.timeSavedMode', 'workflow "B" keeps settings.timeSavedMode "dynamic" on n8n', 'workflow "C" keeps settings.timeSavedMode "dynamic" on n8n']);
+  assert.match(said, /so n8c cannot set it to "fixed"\. `n8c plan` does not list it as a change again\./);
+  assert.deepEqual(['A', 'B', 'C'].map((n) => onN8n(e, n).settings.timeSavedMode), ['fixed', 'dynamic', 'dynamic']);
+  assert.deepEqual(changes(await plan(p.root, e)), []);
+
+  // Sent again for another change: still nothing to list, and nothing new to say for B.
+  p.workflow('a', wf('A', [start, set('More')], { settings: { timeSavedMode: 'dynamic' } }));
+  p.workflow('b', wf('B', [start, set('More')], { settings: { timeSavedMode: 'fixed' } }));
+  const again = await quiet(() => deploy(p.root, e));
+  assert.equal(again.said.match(/keeps settings\.timeSavedMode/g)?.length, 1);
+  assert.deepEqual(changes(await plan(p.root, e)), []);
+}, ['2.14', '2.22']);
+
+test('n8n 2.14 refuses a description and timeSavedMode: both are left out, with one request each', async () => {
+  const p = project();
+  try {
+    const e = environment('2.14');
+    for (const [id, name] of [['a', 'A'], ['b', 'B']]) p.workflow(id, timed(name, 'dynamic', { description: 'Text' }));
+    const { said } = await quiet(() => deploy(p.root, e));
+    assert.equal(puts(e).length, 4);
+    assert.equal(said.match(/"A" was saved without its description/g)!.length, 1);
+    assert.equal(said.match(/"A" was saved without settings\.timeSavedMode/g)!.length, 1);
+    assert.deepEqual(changes(await plan(p.root, e)), []);
+
+    // n8n is upgraded: the next update of a workflow brings the setting along.
+    const newer = copy(e, '2.49');
+    p.workflow('a', wf('A', [start, set('More')], { description: 'Text', settings: { timeSavedMode: 'dynamic' } }));
+    await deploy(p.root, newer);
+    assert.equal(onN8n(newer, 'A').settings.timeSavedMode, 'dynamic');
+    assert.deepEqual(await marks(newer), ['b']);
+    assert.deepEqual(changes(await plan(p.root, newer)), []);
   } finally { p.done(); }
 });

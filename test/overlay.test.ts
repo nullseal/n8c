@@ -1278,6 +1278,10 @@ test('checkOverlay: a replace key made from a variable is not printed', async ()
   });
 });
 
+test('applyOverlay: an overlay may set settings.timeSavedMode', () => {
+  assert.equal((applyOverlay('workflows', 'wf-1', workflow(), { settings: { timeSavedMode: 'dynamic' } }).body as any).settings.timeSavedMode, 'dynamic');
+});
+
 test('applyOverlay: checks an overlay that did not come from loadOverlay', () => {
   const cases: [any, RegExp][] = [
     [{ active: { 'wf-1': undefined } }, /^Error: overlay: active\["wf-1"\] is undefined/],

@@ -356,3 +356,54 @@ test('a cause that is a plain object or number is passed on without anything but
     check(e.cause);
   }
 });
+
+// ---- publicationStatus and serverVersion
+
+test('publicationStatus: an n8n without the endpoint is asked once, and a missing workflow is an error of its own', async () => {
+  for (const answer of [{ status: 404, text: '{"message":"Version not found"}' }, { status: 405, text: '{"message":"GET method not allowed"}' }]) {
+    const { client, calls } = make(() => ({ ok: false, ...answer }));
+    assert.equal(await client.publicationStatus('1'), undefined);
+    assert.equal(await client.publicationStatus('2'), undefined);
+    assert.deepEqual(calls, [['GET', 'https://n8n.test/api/v1/workflows/1/publication-status', undefined]]);
+  }
+  let answer: any = { ok: false, status: 404, text: '{"message":"Workflow with ID \\"1\\" does not exist"}' };
+  const { client } = make(() => answer);
+  await assert.rejects(client.publicationStatus('1'), (e: any) => e.status === 404 && /does not exist/.test(e.message));
+  answer = { ok: false, status: 500, text: 'boom' };
+  await assert.rejects(client.publicationStatus('1'), (e: any) => e.status === 500);
+  answer = { body: { status: 'published' } };
+  assert.deepEqual(await client.publicationStatus('1'), { status: 'published' });
+});
+
+// A client whose n8n answers openapi.yml in these pieces; `read` counts those taken.
+function spec(pieces: string[], status = 200) {
+  const seen = { url: '', init: undefined as any, read: 0 };
+  const body = new ReadableStream({
+    pull(c) { if (seen.read < pieces.length) c.enqueue(new TextEncoder().encode(pieces[seen.read++])); else c.close(); },
+  }, { highWaterMark: 0 });
+  const client = new TestClient('https://n8n.test', 'KEY', (async (url: string, init: any) => { Object.assign(seen, { url, init }); return new Response(body, { status }); }) as any);
+  return { client, seen };
+}
+
+test('serverVersion reads the version n8n states, and no more of the file than that takes', async () => {
+  const { client, seen } = spec(['openapi: 3.0.0\ninfo:\n  title: n8n\n  x-n8n-ver', 'sion: 2.5', '0.18\n  license:\n', 'paths:\n', 'more']);
+  assert.equal(await client.serverVersion(), '2.50.18');
+  assert.equal(seen.url, 'https://n8n.test/api/v1/openapi.yml');
+  assert.equal(seen.init.headers?.['X-N8N-API-KEY'], undefined, 'n8n serves it without a key');
+  assert.equal(seen.read, 3);
+  assert.equal(await spec(["info:\n  x-n8n-version: '3.3.0-rc.1'\r\n"]).client.serverVersion(), '3.3.0-rc.1');
+  assert.equal(await spec(['info:\n  x-n8n-version: 3.8.0']).client.serverVersion(), '3.8.0', 'the last line of the file');
+});
+
+test('serverVersion is undefined when n8n does not state it, and when it cannot be read', async () => {
+  const none = spec(['openapi: 3.0.0\ninfo:\n  title: n8n\n', 'paths:\n  x-n8n-version: 1.0.0\n', 'more']);
+  assert.equal(await none.client.serverVersion(), undefined);
+  assert.equal(none.seen.read, 2, 'nothing after paths: is read');
+  assert.equal(await spec(['<html><body>Sign in</body></html>']).client.serverVersion(), undefined);
+  assert.equal(await spec([]).client.serverVersion(), undefined);
+  assert.equal(await spec(['info:\n  x-n8n-version: 3.8.0\n'], 503).client.serverVersion(), undefined);
+  const drops = new TestClient('https://n8n.test', 'KEY', (async () => { throw new TypeError('fetch failed'); }) as any);
+  assert.equal(await drops.serverVersion(), undefined);
+  const empty = new TestClient('https://n8n.test', 'KEY', (async () => new Response(null)) as any);
+  assert.equal(await empty.serverVersion(), undefined);
+});

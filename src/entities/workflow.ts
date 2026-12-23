@@ -49,7 +49,7 @@ function writableOnly(b: any): any {
 // update leaves out, so taking a setting or a field out of the files changes nothing
 // on n8n by itself. These settings can be cleared by sending the value that means
 // n8n's default; anything else stays until the files name a new value.
-export const UNSET_SETTINGS: Readonly<Record<string, unknown>> = { errorWorkflow: 'DEFAULT', timezone: 'DEFAULT', executionTimeout: -1 };
+export const UNSET_SETTINGS: Readonly<Record<string, unknown>> = { errorWorkflow: 'DEFAULT', timezone: 'DEFAULT', executionTimeout: -1, timeSavedMode: 'fixed' };
 
 const has = (o: unknown, k: string): boolean => isRecord(o) && Object.hasOwn(o, k) && o[k] !== undefined;
 const hasDescription = (o: unknown): boolean => isRecord(o) && stripManagedMarker(o.description) !== '';
@@ -90,6 +90,19 @@ export function descriptionMark(localId: string, description: unknown): string {
   return checksum([localId, stripManagedMarker(description)]);
 }
 
+// The same for settings.timeSavedMode, which n8n before 2.33 refuses.
+export const REFUSED_SETTINGS = 'refusedSettings';
+export function settingMark(localId: string, value: unknown): string {
+  return checksum([localId, 'settings.timeSavedMode', value]);
+}
+
+// Workflows that n8n lists as published and whose start apply could not confirm:
+// "failed" when n8n reported that triggers did not start, "unclear" when it did not say
+// how it went. Plan lists such a workflow until an apply confirms it, and sending it
+// again makes n8n start its triggers again. "unclear" also means that the version
+// before may still be the one that runs.
+export const UNSTARTED = 'unstartedWorkflows';
+
 // What a push sends for one workflow, and whether it may be sent: credential
 // bindings mapped to this environment's credentials, only the writable keys,
 // workflow references replaced with this environment's IDs, then forbidden text
@@ -123,6 +136,13 @@ export async function prepareWorkflow(ctx: EntityContext, localId: string, body:
   if (isRecord(out.settings)) for (const k of removedFromFiles(opts.previous, out, opts.server).unset) out.settings[k] = UNSET_SETTINGS[k];
   if (opts.plan && opts.server !== undefined && hasDescription(out) && !hasDescription(opts.server)) {
     if ((await ctx.getDefinitions(REFUSED_DESCRIPTIONS))[localId] === descriptionMark(localId, out.description)) delete out.description;
+  }
+  // A refused setting cannot be changed on this n8n, whatever it stores: no change.
+  if (opts.plan && opts.server !== undefined && has(out.settings, 'timeSavedMode')) {
+    if ((await ctx.getDefinitions(REFUSED_SETTINGS))[localId] === settingMark(localId, out.settings.timeSavedMode)) {
+      const theirs = (opts.server as any).settings?.timeSavedMode;
+      if (theirs === undefined) delete out.settings.timeSavedMode; else out.settings.timeSavedMode = theirs;
+    }
   }
   const label = `workflow "${localId}"`;
   const lines = refLines(label, ctx.env, r, lookups);

@@ -12,7 +12,15 @@ import { isDeepStrictEqual } from 'node:util';
 // and transfers (any projectId or shared), folders, the credential schema endpoint,
 // and the keys allowed inside nodes, nodeGroups, pinData and settings.customTelemetryTags.
 
-export type FakeN8nVersion = '2.14' | '2.22' | '2.49' | '3.3';
+export type FakeN8nVersion = '2.14' | '2.22' | '2.49' | '3.3' | '3.8';
+// What becomes of one publication: a publish, or an update of a published workflow.
+export interface FakePublication {
+  status?: 'published' | 'failed' | 'partial' | 'not_published' | 'in_progress'; // how it ends (default published); in_progress: never
+  message?: string;   // why a trigger did not start
+  failed?: string[];  // the names of the triggers that did not start (default: all of them)
+  previous?: number;  // how many status answers still describe the publication before this one (default 0)
+  polls?: number;     // how many answers after those say in_progress (default 1)
+}
 export type FakeFailure = { status: number; body?: unknown } | 'lost-before' | 'lost-after';
 
 export interface FakeN8n {
@@ -20,6 +28,10 @@ export interface FakeN8n {
   fetch: typeof fetch;
   workflows: Map<string, any>;        // full server-side rows
   credentials: Map<string, any>;      // including data, so tests can check what was sent
+  // 3.8: how the next publications of the workflow of that name end, one each, in order.
+  // Every other one ends published. Only the status endpoint tells: the publish and the
+  // update answer 200, and the workflow lists as published, whatever happens.
+  nextPublications(name: string, ...ends: FakePublication[]): void;
   calls: { method: string; path: string; body?: any }[];
   // The next `times` matching calls (default 1; Infinity for all) fail. 'lost-before': throws, nothing happened.
   // 'lost-after': the change is made, then the answer is lost (throws).
@@ -30,7 +42,10 @@ export interface FakeN8n {
 // schemas, settings, nodeGroups, /publish, the error workflow check on update, the
 // 409 on deleting a published workflow), except that Cron and Interval still start
 // runs. Where a comment below says 3.3, 2.49 does the same unless it says otherwise.
-const VERSIONS: FakeN8nVersion[] = ['2.14', '2.22', '2.49', '3.3'];
+// 3.8 is 3.3 plus GET /workflows/{id}/publication-status (checked live at 3.8.0).
+const VERSIONS: FakeN8nVersion[] = ['2.14', '2.22', '2.49', '3.3', '3.8'];
+// What n8n states in its openapi.yml, from 2.49.0 on.
+const STATED: Partial<Record<FakeN8nVersion, string>> = { '2.49': '2.49.0', '3.3': '3.3.0', '3.8': '3.8.0' };
 const PAGE = 100; // n8n's default page size for the Public API lists
 const ID_LENGTH = 16; // n8n's IDs are 16-character nanoids
 // The keys n8n's workflow schema takes (2.x: additionalProperties false; 3.3: a
@@ -268,11 +283,50 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     }
     return problems.length ? badRequest(`Cannot publish workflow: ${problems.join('; ')}. Please publish all referenced sub-workflows first.`) : undefined;
   }
+
+  // 3.8 starts the triggers after it has answered, and tells how that went on request.
+  // Not modelled: that an unpublish is in_progress for a moment as well.
+  const scripted = new Map<string, FakePublication[]>();
+  const publications = new Map<string, { versionId: string; before: any; end: FakePublication }>();
+  // The status once the last publication is over, or for ever in_progress.
+  function ending(row: any): any {
+    const none = { status: 'not_published', versionId: null, liveVersionId: null, pendingVersionId: null, errorMessage: null, triggers: [] };
+    const last = publications.get(row.id);
+    const { status = 'published', message = 'The trigger did not start', failed } = last?.end ?? {};
+    if (row.activeVersionId == null || status === 'not_published') return none;
+    const versionId = last?.versionId ?? row.activeVersionId; // no publication: a row a test put in the map
+    if (status === 'in_progress') return { ...none, status, versionId, pendingVersionId: versionId, liveVersionId: last!.before.liveVersionId, triggers: last!.before.triggers };
+    const triggers = (versions.get(versionId) ?? row.nodes).filter(canStart).map((n: any) => {
+      const down = status !== 'published' && (failed?.includes(n.name) ?? true);
+      return { nodeId: n.id, status: down ? 'failed' : 'activated', errorMessage: down ? message : null };
+    });
+    const errorMessage = status === 'published' ? null
+      : status === 'failed' ? message : `Some triggers failed to activate: ${(failed ?? []).map((n) => `"${n}": ${message}`).join('; ')}`;
+    return { status, versionId, liveVersionId: status === 'failed' ? null : versionId, pendingVersionId: null, errorMessage, triggers };
+  }
+  function publicationStatus(id: string, row: any): Reply {
+    // Before 3.7 the path matches GET /workflows/{id}/{versionId}.
+    if (!atLeast('3.8')) return { status: 404, body: { message: 'Version not found' } };
+    if (!row) return { status: 404, body: { message: `Workflow with ID "${id}" does not exist` } };
+    const last = publications.get(id);
+    if (last && row.activeVersionId != null) {
+      const { previous = 0, polls = 1 } = last.end;
+      if (previous > 0) { last.end.previous = previous - 1; return ok(last.before); }
+      if (polls > 0) {
+        last.end.polls = polls - 1;
+        return ok({ ...last.before, status: 'in_progress', versionId: last.versionId, pendingVersionId: last.versionId, errorMessage: null });
+      }
+    }
+    return ok(ending(row));
+  }
+
   // Publishing and unpublishing leave updatedAt as it was, as n8n does.
   function publish(row: any): Reply {
     const refused = publishRefusal(row);
     if (refused) return refused;
+    const before = ending(row);
     Object.assign(row, { activeVersionId: row.versionId, active: true });
+    publications.set(row.id, { versionId: row.versionId, before, end: { ...scripted.get(row.name)?.shift() } });
     return ok(row);
   }
   function unpublish(row: any): Reply {
@@ -405,6 +459,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
       if (method === 'DELETE') return deleteWorkflow(id, row);
       return undefined;
     }
+    if (method === 'GET' && action === 'publication-status') return publicationStatus(id, row);
     if (method !== 'POST') return undefined;
     // /activate and /deactivate on every version; /publish and /unpublish from 3.x.
     if ((action === 'publish' || action === 'unpublish') && !atLeast('2.49')) return postNotAllowed();
@@ -430,6 +485,10 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   function route(method: string, path: string, body: unknown): Reply {
     const noRule: Reply = { status: 404, body: { message: `fake n8n has no rule for ${method} ${path}` } };
     const url = new URL(path, 'http://fake');
+    if (method === 'GET' && path === '/api/v1/openapi.yml') {
+      const stated = STATED[opts.version];
+      return ok(`openapi: 3.0.0\ninfo:\n  title: n8n Public API\n  version: 1.1.1\n${stated ? `  x-n8n-version: ${stated}\n` : ''}servers:\n  - url: /api/v1\npaths:\n  /audit: {}\n`);
+    }
     const m = url.pathname.match(/^\/api\/v1\/(workflows|credentials)(?:\/([^/]+))?(?:\/([^/]+))?$/);
     if (!m) return noRule;
     const [, kind, id, action] = m;
@@ -480,6 +539,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   };
 
   return {
+    nextPublications: (name, ...ends) => { scripted.set(name, [...(scripted.get(name) ?? []), ...ends]); },
     base, fetch: fakeFetch as typeof fetch, workflows, credentials, calls,
     fail(match, how, times = 1) {
       if (!(Number.isInteger(times) || times === Infinity) || times < 1) throw new Error(`fake n8n: fail() times must be a positive whole number or Infinity, not ${times}`);

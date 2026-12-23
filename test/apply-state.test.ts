@@ -40,6 +40,8 @@ async function startFake() {
         res.end(JSON.stringify(payload));
       };
       if ([...failing].some((f) => `${method} ${url}`.startsWith(f))) return send(503, { message: 'service unavailable' });
+      // as n8n before 3.7, which has no publication status
+      if (method === 'GET' && url.endsWith('/publication-status')) return send(404, { message: 'Version not found' });
       if (method === 'GET' && url.startsWith('/api/v1/workflows')) return send(200, { data: workflows, nextCursor: null });
       if (method === 'POST' && url === '/api/v1/workflows') {
         const w = { ...body, id: `W${++wfSeq}`, active: false, updatedAt: stamp() };

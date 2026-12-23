@@ -63,8 +63,8 @@ test('push whitelists settings keys — drops n8n UI-only extras (400 additional
   // Outside the default environment a workflow is named by its token, not a raw ID.
   const settings = { executionOrder: 'v1', errorWorkflow: '{{n8c:workflow:w}}', callerPolicy: 'workflowsFromSameOwner', availableInMCP: true, binaryMode: 'separate', timeSavedMode: 'fixed' };
   await workflow.pushToServer!(ctx, [{ localId: 'w', name: 'W', body: { name: 'W', nodes: [], connections: {}, settings } }], { w: 'changed' });
-  assert.deepEqual(Object.keys(pushed[0].settings).sort(), ['availableInMCP', 'callerPolicy', 'errorWorkflow', 'executionOrder'], 'kept API-accepted keys (incl. availableInMCP)');
-  for (const bad of ['binaryMode', 'timeSavedMode']) assert.ok(!(bad in pushed[0].settings), `${bad} (not in schema) dropped`);
+  assert.deepEqual(Object.keys(pushed[0].settings).sort(), ['availableInMCP', 'callerPolicy', 'errorWorkflow', 'executionOrder', 'timeSavedMode'], 'kept API-accepted keys (incl. availableInMCP)');
+  assert.ok(!('binaryMode' in pushed[0].settings), 'binaryMode (not in schema) dropped');
 });
 
 test('push strips node keys to the API-accepted set (drops createdAt/updatedAt/UI-only)', async () => {

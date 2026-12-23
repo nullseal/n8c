@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { computePlan, planMisfit, type State } from '../../src/engine/state.ts';
-import { applyFromState } from '../../src/engine/apply-state.ts';
+import { applyFromState, type ApplyOptions } from '../../src/engine/apply-state.ts';
 import { verifyBeforeApply } from '../../src/engine/verify.ts';
 import { MemoryStore } from '../../src/store/memory.ts';
 import { createN8nClient, type N8nVersion } from '../../src/n8n/index.ts';
@@ -47,7 +47,7 @@ export function project() {
 // ---- an environment --------------------------------------------------------------
 
 // The client a project's n8nVersion gives for each n8n.
-export const CLIENT: Record<FakeN8nVersion, N8nVersion> = { '2.14': '2', '2.22': '2', '2.49': '2', '3.3': '3' };
+export const CLIENT: Record<FakeN8nVersion, N8nVersion> = { '2.14': '2', '2.22': '2', '2.49': '2', '3.3': '3', '3.8': '3' };
 
 // server: what answers the client, the fake or the fake with projects. home: the project
 // of each item; one that is not in here belongs to the API key's own project.
@@ -121,13 +121,13 @@ export const changes = (state: State): string[] => state.resources.filter((r) =>
 
 // One run of `n8c apply` on a state as it is on disk: the same checks, then the apply,
 // with every state write kept in e.saved.
-export async function apply(root: string, e: Env, state: State, opts: { message?: string } = {}): Promise<State> {
+export async function apply(root: string, e: Env, state: State, opts: Omit<ApplyOptions, 'onProgress'> = {}): Promise<State> {
   e.saved = JSON.stringify(state);
   const read: State = JSON.parse(e.saved);
   assert.equal(planMisfit(read, e.ctx), undefined);
   const gate = await verifyBeforeApply(e.ctx, read);
   assert.deepEqual([gate.decision, gate.drift, gate.error], ['proceed', [], undefined]);
-  return applyFromState(e.store, root, e.ctx, read, { ...opts, wait: async () => {}, onProgress: (s) => { e.saved = JSON.stringify(s); } });
+  return applyFromState(e.store, root, e.ctx, read, { wait: async () => {}, ...opts, onProgress: (s) => { e.saved = JSON.stringify(s); } });
 }
 export const savedState = (e: Env): State => JSON.parse(e.saved!);
 

@@ -101,6 +101,12 @@ test('prepareWorkflow: a setting the files dropped is cleared where n8n lets it 
     assert.deepEqual(r.body.settings, { errorWorkflow: 'DEFAULT', timezone: 'DEFAULT' }, 'executionTimeout is not on n8n any more; saveManualExecutions n8n keeps');
     const settingsAsString = await prepareWorkflow(e.ctx, 'w', { name: 'W', nodes: [], connections: {}, settings: 'none' }, {}, { plan: true, previous, server });
     assert.equal(settingsAsString.body.settings, 'none', 'nothing is put into settings that are not an object');
+    // timeSavedMode: "fixed" is n8n's default, and what clears "dynamic".
+    const timed = { name: 'W', nodes: [], connections: {}, settings: { timeSavedMode: 'dynamic' } };
+    const mode = async (onN8n: unknown) => (await prepareWorkflow(e.ctx, 'w', { name: 'W', nodes: [], connections: {} }, {}, { plan: true, previous: timed, server: { settings: onN8n } })).body.settings;
+    assert.deepEqual(await mode({ timeSavedMode: 'dynamic' }), { timeSavedMode: 'fixed' });
+    assert.deepEqual(await mode({}), {}, 'an n8n that never stored it is sent nothing');
+    assert.deepEqual(removedFromFiles(timed, { settings: {} }, { settings: { timeSavedMode: 'fixed' } }), { unset: ['timeSavedMode'], kept: [] }, 'not reported as kept');
   } finally { p.done(); }
 });
 

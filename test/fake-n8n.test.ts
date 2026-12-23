@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fakeN8n, type FakeN8n } from './helpers/fake-n8n.ts';
+import { fakeN8n, type FakeN8n, type FakeN8nVersion } from './helpers/fake-n8n.ts';
 import { N8nClientV2 } from '../src/n8n/v2.ts';
 import { N8nClientV3 } from '../src/n8n/v3.ts';
 
@@ -18,8 +18,8 @@ async function call(n8n: FakeN8n, method: string, path: string, body?: unknown):
   return { status: res.status, body: text ? JSON.parse(text) : undefined };
 }
 
-const one = (version: '2.14' | '2.22' | '2.49' | '3.3' = '3.3') => fakeN8n({ base: 'https://one.example.com', version, idPrefix: 'one' });
-const two = (version: '2.14' | '2.22' | '2.49' | '3.3' = '3.3') => fakeN8n({ base: 'https://two.example.com', version, idPrefix: 'two' });
+const one = (version: FakeN8nVersion = '3.3') => fakeN8n({ base: 'https://one.example.com', version, idPrefix: 'one' });
+const two = (version: FakeN8nVersion = '3.3') => fakeN8n({ base: 'https://two.example.com', version, idPrefix: 'two' });
 
 // The smallest body n8n's workflow schema accepts.
 const wf = (name: string, extra: Record<string, unknown> = {}) => ({ name, nodes: [], connections: {}, settings: {}, ...extra });
@@ -168,9 +168,9 @@ test('two instances share no state', async () => {
 
 // ---- What a workflow body may hold
 
-const VERSIONS = ['2.14', '2.22', '2.49', '3.3'] as const;
-// 2.49 follows 3.3's rules, Cron and Interval aside (see the fake).
-const newer = (v: string): boolean => v === '2.49' || v === '3.3';
+const VERSIONS = ['2.14', '2.22', '2.49', '3.3', '3.8'] as const;
+// 2.49 and 3.8 follow 3.3's rules, Cron and Interval aside (see the fake).
+const newer = (v: string): boolean => v !== '2.14' && v !== '2.22';
 const ADDITIONAL = 'request/body must NOT have additional properties';
 // What n8n's schema marks read-only, on every version; 3.3 adds activeVersionId.
 const READ_ONLY = ['id', 'active', 'createdAt', 'updatedAt', 'isArchived', 'versionId', 'triggerCount', 'meta', 'tags', 'activeVersion'];
@@ -674,7 +674,7 @@ test('publish needs an enabled node that can start the workflow, on every versio
   const only2x = ['n8n-nodes-base.cron', 'n8n-nodes-base.interval'];
   for (const v of VERSIONS) {
     const n8n = one(v);
-    for (const nodes of [...refused, ...(v === '3.3' ? only2x.map((type) => [node('Old', type)]) : [])]) {
+    for (const nodes of [...refused, ...(v === '3.3' || v === '3.8' ? only2x.map((type) => [node('Old', type)]) : [])]) {
       const a = await create(n8n, wf('A', { nodes }));
       for (const verb of newer(v) ? ['activate', 'publish'] : ['activate']) {
         const r = await publish(n8n, a.id, verb);
@@ -683,7 +683,7 @@ test('publish needs an enabled node that can start the workflow, on every versio
       }
       assert.equal(n8n.workflows.get(a.id).activeVersionId, null);
     }
-    for (const type of v === '3.3' ? accepted : [...accepted, ...only2x]) {
+    for (const type of v === '3.3' || v === '3.8' ? accepted : [...accepted, ...only2x]) {
       const a = await create(n8n, wf('A', { nodes: [node('Start', type, { disabled: false })] }));
       assert.equal((await publish(n8n, a.id)).status, 200, `${v} ${type}`);
     }
@@ -867,7 +867,7 @@ test('update of a published workflow whose check fails is 400, with the new cont
 const ERROR_TRIGGER = { id: 'error', name: 'Error Trigger', type: 'n8n-nodes-base.errorTrigger', typeVersion: 1, position: [0, 0], parameters: {} };
 
 // A published error workflow and a workflow that may point at it.
-async function errorSetup(version: '2.14' | '2.22' | '2.49' | '3.3' = '3.3', handler: Record<string, any> = {}) {
+async function errorSetup(version: FakeN8nVersion = '3.3', handler: Record<string, any> = {}) {
   const n8n = one(version);
   const e = await create(n8n, wf('Handler', { nodes: [ERROR_TRIGGER], ...handler }));
   const a = await create(n8n, wf('A'));
@@ -969,7 +969,7 @@ test('archive is 405 on 2.14, whether or not the workflow exists', async () => {
 });
 
 test('archive works from 2.22: the workflow is archived and unpublished', async () => {
-  for (const version of ['2.22', '2.49', '3.3'] as const) {
+  for (const version of ['2.22', '2.49', '3.3', '3.8'] as const) {
     const n8n = one(version);
     const a = await create(n8n, pwf('A'));
     const on = (await publish(n8n, a.id)).body;
@@ -1331,5 +1331,59 @@ test('2.49: like 2.22, except where n8n 2.49.0 has 3.3\'s rules; Cron and Interv
   for (const type of ['n8n-nodes-base.cron', 'n8n-nodes-base.interval']) {
     const c = await create(n8n, wf('E', { nodes: [node('Old', type)] }));
     assert.equal((await publish(n8n, c.id, 'publish')).status, 200, type);
+  }
+});
+
+// ---- What n8n says of its background work, and of its own version
+
+const settled = async (n8n: FakeN8n, id: string) => (await call(n8n, 'GET', `${W}/${id}/publication-status`)).body;
+const NOT_PUBLISHED = { status: 'not_published', versionId: null, liveVersionId: null, pendingVersionId: null, errorMessage: null, triggers: [] };
+
+test('3.8 reports on a publication: in progress at first, then how it ended', async () => {
+  const n8n = one('3.8');
+  const a = await create(n8n, pwf('A'));
+  const triggers = [{ nodeId: 'trigger', status: 'activated', errorMessage: null }];
+  assert.deepEqual(await settled(n8n, a.id), NOT_PUBLISHED);
+  await publish(n8n, a.id, 'publish');
+  assert.deepEqual(await settled(n8n, a.id), { ...NOT_PUBLISHED, status: 'in_progress', versionId: a.versionId, pendingVersionId: a.versionId });
+  const first = { status: 'published', versionId: a.versionId, liveVersionId: a.versionId, pendingVersionId: null, errorMessage: null, triggers };
+  assert.deepEqual(await settled(n8n, a.id), first);
+
+  // An update: the publication before it still shows, then nothing runs any more.
+  n8n.nextPublications('A', { status: 'failed', message: 'no token', previous: 1, polls: 2 }, { status: 'partial', failed: ['Other'], message: 'no', polls: 0 }, { status: 'in_progress', polls: 0 });
+  const row = pwf('A') as any;
+  const other = { ...row.nodes[0], id: 'other', name: 'Other' };
+  const b = (await call(n8n, 'PUT', `${W}/${a.id}`, { ...row, nodes: [...row.nodes, other] })).body;
+  assert.equal(b.activeVersionId, b.versionId, 'the update answers as if all went well');
+  assert.deepEqual(await settled(n8n, a.id), first);
+  for (let n = 0; n < 2; n++) assert.deepEqual(await settled(n8n, a.id), { ...first, status: 'in_progress', versionId: b.versionId, pendingVersionId: b.versionId });
+  const down = (nodeId: string, errorMessage: string) => ({ nodeId, status: 'failed', errorMessage });
+  const failed = { status: 'failed', versionId: b.versionId, liveVersionId: null, pendingVersionId: null, errorMessage: 'no token', triggers: [down('trigger', 'no token'), down('other', 'no token')] };
+  assert.deepEqual(await settled(n8n, a.id), failed);
+  await publish(n8n, a.id, 'publish');
+  const partial = { ...failed, status: 'partial', liveVersionId: b.versionId, errorMessage: 'Some triggers failed to activate: "Other": no', triggers: [...triggers, down('other', 'no')] };
+  assert.deepEqual(await settled(n8n, a.id), partial);
+  await publish(n8n, a.id, 'publish');
+  for (let n = 0; n < 3; n++) assert.deepEqual(await settled(n8n, a.id), { ...partial, status: 'in_progress', pendingVersionId: b.versionId, errorMessage: null });
+  await publish(n8n, a.id, 'unpublish');
+  assert.deepEqual(await settled(n8n, a.id), NOT_PUBLISHED);
+  assert.deepEqual(await call(n8n, 'GET', `${W}/none/publication-status`), { status: 404, body: { message: 'Workflow with ID "none" does not exist' } });
+});
+
+test('before 3.8 the publication status is 404 "Version not found", whether or not the workflow exists', async () => {
+  for (const v of VERSIONS.filter((v) => v !== '3.8')) {
+    const n8n = one(v);
+    const a = await create(n8n, wf('A'));
+    for (const id of [a.id, 'none']) assert.deepEqual(await call(n8n, 'GET', `${W}/${id}/publication-status`), { status: 404, body: { message: 'Version not found' } }, v);
+  }
+});
+
+test('openapi.yml states the version from 2.49 on', async () => {
+  const stated: Record<string, string | undefined> = { '2.49': '2.49.0', '3.3': '3.3.0', '3.8': '3.8.0' };
+  for (const v of VERSIONS) {
+    const n8n = one(v);
+    const text = await (await n8n.fetch(`${n8n.base}/api/v1/openapi.yml`)).text();
+    assert.match(text, /^openapi: 3\.0\.0\ninfo:\n/);
+    assert.equal(/^info:\n(?: .*\n)*?  x-n8n-version: (.*)\n/m.exec(text)?.[1], stated[v], v);
   }
 });

@@ -219,6 +219,9 @@ A workflow is `changed` when any of these differ from the server: a node, the
 `active` flag, the workflow `name`, `connections`, `description`, `nodeGroups`, or a
 `settings` key your files actually set. `plan` names the parts that differ in
 parentheses, e.g. `~ workflow  [id]  MKD_ Orders  (name, load_prompts)`.
+A workflow whose start an apply could not confirm is listed too, as `(triggers not started)` or
+`(start of triggers not confirmed)`, until an apply confirms it
+(see [n8n versions](#n8n-versions)).
 n8n's workflow list has no `description`, so `plan` and `pull` read each workflow
 once more (`GET /workflows/{id}`, 8 at a time) to compare and keep it; `pull` writes
 it to the workflow's `metadata.json`. In a workflow without a `nodes/` folder, a
@@ -236,7 +239,7 @@ defaults, and diffing those would leave every workflow permanently "changed").
   applied version had, the files no longer have, and n8n still has. n8n merges an update into
   what it has, so most settings stay on n8n when a file stops naming them: `plan` lists those
   as `the files no longer name these, and n8n keeps them on update` and does not count them as
-  a change. Only `errorWorkflow`, `timezone` and `executionTimeout` are cleared.
+  a change. Only `errorWorkflow`, `timezone`, `executionTimeout` and `timeSavedMode` are cleared.
 - It leaves out what n8n adds by itself (its default settings, a `webhookId`, an `id` on a node
   that had none, an empty `nodeGroups`) and the cached name and URL of a resource locator.
 - Under a changed workflow it separates `changes in your files` from `changed on n8n`, each
@@ -499,6 +502,59 @@ unpublish the workflow in n8n first **and** set `active: false` in its file (the
 it and hit the same 403 before any deactivate step), then run `n8c pull` to record the version n8n already saved
 (a fresh `plan` is a no-op there, so n8c's database would never learn of it). Any other 403 (for example a key
 without `workflow:update`, where n8n saved nothing) comes back as n8n's own error, unchanged.
+
+**Whether a published workflow runs.** Publishing a workflow, or updating a published one, makes n8n start
+its triggers. What `apply` learns about that depends on the n8n version:
+
+| n8n | What n8n does | What `apply` does |
+|---|---|---|
+| up to 2.39 | Starts the triggers before it answers, and refuses the call when one does not start. | The row fails with n8n's error. |
+| 2.40 to 3.6 | Answers first and starts the triggers afterwards (its default). It lists the workflow as published whatever happens, and its API does not report how the start went. | It cannot check. It ends with one line that names the workflows it published, or updated while they were published: `⚠ n8n 2.50.18 does not report through its API whether triggers started …`. Check those in n8n. |
+| 3.7 and later | The same, and it reports the start through `GET /workflows/{id}/publication-status`. | It reads that report after every publish and every update of a published workflow, and waits for the result for up to 120 seconds. |
+
+The line on n8n 2.40 to 3.6 needs n8n to state its version, which it does from 2.49 on (in
+`/api/v1/openapi.yml`). On n8n 2.40 to 2.48 n8c cannot tell and says nothing.
+
+On n8n 3.7 and later:
+
+- A workflow whose triggers did not start fails its row, with n8n's reason and the names of the trigger
+  nodes: `n8n did not start the triggers of this workflow (…). Not started: "On Message".` The exit code
+  is 1, and workflows that call it are not published.
+- n8n still lists that workflow as published, with the content of your files, so n8c remembers the failed
+  start. Fix the cause, then run `n8c plan` and `n8c apply` again. `plan` lists the workflow as
+  `(triggers not started)` until an apply confirms that it runs, and sending it again makes n8n start
+  the triggers again.
+- When n8n does not say how the start went (no result after 120 seconds, or the report cannot be read),
+  the row fails and `plan` lists the workflow as `(start of triggers not confirmed)`. The version before
+  may still be the one that runs. Until an apply confirms the workflow, a run in which it fails again
+  unpublishes and deletes nothing: `not deleted, because workflow "X" failed and n8c cannot tell which of
+  its versions n8n runs`.
+- Each workflow that goes live costs two more requests and about a quarter of a second, more when
+  n8n is slow to start its triggers.
+- The API key needs `workflow:read` to read the report. Without it the rows are done, and `apply` ends
+  with a line that says n8n refused to tell.
+
+An n8n server that runs with `N8N_USE_WORKFLOW_PUBLICATION_SERVICE=false` starts the triggers before it
+answers, as n8n up to 2.39 does, and refuses a publish that fails. n8c cannot see that setting, so on
+n8n 2.49 to 3.6 it prints its line all the same.
+
+**Workflow settings.** n8c sends the settings that n8n's API takes and leaves out the rest. Two of them
+depend on the n8n version:
+
+- `timeSavedMode` is taken from n8n 2.33 on. Older versions refuse the key, so n8c sends the workflow
+  again without it and warns: `workflow "X" was saved without settings.timeSavedMode`. It remembers the
+  refused value for that workflow and environment, and `plan` does not list it as a change again.
+  `fixed`, n8n's default, means the same as no setting: it is no change against an n8n without the
+  setting, and it is dropped without a warning.
+- `redactCallerExecutions` (n8n 2.46 and later) is not sent. An n8n without a paid license stores it
+  when a workflow is created and ignores it on every update, so a `plan` with it would never settle.
+  Set it in n8n.
+
+**Rate limit.** n8n 2.47 and later can limit the API calls of a key (off by default). When n8n answers
+429, n8c prints `⚠ n8n's rate limit is reached: waiting 60 s`, waits as long as n8n asks (between
+1 second and 2 minutes each time) and sends the request again. Requests that run at the same time share
+one wait. After 5 waits for the same request n8c gives up, with n8n's error. n8n refuses such a request
+before it does anything, so nothing is sent twice.
 
 ## Storage backends
 
@@ -918,7 +974,9 @@ The order of work:
 4. Called workflows go first: the new ones are published, and the published ones updated
    (n8n publishes a published workflow again on every update). Workflows that call each other
    in a circle are sent with the closing call disabled, published, and sent again with the
-   final content. If the apply stops in between, the next run finishes that.
+   final content. If the apply stops in between, the next run finishes that. On n8n 3.7 and
+   later, each workflow that goes live is confirmed before the next one is sent
+   (see [n8n versions](#n8n-versions)).
 5. Workflows are unpublished, then deleted (archived on n8n 2.15 and later). Credentials are
    deleted last.
 
@@ -933,6 +991,12 @@ What a run does when something goes wrong:
   when the plan was made. If there is one, it is used. If there are several, n8c stops that
   row and says what to check on n8n. If n8n cannot be asked, the message says that the next
   `n8c apply` looks for it first.
+- A workflow whose triggers n8n did not start (reported by n8n 3.7 and later) fails its row,
+  and what calls it is not published. The next `n8c plan` lists it until an apply confirms
+  that it runs.
+- While n8n has not said which version of a workflow runs, nothing is unpublished or deleted.
+- A workflow that the plan saw running, and that n8n lists as unpublished when the plan is
+  applied again, is published again. n8n unpublishes a workflow whose start it gives up on.
 - Error text stored in the state file is masked.
 
 Before it writes anything, `apply` refuses, with one message each, a plan that was made for
@@ -1054,6 +1118,15 @@ These are known, and wait for a later release.
 - **Keys an older n8n refuses** (`nodeGroups` with content, the settings `redactionPolicy` and
   `customTelemetryTags`) are still sent, so a tree pulled from n8n 2.49 that uses them fails
   on 2.22.
+- **n8n 2.40 to 2.48 give `apply` no way to confirm a publish,** and no way to know that: they
+  start triggers after they have answered, report nothing, and do not state their version.
+  n8c says nothing there. Check a published workflow in n8n.
+- **A workflow that stops running outside an apply** (a trigger that fails when n8n restarts,
+  for example) is not seen: n8n lists it as published, and `plan` compares content.
+- **The setting `redactCallerExecutions` is not sent** (see [n8n versions](#n8n-versions)).
+- **A very low rate limit on n8n makes n8c slow, and can still fail a command.** With a limit
+  of 3 calls a minute for one endpoint, `plan` reads 3 workflows a minute. n8c reads 8 workflows
+  at a time and gives up on a request after 5 waits.
 - **A missing or empty `n8c/workflow-ids.json` does not stop a plan** outside the default
   environment. IDs in ordinary text then go through unnoticed.
 - **The "files changed since the plan" check ignores every key named `id`,** so it misses a
@@ -1190,8 +1263,8 @@ npx c8 report --reporter=html    # then open coverage/index.html
 
 `scripts/live-smoke.mjs` runs the compiled CLI against a real n8n in Docker. It authors a credential,
 a workflow and a `src/` unit, then checks through n8n's own API that plan, apply, publishing,
-credential rotation, drift detection, drafts, `restore`, `pull`, descriptions, projects, `--destroy`
-and a wrong API key all behave as documented. Each run starts a throwaway n8n with its port bound to
+`settings.timeSavedMode`, credential rotation, drift detection, drafts, `restore`, `pull`, descriptions,
+projects, `--destroy`, a trigger that cannot start and a wrong API key all behave as documented. Each run starts a throwaway n8n with its port bound to
 127.0.0.1, creates an owner account and an API key inside it, and removes the container at the end.
 It needs the docker CLI pointed at a running engine (with Rancher Desktop, set
 `DOCKER_HOST=unix://$HOME/.rd/docker.sock`); the first run of a version pulls its image, about 2 GB.
@@ -1204,8 +1277,10 @@ node scripts/live-smoke.mjs 2.14.2 5683 2
 ```
 
 It exits 1 when any check fails and prints where its full log is. Checks for features an n8n release
-lacks are adjusted by version: no workflow description before 2.16, no archive endpoint before 2.15.
-Run it against a new n8n release before relying on n8c there.
+lacks are adjusted by version: no workflow description before 2.16, no archive endpoint before 2.15, no
+`settings.timeSavedMode` before 2.33. The check of a trigger that cannot start uses a Telegram trigger
+with a made-up token and goes by what that n8n does: it reports the start, refuses the publish, or does
+neither. Run it against a new n8n release before relying on n8c there.
 
 ## License
 

@@ -9,7 +9,7 @@ import { apply, call, changes, connect, copy, deploy, endState, environment, fai
 // An apply that is stopped anywhere and run again ends as one that was never stopped:
 // the same on n8n and in the store, with nothing made twice.
 
-const CLIENTS: [FakeN8nVersion, N8nVersion][] = [['2.14', '2'], ['2.22', '2'], ['2.49', '2'], ['2.49', '3'], ['3.3', '3']];
+const CLIENTS: [FakeN8nVersion, N8nVersion][] = [['2.14', '2'], ['2.22', '2'], ['2.49', '2'], ['2.49', '3'], ['3.3', '3'], ['3.8', '3']];
 const cred = (name: string, value: string) => ({ name, type: 'httpHeaderAuth', data: { name: 'X-Api-Key', value } });
 const using = (id: string, extra: any = {}) => set(`Use ${id}`, {}, { credentials: { httpHeaderAuth: { id, name: id } }, ...extra });
 

@@ -10,7 +10,7 @@ import { listEntity } from './engine/list.ts';
 import { pullEntity, isKindChanged, commitPullGeneration, assertIdListFor } from './engine/pull.ts';
 import { exportDocs, planVersion, refForm, writeExport, type ExportPlan, type Kept, type Units } from './engine/transfer.ts';
 import { hostLines, readTree } from './engine/apply.ts';
-import type { State } from './engine/state.ts';
+import type { State, Resource } from './engine/state.ts';
 import type { EntityContext } from './entities/types.ts';
 import { assertDatabaseForEnv } from './store/store.ts';
 import { buildSources, unitOverrides } from './engine/build.ts';
@@ -132,7 +132,8 @@ function printPlanSummary(state: { summary: any; resources: any[]; orphans?: any
 
 // Print an apply result: one line per applied item (and per failure), then a
 // summary. Items are looked up from the state's resources for kind/name/action.
-function printApplied(state: { resources: any[]; applied: { ok: string[]; failed: { localId: string; error: string }[] } | null }): void {
+// `warning`: a line for stderr, right before the summary.
+function printApplied(state: { resources: any[]; applied: { ok: string[]; failed: { localId: string; error: string }[] } | null }, warning?: string): void {
   const a = state.applied; if (!a) return;
   const byId = new Map(state.resources.map((r) => [r.localId, r]));
   for (const localId of a.ok) {
@@ -145,6 +146,7 @@ function printApplied(state: { resources: any[]; applied: { ok: string[]; failed
     const r = byId.get(f.localId);
     console.error(`  ${styleStatus('failed')} ✗ ${KIND_TO_SINGULAR[r?.kind] ?? ''} ${r?.name ?? f.localId} — ${maskSecrets(f.error)}`);
   }
+  if (warning) console.error(warning);
   console.log(`Apply complete: ${a.ok.length} applied, ${a.failed.length} failed.`);
   if (a.failed.length) process.exitCode = 1;
 }
@@ -152,12 +154,31 @@ function printApplied(state: { resources: any[]; applied: { ok: string[]; failed
 // The end of an apply, by `apply` and `restore --apply`. The baseline is refreshed
 // to "now" before it is saved — otherwise a retry after a partial failure could see
 // this apply's OWN writes as drift. When n8n cannot be read, what it answered to each
-// write, which the state already has, has to do.
-async function finishApply(ctx: EntityContext, done: State): Promise<void> {
+// write, which the state already has, has to do. `unconfirmed`: what was published on an
+// n8n that does not report whether it runs (see ApplyOptions.onUnconfirmed).
+async function finishApply(ctx: EntityContext, done: State, unconfirmed: Set<Resource>): Promise<void> {
   const { writeState } = await import('./engine/state.ts');
   done.serverFacts = await refreshedServerFacts(ctx) ?? done.serverFacts;
   writeState(process.cwd(), ctx.env, done);
-  printApplied(done);
+  printApplied(done, await unconfirmedWarning(ctx, unconfirmed));
+}
+
+// Only n8n 2.40 to 3.6 starts triggers after it has answered without reporting on them,
+// unless that is turned off there, which n8c cannot see. n8n before 2.40 starts them
+// before it answers, and refuses a publish that fails: nothing to tell. So does n8n 3.7
+// and later where it has no report; there only a key that may not read the report is
+// worth a word. n8n before 2.49 does not state its version: n8c cannot know.
+async function unconfirmedWarning(ctx: EntityContext, unconfirmed: Set<Resource>): Promise<string | undefined> {
+  if (!unconfirmed.size) return undefined;
+  const version = await ctx.n8n!.serverVersion();
+  const [major, minor] = (version ?? '0.0').split('.').map(Number);
+  const names = [...unconfirmed].map((r) => `"${r.name}"`).join(', ');
+  if (major > 3 || (major === 3 && minor >= 7)) {
+    const refused = ctx.n8n!.statusRefused;
+    return refused && `  ⚠ n8n refused to tell this API key whether triggers started (${refused}), so n8c could not confirm that these workflows run: ${names}. Check them in n8n, or give the key the scope workflow:read.`;
+  }
+  if (major !== 3 && !(major === 2 && minor >= 40)) return undefined;
+  return `  ⚠ n8n ${version} does not report through its API whether triggers started (n8n 3.7 and later do), and by default it starts them after it has answered. n8c could not confirm that these workflows run: ${names}. Check them in n8n.`;
 }
 
 
@@ -482,10 +503,12 @@ export function buildProgram(): Command {
         }
 
         writeState(process.cwd(), ctx.env, state);
+        const unconfirmed = new Set<Resource>();
         const done = await applyFromState(store, root, ctx, state, {
           message: opts.message, onProgress: (s) => { writeState(process.cwd(), ctx.env, s); },
+          onUnconfirmed: (row) => { unconfirmed.add(row); },
         });
-        await finishApply(ctx, done);
+        await finishApply(ctx, done, unconfirmed);
       } finally { await store.close(); }
     });
 
@@ -718,10 +741,12 @@ export function buildProgram(): Command {
         printPlanSummary(state);
         writeState(process.cwd(), ctx.env, state);
         // Saved as it goes, as by apply: a create whose answer is lost is looked up next time.
+        const unconfirmed = new Set<Resource>();
         const done = await applyFromState(store, root, ctx, state, {
           message: `restore ${ref}`, onProgress: (s) => { writeState(process.cwd(), ctx.env, s); },
+          onUnconfirmed: (row) => { unconfirmed.add(row); },
         });
-        await finishApply(ctx, done);
+        await finishApply(ctx, done, unconfirmed);
       } finally { await store.close(); }
     });
 

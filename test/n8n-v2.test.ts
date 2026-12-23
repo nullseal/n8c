@@ -19,7 +19,7 @@ function make(Cls: typeof N8nClientV2, responder: (method: string, url: string, 
     const status = r.status ?? 200;
     return new Response(status === 204 ? null : r.text ?? JSON.stringify(r.body ?? {}), { status });
   };
-  return { calls, client: new Cls('https://n8n.test', 'KEY', fetchImpl as any, projectId) };
+  return { calls, client: new Cls('https://n8n.test', 'KEY', fetchImpl as any, projectId, { wait: async () => {} }) };
 }
 
 // A client whose req() throws `err`: lets a test prove updateWorkflow passes on
@@ -423,7 +423,8 @@ for (const [name, Cls] of classes) {
     ['workflow', (c: N8nClientV2) => c.createWorkflow({ name: 'X' })],
     ['credential', (c: N8nClientV2) => c.createCredential({ name: 'X' })],
   ] as const) {
-    test(`${name}: create ${what}: a lost connection, a timeout, a 408, a 5xx and an answer that is not JSON are unclear; any other refusal is clear`, async () => {
+    test(`${name}: create ${what}: a lost connection, a timeout, a 408, a 5xx and an answer that is not JSON are unclear; any other refusal is clear`, async (t) => {
+      t.mock.method(console, 'error', () => {}); // the 429 is sent again first, with a line for each wait
       const failing = (thrown: unknown) => new Cls('https://n8n.test', 'KEY', (async () => { throw thrown; }) as any);
       assert.equal((await rejection(create(failing(new TypeError('fetch failed'))))).unclear, true);
       const timeout = await rejection(create(failing(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))));
@@ -499,3 +500,82 @@ test('listWorkflows({ everywhere: true }) leaves the project out, and only a V2 
   assert.equal(make(N8nClientV2).client.createsElsewhere, false);
   assert.equal(make(N8nClientV3, undefined, 'PROJ1').client.createsElsewhere, false);
 });
+
+// n8n before 2.33 refuses settings.timeSavedMode; newer ones word an unknown key in two more ways.
+const UNKNOWN_SETTING = ['must NOT have additional properties', "Unrecognized key(s) in object: 'timeSavedMode'", 'Unrecognized key: "timeSavedMode"']
+  .map((words) => ({ status: 400, text: JSON.stringify({ message: `request/body/settings ${words}` }) }));
+const mode = (name: string, timeSavedMode: string, extra: Record<string, unknown> = {}) => ({ name, ...extra, settings: { executionOrder: 'v1', timeSavedMode } });
+const refusesMode = (refusal = UNKNOWN_SETTING[0]) => (_m: string, _u: string, body?: any): Reply => (body?.settings?.timeSavedMode !== undefined ? refusal : { body: { id: 'W1' } });
+const WARNING = (name: string) => `  ⚠ workflow "${name}" was saved without settings.timeSavedMode: this n8n refuses it (n8n takes it from 2.33 on). The setting stays in your files, and \`n8c plan\` does not list it as a change again.`;
+const stderr = (t: any): string[] => {
+  const errs: string[] = [];
+  t.mock.method(console, 'error', (...a: unknown[]) => { errs.push(a.join(' ')); });
+  return errs;
+};
+
+for (const [i, refusal] of UNKNOWN_SETTING.entries()) {
+  test(`V2: timeSavedMode refused (wording ${i + 1}) is left out, then and in every later call`, async (t) => {
+    const errs = stderr(t);
+    const { client, calls } = make(N8nClientV2, refusesMode(refusal));
+    assert.equal(client.timeSavedModeRefused, false);
+    await client.updateWorkflow('W1', mode('A', 'dynamic'));
+    await client.updateWorkflow('W2', mode('B', 'dynamic'));
+    await client.createWorkflow(mode('C', 'fixed'));
+    assert.deepEqual(calls.map((c) => c[2].settings), [
+      { executionOrder: 'v1', timeSavedMode: 'dynamic' }, { executionOrder: 'v1' }, { executionOrder: 'v1' }, { executionOrder: 'v1' },
+    ]);
+    assert.equal(client.timeSavedModeRefused, true);
+    assert.deepEqual(errs, [WARNING('A'), WARNING('B')], 'dropping the default needs no word');
+  });
+}
+
+test('V2: a 400 that names another settings key is not sent again', async (t) => {
+  const errs = stderr(t);
+  for (const words of ['Unrecognized key: "color"', "Unrecognized key(s) in object: 'color'"]) {
+    const refusal = { status: 400, text: JSON.stringify({ message: `request/body/settings ${words}` }) };
+    const { client, calls } = make(N8nClientV2, () => refusal);
+    assert.equal((await rejection(client.updateWorkflow('W1', mode('A', 'dynamic')))).status, 400);
+    assert.equal(calls.length, 1, words);
+    assert.equal(client.timeSavedModeRefused, false);
+  }
+  assert.deepEqual(errs, []);
+});
+
+// n8n before 2.33 does not say which key it refuses.
+test('V2: a 400 for another unknown settings key propagates', async (t) => {
+  const errs = stderr(t);
+  const { client, calls } = make(N8nClientV2, () => UNKNOWN_SETTING[0]);
+  assert.equal((await rejection(client.updateWorkflow('W1', mode('A', 'dynamic')))).status, 400);
+  assert.equal(calls.length, 2);
+  assert.equal(client.timeSavedModeRefused, false);
+  await rejection(client.updateWorkflow('W2', { name: 'B', settings: {} }));
+  await rejection(client.updateWorkflow('W3', { name: 'C' }));
+  assert.equal(calls.length, 4, 'nothing to leave out: not sent again');
+  assert.deepEqual(errs, []);
+});
+
+test('V2: any other failure of a body with timeSavedMode is not retried', async () => {
+  const { client, calls } = make(N8nClientV2, () => ({ status: 500, text: 'request/body/settings must NOT have additional properties' }));
+  await rejection(client.updateWorkflow('W1', mode('A', 'dynamic')));
+  assert.equal(calls.length, 1);
+});
+
+// n8n 2.14 refuses both keys and reports one of them per answer.
+for (const first of ['description', 'timeSavedMode']) {
+  test(`V2: description and timeSavedMode both refused, ${first} reported first: three requests, then one`, async (t) => {
+    const errs = stderr(t);
+    const { client, calls } = make(N8nClientV2, (m, u, body) => {
+      const asked = [refusesDescription, refusesMode()];
+      if (first === 'timeSavedMode') asked.reverse();
+      return asked.map((ask) => ask(m, u, body)).find((r) => r.status === 400) ?? { body: { id: 'W1' } };
+    });
+    await client.updateWorkflow('W1', mode('A', 'dynamic', { description: 'Text' }));
+    assert.equal(calls.length, 3);
+    await client.updateWorkflow('W2', mode('B', 'dynamic', { description: 'Text' }));
+    assert.equal(calls.length, 4);
+    assert.deepEqual(calls[3][2], { name: 'B', settings: { executionOrder: 'v1' } });
+    assert.equal(errs.filter((e) => e.includes('"A" was saved without its description')).length, 1);
+    assert.equal(errs.filter((e) => e === WARNING('A')).length, 1);
+    assert.equal(errs.length, 4);
+  });
+}

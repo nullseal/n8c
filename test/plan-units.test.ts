@@ -7,6 +7,7 @@ import { MemoryStore } from '../src/store/memory.ts';
 import { computePlan } from '../src/engine/state.ts';
 import { applyFromState } from '../src/engine/apply-state.ts';
 import { pullEntity } from '../src/engine/pull.ts';
+import { diffPushedFields } from '../src/engine/plan.ts';
 import { exportDocs } from '../src/engine/transfer.ts';
 import { workflow } from '../src/entities/workflow.ts';
 
@@ -125,4 +126,15 @@ test('after a pull rewrites the workflow into one apply.ts, a unit edit still pl
     await applyFromState(store, nroot, ctx, state);
     assert.match(serverCode(n8n), /v: 2/, 'the unit code reached n8n');
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// "fixed" is what the editor writes for "no setting": n8n reads a missing value so.
+test('timeSavedMode: "fixed" is no setting on either side; "dynamic" is one', () => {
+  const body = (mode?: string) => ({ settings: mode === undefined ? {} : { timeSavedMode: mode } });
+  const listed = ['settings.timeSavedMode'];
+  assert.deepEqual(diffPushedFields(body('dynamic'), body()), listed);
+  assert.deepEqual(diffPushedFields(body('dynamic'), body('fixed')), listed);
+  assert.deepEqual(diffPushedFields(body('fixed'), body('dynamic')), listed);
+  assert.deepEqual(diffPushedFields(body('fixed'), body()), []);
+  assert.deepEqual(diffPushedFields(body(), body('fixed')), []);
 });

@@ -64,3 +64,17 @@ test('exportDocs: credential refs without an id are ignored; an unmapped ref on 
       (e: Error) => e.message.startsWith('workflow "w2": credential RAW1 has no localId mapping.'));
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('a copy from n8n with timeSavedMode "fixed" does not differ from files without it; "dynamic" does', async () => {
+  const { planExport } = await import('../src/engine/transfer.ts');
+  const root = mkdtempSync(join(tmpdir(), 'n8c-'));
+  const ctx = { env: 'staging', isDefaultEnv: false, getDefinitions: async () => ({}) } as any;
+  try {
+    mkdirSync(join(root, 'workflows', 'w1'), { recursive: true });
+    writeFileSync(join(root, 'workflows', 'w1', 'metadata.json'), '{"name":"flow"}\n');
+    writeFileSync(join(root, 'workflows', 'w1', 'apply.ts'), "export default { name: 'flow', nodes: [], connections: {} };\n");
+    const copy = (timeSavedMode: string) => ({ localId: 'w1', name: 'flow', checksum: 'x', body: { name: 'flow', nodes: [], connections: {}, settings: { timeSavedMode } } });
+    assert.deepEqual((await planExport(workflow, root, [copy('fixed')], ctx)).kept, []);
+    assert.equal((await planExport(workflow, root, [copy('dynamic')], ctx)).kept[0].what, 'differs from n8n in settings.timeSavedMode');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

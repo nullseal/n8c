@@ -1,6 +1,6 @@
 {
   "name": "@nullseal/n8c",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Terraform-style, code-first CLI to version and deploy n8n workflows, prompts and credentials from a database, and to install and operate the n8n server.",
   "type": "module",
   "license": "MIT",

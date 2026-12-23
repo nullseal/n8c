@@ -15,7 +15,7 @@ re-check those when that code changes. The diagrams use Mermaid 11 syntax, which
 | environment | one n8n with its own database, env file and n8n ids, chosen with `-e <name>`; the **default environment** is `defaultEnv` in `n8c.config.json` (`default` when absent). Every environment shares one tree of files |
 | overlay | `n8c.overlay.<env>.ts` next to `n8c.config.json`: what differs in one environment (diagram 16) |
 | token | `{{n8c:workflow:<localId>}}`: how a file names another workflow; replaced by the environment's n8n id when a body is compared or pushed |
-| definitions | per-env mapping localId → n8n id (credentials: `{ id, name, updatedAt }`; workflows: the id string); also, under the kind `refusedDescriptions`, the workflow descriptions an n8n refused |
+| definitions | per-env mapping localId → n8n id (credentials: `{ id, name, updatedAt }`; workflows: the id string); also three records of what an apply learned about a workflow, each under its own kind: `refusedDescriptions` (a description an n8n refused), `refusedSettings` (a `settings.timeSavedMode` an n8n refused) and `unstartedWorkflows` (a published workflow whose start was not confirmed: `failed` or `unclear`) |
 | live doc | the last applied or pulled body of an entity, as stored in the DB |
 | version, generation | a snapshot of one kind's live docs under a `versionId`; one apply or pull snapshots every kind under the same `versionId`, which `n8c list` shows as one generation |
 | state file | `.states/n8c.state.json` (env `default`) or `.states/n8c.state.<env>.json`: the frozen plan, the environment, n8n host and database it was made for (`target`), its server baseline and the apply result; apply rewrites it after every step |
@@ -167,6 +167,13 @@ flowchart TD
   `cachedResultUrl` are no change.
 - A workflow description n8n refused in an earlier apply and that has not changed since is left out of the
   desired body (`refusedDescriptions`, diagram 15), so it does not plan as a change again.
+- The same holds for a `settings.timeSavedMode` that n8n refused (`refusedSettings`): the desired value
+  becomes what n8n stores, or nothing. `fixed`, n8n's default, compares as no setting (`NOT_STORED`), and a
+  `timeSavedMode` the files dropped is cleared by sending `fixed` (`UNSET_SETTINGS`).
+- n8n lists a workflow as published also when its triggers did not start, with the content of the files, so
+  there is nothing to compare. A workflow that `unstartedWorkflows` names, that the files want active and
+  that would otherwise be identical is planned as an update with the one part `triggers not started` or
+  `start of triggers not confirmed` (diagram 17).
 - A plan warns about a workflow n8n would refuse to publish: an active workflow whose enabled Execute
   Workflow node calls a workflow that is inactive, or excluded or without a folder here and shown inactive
   by n8n (`unpublishable` in `state.ts`).
@@ -1013,6 +1020,25 @@ flowchart TD
   after an n8n upgrade it is still not sent until it is edited or something else in the workflow changes. If
   the retry fails as well, its error propagates. n8n 3.x and 2.33+, which `N8nClientV3`'s create targets, all
   accept a description.
+- `settings.timeSavedMode` goes the same way in `sendWorkflow`. n8n before 2.33 refuses the key with 400
+  "request/body/settings must NOT have additional properties", which does not name it; later versions word
+  an unknown settings key as "Unrecognized key(s) in object: 'x'" or "Unrecognized key: "x"", and count only
+  when they name `timeSavedMode`. The body is sent again without the key, and one flag
+  (`timeSavedModeRefused`) has every later call leave it out. Dropping `fixed` needs no warning from the
+  client. Apply records the refused value where a plan would list it again (`markSetting`,
+  `refusedSettings`), and warns itself when the files say `fixed` and n8n stores another value: an editor
+  before 2.33 could write the setting that the API refuses.
+- n8n 2.47+ can limit API calls per key and answers 429 before it does anything, so `send` repeats reads
+  and writes alike. It waits as long as `Retry-After` says (seconds or an HTTP date), else until
+  `X-RateLimit-Reset`, else 10 seconds, each wait kept between 1 second and 2 minutes, and gives up after 5
+  waits for one request. Requests that run at the same time share one wait (`pause`), with one line on
+  stderr. The wait and the clock can be handed in (`ClientOptions`), which the tests do.
+- `publicationStatus` reads `GET /workflows/{id}/publication-status` (n8n 3.7+). It returns nothing when
+  this n8n does not report: before 3.7 the path belongs to `GET /workflows/{id}/{versionId}`, which answers
+  404 "Version not found", and from 3.7 on n8n answers 404 where it starts triggers before it answers a
+  publish. A 403 returns nothing too and is kept in `statusRefused`. Either is asked once per client. A 404
+  that says the workflow does not exist is an error. `serverVersion` reads the `x-n8n-version` line of
+  `/api/v1/openapi.yml` (from 2.49 on), without the API key, and only the start of that file.
 - A create that n8n may have carried out (no HTTP status, 408 or a 5xx) is marked `unclear` on the error, and a
   failed move of a new item says with `removed` whether the item was deleted again; apply reads both
   (`noClearAnswer`, diagram 18). With `n8nProjectId` set, `createsElsewhere` is true on V2: a new item is first
@@ -1099,6 +1125,11 @@ flowchart TD
     S2 -.->|"stopped between the two versions<br/>of a circle's workflow"| FIN["the next apply finishes it: it is live with a call<br/>disabled, and the message says so"]
     S2 -.->|"n8n 2.49 and 3.x publish in the background:<br/>an errorWorkflow set at once<br/>is refused for a moment"| PAT["repeated a few times with pauses<br/>(ApplyRun.patiently) before it counts as failed"]
     D1 -.->|"a delete is refused for a moment<br/>after an unpublish"| PAT
+    S2 -.->|"after every publish and every update<br/>of a workflow n8n runs"| CNF["confirmStarted: reads n8n's report on the version<br/>just sent until it runs, with pauses of 250, 500,<br/>1000, 2000, then 2000 ms, for at most 120 s"]
+    CMP -.->|"an update of a workflow n8n runs"| CNF
+    CNF -.->|"failed, partial, not_published"| NS["the row fails with n8n's reason and the names of<br/>the triggers; remembered as failed (unstartedWorkflows)"]
+    CNF -.->|"no result in time, a report that cannot be read,<br/>or a report on another version"| UNC["the row fails; remembered as unclear:<br/>nothing is unpublished or deleted while it fails"]
+    CNF -.->|"this n8n does not report"| UNK["the row is done; onUnconfirmed hands it to the CLI,<br/>which names it in one line where n8n 2.40 to 3.6<br/>states its version"]
 ```
 
 - A new workflow is never published as a shell. A workflow that calls itself is no circle (n8n allows it), but
@@ -1112,8 +1143,20 @@ flowchart TD
   `settings.errorWorkflow` names. No body or value is stored.
 - A workflow whose update failed, and that is live, is still named by what it calls: n8c does not unpublish or
   delete a workflow such a workflow still uses (`stillNamedBy`).
+- n8n 2.40+ answers a publish, and an update of a published workflow, before it has started the triggers,
+  and lists the workflow as published whatever happens. `confirmStarted` waits for n8n's report on the
+  version n8n named in its answer: `published` counts only with that version as `liveVersionId`, `failed`
+  and `partial` only for that `versionId`. What calls the workflow is sent after it is confirmed.
+- A start that is not confirmed is remembered in the definitions (`unstartedWorkflows`, `markStart`) and
+  forgotten once one is confirmed, or the workflow is unpublished. Plan goes by it (diagram 2).
+  `unclear` means that n8n did not say which version runs: its copy is then no guide to what the running
+  version names, so while such a workflow's row fails, `stillNamedBy` holds back every unpublish and delete.
+  Because the record is in the database, this also holds in a later run.
+- A workflow that the plan saw running, that the files want active, and that n8n lists as unpublished when
+  the plan is applied again, is published again (`stopped` in `readWorkflows`): n8n unpublishes a workflow
+  whose start it gives up on, and before 2.40 one whose update it refuses.
 
-**Source:** `src/engine/apply-state.ts` (`carryOut`, `sendCredential`), `src/engine/apply-workflows.ts` (`readWorkflows`, `createShells`, `sendWorkflows`, `orderOf`, `deleteWorkflows`, `markDescription`), `src/engine/apply-run.ts` (`ApplyRun`: `create`, `call`, `change`, `patiently`, `done`, `removed`), `src/engine/publish-order.ts` (`publishOrder`), `src/entities/workflow.ts` (`preparePush`), `src/engine/state.ts` (`resolvePromptDocs`), `src/engine/plan.ts` (`refsOf`).
+**Source:** `src/engine/apply-state.ts` (`carryOut`, `sendCredential`), `src/engine/apply-workflows.ts` (`readWorkflows`, `createShells`, `sendWorkflows`, `orderOf`, `deleteWorkflows`, `stillNamedBy`, `markDescription`, `markSetting`, `markStart`), `src/engine/apply-run.ts` (`ApplyRun`: `create`, `call`, `change`, `patiently`, `confirmStarted`, `done`, `removed`), `src/cli.ts` (`unconfirmedWarning`), `src/engine/publish-order.ts` (`publishOrder`), `src/entities/workflow.ts` (`preparePush`), `src/engine/state.ts` (`resolvePromptDocs`), `src/engine/plan.ts` (`refsOf`).
 
 ## 18. Resuming an apply
 

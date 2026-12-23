@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.8.2
+
+### Upgrading from 0.8.1: what you will notice
+
+- **An `apply` that passed before can now fail a row**, on n8n 3.7 and later. n8n answers a publish
+  before it has started the triggers, and lists the workflow as published even when a trigger did not
+  start. `apply` now reads n8n's report and fails that row with n8n's reason. The workflow did not run
+  before either: n8c just did not know.
+- **`apply` takes a little longer on n8n 3.7 and later:** two more requests and about a quarter of a
+  second for each workflow that goes live. n8n took about 15 seconds to report a trigger that could
+  not reach its service. n8c waits for n8n's result for at most 120 seconds per workflow.
+- **On n8n 2.49 to 3.6, `apply` can end with a new line** before `Apply complete`. It names the workflows
+  that were published, or updated while published, because that n8n does not report whether their
+  triggers started. Nothing failed. Check those workflows in n8n.
+- **`plan` can list `settings.timeSavedMode` once** for a workflow whose files set it to `dynamic`: the
+  setting is sent now. On n8n before 2.33, which refuses it, the apply warns for each such workflow,
+  and later plans are clean.
+- **`pull` writes `timeSavedMode` to `metadata.json`** where n8n has it. n8n's editor stores `fixed` when
+  the settings dialog is saved, so many workflows get one new line. `fixed` is n8n's default and is no
+  change anywhere.
+- **A `timeSavedMode` taken out of the files is cleared on n8n** (set to `fixed`). Before, n8n kept it.
+- **A 429 from n8n no longer fails the command.** n8c prints `⚠ n8n's rate limit is reached: waiting
+  60 s`, waits and goes on.
+- **A workflow that n8n unpublished is published again** when its plan is applied again. Before, the
+  second run saved it as a draft and reported the row as applied.
+- The API key needs `workflow:read` on n8n 3.7 and later to read the report. `plan` needs it already.
+- No change to the database schema and none to the state file. n8c keeps two new records for each
+  environment in the database it already uses (`refusedSettings` and `unstartedWorkflows`).
+
+### Fixed
+
+- **`apply` reported a workflow as applied although n8n had not started its triggers.** From n8n 2.40
+  on, n8n answers a publish, and an update of a published workflow, with 200 before the triggers start,
+  and lists the workflow as published whatever happens. A trigger that could not start (a wrong
+  credential, a service that cannot be reached) left a workflow that never ran, with a green apply.
+  - On n8n 3.7 and later `apply` reads `GET /workflows/{id}/publication-status` after every publish and
+    every update of a published workflow. A workflow that does not start fails its row:
+    `n8n did not start the triggers of this workflow (<n8n's reason>). Not started: "<node>".`
+    Workflows that call it are not published.
+  - n8n lists such a workflow as published with the content of your files, so a plan would show no
+    change. n8c remembers the failed start, and `plan` lists the workflow as `(triggers not started)`
+    until an apply confirms that it runs. Sending it again makes n8n start the triggers again.
+  - When n8n does not say how the start went (nothing after 120 seconds, or the report cannot be read),
+    the row fails and `plan` lists the workflow as `(start of triggers not confirmed)`. A run in which
+    that workflow fails again unpublishes and deletes nothing, because the version before may still be
+    the one that runs.
+  - On n8n 2.40 to 3.6, which has no such report, `apply` names what it could not confirm (see above).
+    The line needs n8n to state its version, so it appears from n8n 2.49 on.
+- **The workflow setting `timeSavedMode` was never sent.** n8n's API takes it from 2.33 on. n8n before
+  2.33 refuses the key: n8c then sends the workflow again without it, warns, remembers the refused value
+  for that workflow and environment, and does not list it as a change again.
+- **A 429 from n8n ended the command.** n8n 2.47 and later can limit API calls per key. n8c now waits as
+  long as n8n asks (`Retry-After`, between 1 second and 2 minutes) and sends the request again, at most
+  5 times for one request. Requests that run at the same time share one wait.
+- **A live workflow that n8n lists as unpublished when its plan is applied again was saved as a draft**
+  and reported as applied. n8n unpublishes a workflow whose start it gives up on, and before 2.40 one
+  whose update it refuses. The second run now publishes it again.
+
+### Not changed, and why
+
+- The setting `redactCallerExecutions` (n8n 2.46 and later) is still not sent. An n8n without a paid
+  license stores it when a workflow is created and ignores it on every update, so a plan with it would
+  never settle.
+- On n8n 2.40 to 2.48 `apply` cannot confirm a publish and cannot know that it should: those versions
+  start triggers after they have answered and do not state their version.
+
 ## 0.8.1
 
 ### Upgrading from 0.8.0: what you will notice

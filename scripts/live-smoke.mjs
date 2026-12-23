@@ -11,8 +11,11 @@
 // Needs the docker CLI pointed at a running engine (DOCKER_HOST or a docker
 // context); the first run of a version pulls its n8nio/n8n image (about 2 GB).
 // Checks for features an n8n version lacks are adjusted by version: no workflow
-// description before 2.16, no archive endpoint before 2.15. Exits 1 when any check
-// fails. The full log (every n8c command and its output) goes to a temp folder.
+// description before 2.16, no archive endpoint before 2.15, no settings.timeSavedMode
+// before 2.33. The check of a trigger that cannot start goes by what this n8n does:
+// it reports the start (3.7+), refuses the publish at once, or does neither. Exits 1
+// when any check fails. The full log (every n8c command and its output) goes to a
+// temp folder.
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, statSync, existsSync } from 'node:fs';
 import { join, relative } from 'node:path';
@@ -31,6 +34,7 @@ const atLeast = (maj, min) => MAJ > maj || (MAJ === maj && MIN >= min);
 // creating and take it when updating, which is how n8c sends it.
 const HAS_DESCRIPTION = atLeast(2, 16);
 const HAS_ARCHIVE = atLeast(2, 15);     // POST /workflows/{id}/archive arrived in 2.15
+const HAS_TIME_SAVED_MODE = atLeast(2, 33); // settings.timeSavedMode: older n8n refuses the key
 const CLI = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 if (!existsSync(CLI)) { console.error(`${CLI} not found: run \`npm run build\` first`); process.exit(2); }
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -290,6 +294,34 @@ await step('rename + settings.timezone reach n8n', async () => {
   check('plan afterwards is clean', p2.changes.length === 0, p2.changes.join('; '));
 });
 
+await step('settings.timeSavedMode reaches n8n, or is left out where n8n refuses it; plan then settles', async () => {
+  const env = { SMOKE_API_TOKEN: SECRET1 };
+  editJson(join(wfDir, 'metadata.json'), (m) => ({ ...m, settings: { ...m.settings, timeSavedMode: 'dynamic' } }));
+  const p = await plan(P1, [], env);
+  check('plan: update with field settings.timeSavedMode', p.changes.length === 1 && /\(settings\.timeSavedMode\)/.test(p.changes[0]), p.changes.join('; ') || p.r.out);
+  const a = await n8c(P1, ['apply', '-m', 'smoke-3b-time-saved-mode'], env);
+  check('apply exits 0', a.code === 0, a.out);
+  const w = await getWf(wf1.id);
+  const warned = /workflow "Smoke Main Renamed" was saved without settings\.timeSavedMode/.test(a.out);
+  if (HAS_TIME_SAVED_MODE) check('n8n stores timeSavedMode "dynamic", and n8c has nothing to warn about', w.settings?.timeSavedMode === 'dynamic' && !warned, `${JSON.stringify(w.settings)} ${a.out}`);
+  else check('n8n before 2.33: the workflow was saved without it, with a warning that names the workflow', w.settings?.timeSavedMode === undefined && warned, `${JSON.stringify(w.settings)} ${a.out}`);
+  check('the other settings are untouched, and the workflow is still published at its current version', w.settings?.timezone === 'Europe/Berlin' && published(w) && isCurrent(w), JSON.stringify(w.settings));
+  const p2 = await plan(P1, [], env);
+  check('plan afterwards is clean', p2.changes.length === 0, p2.changes.join('; '));
+
+  // Taken out of the files again. n8n keeps a setting that an update leaves out, so n8c
+  // sends "fixed", n8n's default, where n8n has the setting.
+  editJson(join(wfDir, 'metadata.json'), (m) => { const { timeSavedMode: _, ...settings } = m.settings; return { ...m, settings }; });
+  const p3 = await plan(P1, [], env);
+  if (!HAS_TIME_SAVED_MODE) { check('n8n before 2.33 has nothing to clear: plan is clean', p3.changes.length === 0, p3.changes.join('; ')); return; }
+  check('plan: taking it out of the files is an update of settings.timeSavedMode', p3.changes.length === 1 && /\(settings\.timeSavedMode\)/.test(p3.changes[0]), p3.changes.join('; ') || p3.r.out);
+  const a3 = await n8c(P1, ['apply', '-m', 'smoke-3c-time-saved-mode-cleared'], env);
+  const w3 = await getWf(wf1.id);
+  check('apply exits 0 and n8n is back at "fixed"', a3.code === 0 && w3.settings?.timeSavedMode === 'fixed', `${JSON.stringify(w3.settings)} ${a3.out}`);
+  const p4 = await plan(P1, [], env);
+  check('plan afterwards is clean', p4.changes.length === 0, p4.changes.join('; '));
+});
+
 await step('active:false unpublishes; active:true publishes again', async () => {
   const [off, on] = API === '3' ? ['/unpublish', '/publish'] : ['/deactivate', '/activate'];
   editJson(join(wfDir, 'metadata.json'), (m) => ({ ...m, active: false }));
@@ -408,7 +440,8 @@ await step('list + restore --apply rolls n8n back to an earlier release', async 
   const l = await n8c(P1, ['list', '--pipe']);
   const gens = [...l.out.matchAll(/^([* ]) ([0-9a-f]{8}): (smoke-[\w-]+)/gm)].map((m) => ({ active: m[1] === '*', hash: m[2], msg: m[3] }));
   const heads = l.out.split('\n').filter((x) => /^[* ] [0-9a-f]{8}/.test(x));
-  check('list shows the 5 tagged releases newest first, and only the newest release is active', l.code === 0 && gens.map((g) => g.msg).join() === 'smoke-5-drift,smoke-4-rotate,smoke-3-rename,smoke-2-unit,smoke-1-create' && heads[0]?.startsWith('* ') && heads.filter((x) => x.startsWith('* ')).length === 1, l.out);
+  const tagged = ['smoke-5-drift', 'smoke-4-rotate', ...(HAS_TIME_SAVED_MODE ? ['smoke-3c-time-saved-mode-cleared'] : []), 'smoke-3b-time-saved-mode', 'smoke-3-rename', 'smoke-2-unit', 'smoke-1-create'];
+  check(`list shows the ${tagged.length} tagged releases newest first, and only the newest release is active`, l.code === 0 && gens.map((g) => g.msg).join() === tagged.join() && heads[0]?.startsWith('* ') && heads.filter((x) => x.startsWith('* ')).length === 1, l.out);
   info(`releases so far: ${heads.length} (${heads.map((x) => x.trim()).join(' | ')})`);
   const g2 = gens.find((g) => g.msg === 'smoke-2-unit');
   const r = await n8c(P1, ['restore', g2.hash, '--apply'], { SMOKE_API_TOKEN: SECRET2 });
@@ -594,6 +627,85 @@ await step('a second, empty project pulls from n8n and plans clean', async () =>
   const w = await getWf(wf1.id);
   check('an unrelated change deployed from the pulled project reaches n8n', a.code === 0 && w.nodes.find((n) => n.name === 'Call API')?.parameters?.url === 'https://example.invalid/ping-from-clone', `${p2.changes.join('; ')} | ${a.code ? a.out : w.nodes.find((n) => n.name === 'Call API')?.parameters?.url}`);
   if (HAS_DESCRIPTION) check('…and leaves the description written in the n8n UI in place', /^Described in the n8n UI/.test(w.description ?? ''), JSON.stringify(w.description));
+});
+
+// A Telegram trigger with a made-up token: n8n cannot register its webhook with Telegram,
+// with or without a network. What apply must say depends on this n8n, so the check reads
+// that from n8n itself. Its own project, and removed from n8n at the end.
+await step('a published workflow whose trigger cannot start: apply reports what n8n does', async () => {
+  const P3 = join(RUN_DIR, 'trigger'); mkdirSync(P3);
+  const env = { SMOKE_BOT_TOKEN: `0000000000:made-up-${randomBytes(6).toString('hex')}` };
+  await n8c(P3, ['init']);
+  editJson(join(P3, 'n8c.config.json'), (c) => ({ ...c, n8nVersion: API }));
+  const cred = idOf(await n8c(P3, ['create', 'credential', '--name', 'Smoke Bot', '--type', 'telegramApi']));
+  writeFileSync(join(P3, 'n8c', 'credentials', cred, 'apply.ts'), "export default {\n  name: 'Smoke Bot',\n  type: 'telegramApi',\n  data: { accessToken: process.env.SMOKE_BOT_TOKEN },\n};\n");
+  const wfId = idOf(await n8c(P3, ['create', 'workflow', '--name', 'Smoke Bot Updates']));
+  const trigger = idOf(await n8c(P3, ['create', 'node', '--workflow', wfId, '--name', 'On Message', '--type', 'n8n-nodes-base.telegramTrigger']));
+  const dir = join(P3, 'n8c', 'workflows', wfId);
+  const nodeDir = join(dir, 'nodes', trigger);
+  editJson(join(nodeDir, 'metadata.json'), (m) => ({ ...m, typeVersion: 1.1, position: [0, 0], webhookId: randomUUID() }));
+  writeFileSync(join(nodeDir, 'apply.ts'), `export default ${JSON.stringify({ updates: ['message'], additionalFields: {} }, null, 2)};\n`);
+  writeFileSync(join(nodeDir, 'credentials.ts'), `export default ${JSON.stringify({ telegramApi: cred })};\n`);
+  editJson(join(dir, 'metadata.json'), (m) => ({ ...m, active: true, settings: { executionOrder: 'v1' } }));
+
+  const p = await plan(P3, [], env);
+  check('plan: create the credential and the workflow, to be activated', p.r.code === 0 && p.changes.length === 2 && p.changes.some((c) => c.startsWith('create workflows Smoke Bot Updates') && c.includes('setActive=true')), p.changes.join('; ') || p.r.out);
+  const t0 = Date.now();
+  const a = await n8c(P3, ['apply', '-m', 'smoke-trigger', '--debug'], env);
+  info(`apply took ${Math.round((Date.now() - t0) / 1000)} s and exited ${a.code}`);
+  const w = (await workflows()).find((x) => x.name === 'Smoke Bot Updates');
+  check('the workflow is on n8n', !!w, a.out);
+  if (!w) return;
+  let status; try { status = await api('GET', `/workflows/${w.id}/publication-status`); } catch (e) { info(`GET …/publication-status: ${e.message.slice(0, 160)}`); }
+  const row = /failed ✗ workflow Smoke Bot Updates/;
+  const statusCalls = (r) => r.calls.filter((c) => c === `GET /api/v1/workflows/${w.id}/publication-status`).length;
+  const again = async () => {
+    // The trigger replaced by one that starts: the next plan and apply go through.
+    writeFileSync(join(nodeDir, 'apply.ts'), `export default ${JSON.stringify({ rule: { interval: [{ field: 'hours', hoursInterval: 1 }] } }, null, 2)};\n`);
+    rmSync(join(nodeDir, 'credentials.ts'));
+    editJson(join(nodeDir, 'metadata.json'), ({ webhookId: _, ...m }) => ({ ...m, type: 'n8n-nodes-base.scheduleTrigger', typeVersion: 1.2 }));
+    const p2 = await plan(P3, [], env);
+    const a2 = await n8c(P3, ['apply', '-m', 'smoke-trigger-fixed'], env);
+    const fixed = await getWf(w.id);
+    check('with a trigger that starts, the next plan lists the workflow and apply exits 0; n8n runs it', p2.changes.some((c) => c.includes('Smoke Bot Updates')) && a2.code === 0 && published(fixed) && isCurrent(fixed), `${p2.changes.join('; ')} | ${a2.out}`);
+    if (status) {
+      const s2 = await api('GET', `/workflows/${w.id}/publication-status`);
+      check('n8n reports that version as published, with its trigger activated', s2.status === 'published' && s2.liveVersionId === fixed.versionId && s2.triggers.every((t) => t.status === 'activated'), JSON.stringify(s2));
+    }
+    const p3 = await plan(P3, [], env);
+    check('plan afterwards is clean', p3.changes.length === 0, p3.changes.join('; '));
+  };
+  if (status) {
+    info(`n8n reports the start of triggers: ${JSON.stringify(status)}`);
+    check('n8n reports the start as failed, and still lists the workflow as published', status.status === 'failed' && published(w), JSON.stringify(status));
+    check('apply exits 1; the row says that n8n did not start the triggers, with n8n\'s reason and the node\'s name', a.code === 1 && row.test(a.out) && /n8n did not start the triggers of this workflow \(.+\)\. Not started: "On Message"\./.test(a.out), a.out);
+    check('apply waited for n8n\'s report', statusCalls(a) >= 2, a.calls.join(' | '));
+    // n8n lists the workflow as published, with the content of the files: only what n8c
+    // remembers puts it on the next plan. Sending it again makes n8n try again.
+    const p1 = await plan(P3, [], env);
+    check('a new plan lists the workflow again, as "triggers not started"', p1.changes.length === 1 && /^update workflows Smoke Bot Updates \(triggers not started\)/.test(p1.changes[0]), p1.changes.join('; ') || p1.r.out);
+    const b = await n8c(P3, ['apply', '--debug'], env);
+    check('apply sends it again, n8n tries again, and the row fails again for the same reason', b.code === 1 && /n8n did not start the triggers of this workflow/.test(b.out) && b.calls.includes(`PUT /api/v1/workflows/${w.id}`) && statusCalls(b) >= 2, b.out);
+    await again();
+  } else if (!published(w)) {
+    check('this n8n refused the publish itself: apply exits 1 with n8n\'s reason on the row, and the workflow is not published', a.code === 1 && row.test(a.out), a.out);
+    await again();
+  } else {
+    // n8n 2.40 to 3.6 with background publishing: it lists the workflow as published and
+    // reports nothing. n8c names the workflow where n8n states its version (2.49+).
+    const told = /n8c could not confirm that these workflows run: "Smoke Bot Updates"\. Check them in n8n\./.test(a.stderr);
+    check('apply exits 0: this n8n lists the workflow as published and reports nothing more', a.code === 0, a.out);
+    if (atLeast(2, 49)) check('…and n8c says on stderr that it could not confirm the workflow; stdout still ends with "Apply complete"', told && a.stdout.trimEnd().endsWith('Apply complete: 2 applied, 0 failed.'), a.stderr.split('\n').filter((l) => !/^[→←{} ]/.test(l) || l.includes('⚠')).join('\n'));
+    else check('…and n8c says nothing: this n8n does not state its version', !told, a.out);
+  }
+
+  // Off n8n again, through its API: the steps above and below count what n8n holds.
+  for (const path of ['unpublish', 'deactivate']) { try { await api('POST', `/workflows/${w.id}/${path}`); break; } catch {} }
+  // n8n 2.49+ does not finish unpublishing before it answers, and refuses the delete until
+  // then. A trigger that never reached its service takes it some 20 seconds to give up on.
+  for (let i = 0; ; i++) { try { await api('DELETE', `/workflows/${w.id}`); break; } catch (e) { if (e.status !== 409 || i >= 90) throw e; await sleep(1000); } }
+  for (const c of (await credentials()).filter((x) => x.name === 'Smoke Bot')) await api('DELETE', `/credentials/${c.id}`);
+  check('the workflow and its credential are off n8n again', !(await workflows()).some((x) => x.id === w.id) && !(await credentials()).some((x) => x.name === 'Smoke Bot'));
 });
 
 await step('a wrong API key fails loudly', async () => {

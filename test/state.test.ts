@@ -360,7 +360,7 @@ test('applyFromState: workflow setActive reconciles active state (activate/deact
     await store.withTransaction((s) => store.putDefinitions('default', 'workflows', { w1: 'N1' }, s));
     const calls = { activate: 0, deactivate: 0 };
     const n8n = { listWorkflows: async () => [], updateWorkflow: async () => ({}),
-      activateWorkflow: async () => { calls.activate++; }, deactivateWorkflow: async () => { calls.deactivate++; } };
+      activateWorkflow: async () => { calls.activate++; }, deactivateWorkflow: async () => { calls.deactivate++; }, publicationStatus: async () => undefined };
     const ctx = { env: 'default', encrypted: false, n8n, getDefinitions: (k: string) => store.getDefinitions('default', k) } as any;
     const state: State = { env: 'default', n8cVersion: '0', createdAt: '', desiredChecksum: '', summary: { create: 0, update: 1, noop: 0, delete: 0 },
       resources: [{ kind: 'workflows', localId: 'w1', name: 'W', action: 'update', fromChecksum: 'a', toChecksum: 'b', setActive: true }], applied: null };

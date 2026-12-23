@@ -57,6 +57,24 @@ function masked(e: unknown): Error {
 // How many GET /workflows/{id} listWorkflows({ descriptions: true }) runs at once.
 const DESCRIPTION_FETCHES = 8;
 
+// n8n 2.47+ can limit its API per key. It refuses such a request with 429 before
+// doing anything, so sending it again is safe for reads and writes alike.
+const RATE_LIMIT_WAITS = 5; // per request
+
+// How long a 429 asks to wait, kept between 1 s and 2 min.
+function retryDelay(headers: Headers, now: number): number {
+  const after = headers.get('retry-after')?.trim() ?? '';
+  const reset = Number(headers.get('x-ratelimit-reset'));
+  let ms = 10_000;
+  if (/^\d+(\.\d+)?$/.test(after)) ms = Number(after) * 1000;
+  // An HTTP date names its month; anything else Date.parse accepts is not one.
+  else if (/[a-z]{3}/i.test(after) && !Number.isNaN(Date.parse(after))) ms = Date.parse(after) - now;
+  else if (reset >= 1e9) ms = reset * 1000 - now; // epoch seconds
+  return Math.min(Math.max(ms, 1000), 120_000);
+}
+
+export type ClientOptions = { wait?: (ms: number) => Promise<void>; now?: () => number };
+
 // Version-independent plumbing shared by the n8n 2.x / 3.x API clients.
 // Subclasses supply only the verbs whose behavior differs between versions.
 export abstract class N8nClientBase {
@@ -64,12 +82,17 @@ export abstract class N8nClientBase {
   protected apiKey: string;
   protected fetchImpl: typeof fetch;
   protected projectId?: string; // scope workflows/credentials to one n8n project
+  private wait: (ms: number) => Promise<void>;
+  private now: () => number;
+  private pause?: Promise<void>; // the rate limit wait now running, shared by all requests
 
-  constructor(baseUrl: string, apiKey: string, fetchImpl: typeof fetch = fetch, projectId?: string) {
+  constructor(baseUrl: string, apiKey: string, fetchImpl: typeof fetch = fetch, projectId?: string, opts: ClientOptions = {}) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
     this.apiKey = apiKey;
     this.fetchImpl = fetchImpl;
     this.projectId = projectId || undefined;
+    this.wait = opts.wait ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
+    this.now = opts.now ?? Date.now;
   }
 
   // Every error leaving here is masked (see mask.ts): n8n repeats what it was sent in
@@ -85,16 +108,24 @@ export abstract class N8nClientBase {
   }
 
   private async send(method: string, path: string, body?: unknown): Promise<any> {
-    debugRequest(method, path, body); // secrets are redacted and masked in there, never printed
-    const res = await this.fetchImpl(this.baseUrl + path, {
-      method,
-      headers: { 'X-N8N-API-KEY': this.apiKey, 'Content-Type': 'application/json', accept: 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    } as any);
-    if (!res.ok) {
+    let res: Response;
+    for (let waits = 0; ; waits++) {
+      while (this.pause) await this.pause;
+      debugRequest(method, path, body); // secrets are redacted and masked in there, never printed
+      res = await this.fetchImpl(this.baseUrl + path, {
+        method,
+        headers: { 'X-N8N-API-KEY': this.apiKey, 'Content-Type': 'application/json', accept: 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      } as any);
+      if (res.ok) break;
       const text = await res.text();
       debugResponse(res.status, text);
-      const e: any = new Error(`n8n ${method} ${path} -> ${res.status} ${text}`);
+      if (res.status === 429 && waits < RATE_LIMIT_WAITS) {
+        await this.waitForRateLimit(res.headers);
+        continue;
+      }
+      const stillLimited = res.status === 429 ? `. n8n's rate limit was still reached after ${RATE_LIMIT_WAITS} waits.` : '';
+      const e: any = new Error(`n8n ${method} ${path} -> ${res.status} ${text}${stillLimited}`);
       e.status = res.status;
       throw e;
     }
@@ -109,6 +140,16 @@ export abstract class N8nClientBase {
       if (!(e instanceof SyntaxError)) throw e;
       throw new Error(`n8n ${method} ${path} answered ${res.status} with something that isn't JSON`);
     }
+  }
+
+  // Starts the wait a 429 asks for, or joins the one already running.
+  private waitForRateLimit(headers: Headers): Promise<void> {
+    if (!this.pause) {
+      const ms = retryDelay(headers, this.now());
+      console.error(`  ⚠ n8n's rate limit is reached: waiting ${Math.ceil(ms / 1000)} s`);
+      this.pause = this.wait(ms).finally(() => { this.pause = undefined; });
+    }
+    return this.pause;
   }
 
   // GET every page: the n8n Public API paginates (default 100) via `nextCursor`.
@@ -175,4 +216,47 @@ export abstract class N8nClientBase {
   // `data` PRESERVES the existing secret instead of wiping it.
   async updateCredential(id: string, body: unknown): Promise<{ id: string; updatedAt?: string }> { return this.req('PATCH', `/api/v1/credentials/${id}`, body); }
   async deleteCredential(id: string): Promise<any> { return this.req('DELETE', `/api/v1/credentials/${id}`); }
+
+  // How starting the triggers of a published workflow went (n8n 3.7+). Undefined when
+  // this n8n does not report it: before 3.7 it takes the path for
+  // GET /workflows/{id}/{versionId} and answers 404 or 405, and from 3.7 on it answers
+  // 404 where it starts triggers before it answers a publish. Undefined as well when the
+  // API key may not read it (403, kept in `statusRefused`). Either is asked once. A 404
+  // that says the workflow does not exist comes from the endpoint itself, so it is an
+  // error like any other.
+  private noPublicationStatus = false;
+  statusRefused?: string;
+  async publicationStatus(id: string): Promise<any> {
+    if (this.noPublicationStatus) return undefined;
+    try { return await this.req('GET', `/api/v1/workflows/${id}/publication-status`); }
+    catch (e: any) {
+      const missing = e?.status === 405 || (e?.status === 404 && !/Workflow with ID .* does not exist/.test(rawMessage(e)));
+      if (!missing && e?.status !== 403) throw e;
+      if (!missing) this.statusRefused = String(e.message);
+      this.noPublicationStatus = true;
+      return undefined;
+    }
+  }
+
+  // The version n8n states in its API definition (from 2.49 on), which it serves without
+  // a key. Only the start of the file is read: it is over 1 MB, and the version is in
+  // `info:`, before `paths:`. It only serves a notice, so any problem is "unknown".
+  async serverVersion(): Promise<string | undefined> {
+    const path = '/api/v1/openapi.yml';
+    const stated = (text: string) => /^ +x-n8n-version: *['"]?(\d[\w.+-]*)['"]? *\r?\n/m.exec(text.split(/^paths:/m)[0])?.[1];
+    try {
+      debugRequest('GET', path);
+      const res = await this.fetchImpl(this.baseUrl + path, { signal: AbortSignal.timeout(10_000) });
+      debugResponse(res.status);
+      if (!res.ok || !res.body) return undefined;
+      const decoder = new TextDecoder();
+      let text = '';
+      for await (const chunk of res.body) {
+        text += decoder.decode(chunk, { stream: true });
+        const version = stated(text);
+        if (version !== undefined || /^paths:/m.test(text)) return version;
+      }
+      return stated(`${text}\n`);
+    } catch { return undefined; }
+  }
 }

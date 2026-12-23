@@ -12,6 +12,9 @@ export interface ApplyOptions {
   // without a saved state, a create that n8n carried out could not be recognised.
   onProgress?: (state: State) => void | Promise<void>;
   wait?: (ms: number) => Promise<void>; // between repeated calls; tests do not wait
+  // Called for every publication that this n8n does not report on, so n8c cannot tell
+  // whether the workflow runs. Not in the state: the row is done, nothing failed.
+  onUnconfirmed?: (row: Resource) => void;
 }
 
 const errorText = (e: any): string => String(e?.message ?? e);
@@ -25,11 +28,29 @@ export const noClearAnswer = (e: any): boolean =>
 // n8n 2.49 and 3.x publish and unpublish in the background, so what depends on it may
 // be refused for a moment.
 const PAUSES = [250, 500, 1000, 2000];
+// How long n8n gets to start the triggers of a published workflow: a trigger that
+// cannot start is reported after 10 to 15 seconds.
+const START_LIMIT = 120_000;
+// Until then a report on another version may be the one from before n8n took the call.
+const OTHER_VERSION_AFTER = 10_000;
+// Apply remembers a start it could not confirm (UNSTARTED), and plan goes by that: n8n
+// lists such a workflow as published, with the content of the files.
+const AGAIN = '`n8c plan` and `n8c apply` again: the plan lists this workflow until n8n confirms that it runs.';
 
 // The progress could not be saved: ends the apply, where any other error ends one row.
 class ProgressError extends Error {}
 // An error of one row told in other words; one that ends the apply stays as it is.
 export const explained = (e: unknown, text: string): unknown => (e instanceof ProgressError ? e : new Error(text, { cause: e }));
+
+// n8n's report on a workflow that does not run, or not with all its triggers, in words.
+function notStarted(s: any, nodes: any[] = []): string {
+  if (s.status === 'not_published') return 'n8n took the publish and now reports this workflow as not published, so none of its triggers runs. Run `n8c plan` and `n8c apply` again.';
+  const down: any[] = (s.triggers ?? []).filter((t: any) => t.status !== 'activated');
+  const why = s.errorMessage ?? down.map((t) => t.errorMessage).filter(Boolean).join('; ');
+  const names = down.map((t) => `"${nodes.find((n) => n.id === t.nodeId)?.name ?? t.nodeId}"`).join(', ');
+  const [which, run] = s.status === 'partial' ? ['all', 'only some of its triggers run'] : ['the', 'none of its triggers runs'];
+  return `n8n did not start ${which} triggers of this workflow${why ? ` (${why})` : ''}.${names ? ` Not started: ${names}.` : ''} n8n lists the workflow as published although ${run}. Fix the cause, then run ${AGAIN}`;
+}
 
 // What every step of one apply shares: the mappings as they are right now, the state
 // that is saved as it goes, and which rows failed.
@@ -109,14 +130,45 @@ export class ApplyRun {
     finally { recordFact(this.state.serverFacts, kind, id, answer); }
     return answer;
   }
+  private async wait(ms: number): Promise<void> {
+    await (this.opts.wait?.(ms) ?? new Promise<void>((r) => { setTimeout(r, ms); }));
+  }
   async patiently<T>(send: () => Promise<T>, notYet: (e: any) => boolean): Promise<T> {
-    const wait = this.opts.wait ?? ((ms: number) => new Promise<void>((r) => { setTimeout(r, ms); }));
     for (const ms of PAUSES) {
       try { return await send(); }
       catch (e) { if (!notYet(e)) throw e; }
-      await wait(ms);
+      await this.wait(ms);
     }
     return send();
+  }
+
+  // n8n 2.40+ answers a publish, and an update of a published workflow, before it has
+  // started the triggers, and lists the workflow as published even when they do not
+  // start. Waits for n8n's report (3.7+) on the version just sent; throws unless that
+  // version runs with all its triggers. `sent`: the workflow as n8n answered it.
+  // `unclear` on the error: n8n did not say how it went, so the version before may
+  // still be the one that runs.
+  async confirmStarted(row: Resource, id: string, sent: any): Promise<void> {
+    const unclear = (text: string, cause?: unknown) => Object.assign(new Error(text, { cause }), { unclear: true });
+    for (let waited = 0, n = 0; ; n++) {
+      let s: any;
+      try { s = await this.patiently(() => this.n8n.publicationStatus(id), noClearAnswer); }
+      catch (e: any) {
+        if (e?.status === 404) throw new Error(`this workflow was sent, and is not on n8n any more (${errorText(e)}) — run \`n8c plan\` again`, { cause: e });
+        throw unclear(`n8n lists this workflow as published, and n8c could not read whether its triggers run: ${errorText(e)}. Run ${AGAIN}`, e);
+      }
+      if (s === undefined) { this.opts.onUnconfirmed?.(row); return; }
+      const mine = s.versionId === sent.versionId;
+      if (s.status === 'published' && s.liveVersionId === sent.versionId) return;
+      if (s.status === 'not_published' || (mine && ['failed', 'partial'].includes(s.status))) throw new Error(notStarted(s, sent.nodes));
+      // Right after the call the report may still be on the version before. Later it is
+      // on a version that someone else sent.
+      if (!mine && s.status !== 'in_progress' && waited >= OTHER_VERSION_AFTER) throw unclear('n8n reports on another version of this workflow than the one n8c sent: someone may have saved or published it in the meantime. Run `n8c plan` again.');
+      if (waited >= START_LIMIT) throw unclear(`n8n had not finished starting the triggers of this workflow after ${START_LIMIT / 1000} s, so n8c cannot tell whether it runs. Run ${AGAIN}`);
+      const ms = Math.min(PAUSES[n] ?? PAUSES.at(-1)!, START_LIMIT - waited);
+      await this.wait(ms);
+      waited += ms;
+    }
   }
 
   // Into the store first: an ID that only this process knows is lost when it stops.

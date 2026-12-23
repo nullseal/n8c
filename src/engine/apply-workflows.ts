@@ -1,5 +1,5 @@
 import type { Doc } from '../store/store.ts';
-import { prepareWorkflow, preparePush, descriptionMark, REFUSED_DESCRIPTIONS, type Prepared } from '../entities/workflow.ts';
+import { prepareWorkflow, preparePush, descriptionMark, settingMark, REFUSED_DESCRIPTIONS, REFUSED_SETTINGS, UNSTARTED, type Prepared } from '../entities/workflow.ts';
 import { stripManagedMarker } from '../layout.ts';
 import { rawMessage } from '../n8n/base.ts';
 import { publishOrder } from './publish-order.ts';
@@ -19,6 +19,11 @@ import type { Resource } from './state.ts';
 // Two things cannot be sent in one go, and are completed as soon as what they wait for
 // is published: a call that closes a circle of new workflows (sent disabled), and an
 // error workflow (n8n 2.49+ refuses one that is not published).
+//
+// n8n 2.40+ starts triggers after it has answered, so everything that goes live is
+// confirmed (ApplyRun.confirmStarted) before its row is done and before what depends on
+// it is sent. A start that is not confirmed is remembered (UNSTARTED) until one is: n8n
+// lists the workflow as published all the same, so no later plan or run could tell.
 
 const ERROR_WORKFLOW = 'settings.errorWorkflow';
 // n8n's words for an error workflow whose publication has not arrived yet.
@@ -28,6 +33,8 @@ export interface Item {
   row: Resource; doc: Doc;
   id?: string;
   server?: any;        // n8n's copy; absent for a new workflow
+  start?: unknown;     // what is remembered of its last start (UNSTARTED)
+  unsure: boolean;     // n8n has not said which of its versions runs: maybe the one before
   created: boolean;    // by this plan, in this run or in one that stopped
   adopted: boolean;    // known by the localId in its meta alone: its ID is not stored yet
   live: boolean;       // n8n runs it right now
@@ -51,6 +58,7 @@ export async function readWorkflows(run: ApplyRun, rows: Resource[], docs: Map<s
   const { mapping, state } = run;
   const adopted = new Set<string>();
   const last = new Map((await run.store.getLive('workflows')).map((d) => [d.localId, d.body]));
+  const unstarted = await run.ctx.getDefinitions(UNSTARTED);
   const servers = new Map<string, any>();
   for (const r of rows) {
     const mapped = mapping.workflows[r.localId];
@@ -86,10 +94,15 @@ export async function readWorkflows(run: ApplyRun, rows: Resource[], docs: Map<s
     problems.push(...prepared.problems);
     // n8n does not list it: what the plan saw has to do.
     const live = server ? isPublished(server) : row.setActive === false;
+    // The plan saw it running and the files want that, and n8n lists it as unpublished
+    // now: n8n does that to a workflow whose start it gives up on, and before 2.40 to one
+    // whose update it refuses. Saving it as a draft would leave it off.
+    const stopped = !!server && !live && row.setActive === undefined && row.action === 'update' && !!(doc.body as any)?.active;
+    const start = unstarted[row.localId];
     items.set(row.localId, {
-      row, doc, id: id === undefined ? undefined : String(id), server, previous, prepared, live,
+      row, doc, id: id === undefined ? undefined : String(id), server, previous, prepared, live, start, unsure: start === 'unclear',
       created: row.action === 'create' && !(state.known?.workflows ?? []).includes(String(id)), adopted: adopted.has(row.localId),
-      publish: row.setActive === true && !live, unpublish: row.setActive === false && live,
+      publish: (row.setActive === true || stopped) && !live, unpublish: row.setActive === false && live,
       credentials: credentialsOf(doc.body), circle: [], cut: [], out: false,
     });
   }
@@ -152,6 +165,7 @@ export async function sendWorkflows(run: ApplyRun, items: Map<string, Item>): Pr
     i.server = { ...i.server, ...answer };
     i.sent = { cut: i.cut, handler };
     await markDescription(run, i.row.localId, body.description);
+    await markSetting(run, i, body.settings?.timeSavedMode);
   };
 
   // What a workflow still lacks, as the end of "it is live …".
@@ -161,6 +175,17 @@ export async function sendWorkflows(run: ApplyRun, items: Map<string, Item>): Pr
   ].join(' and ');
   const unfinished = (i: Item): string => `${i.live ? 'is live' : 'was saved'} ${missing(i.sent!.cut, i.sent!.handler)}`;
   const again = 'run `n8c apply` again to finish';
+  // After a publish, or an update of a workflow n8n runs.
+  const confirm = async (i: Item): Promise<void> => {
+    try { await run.confirmStarted(i.row, i.id!, i.server); }
+    catch (e: any) {
+      i.unsure = !!e.unclear;
+      await markStart(run, i, e.unclear ? 'unclear' : 'failed');
+      throw lacks(i) ? explained(e, `${e.message} Until then n8n has it ${missing(i.sent!.cut, i.sent!.handler)}.`) : e;
+    }
+    i.unsure = false;
+    await markStart(run, i, undefined);
+  };
 
   // Completes what was sent in part, as soon as everything it waits for is published.
   const complete = async (): Promise<void> => {
@@ -175,6 +200,7 @@ export async function sendWorkflows(run: ApplyRun, items: Map<string, Item>): Pr
         i.cut = [];
         try { await send(i); }
         catch (e: any) { throw explained(e, `${what}: ${e?.message} — ${again}`); }
+        if (i.live) await confirm(i);
         await run.done(i.row, i.doc);
       });
     }
@@ -198,14 +224,18 @@ export async function sendWorkflows(run: ApplyRun, items: Map<string, Item>): Pr
         const cut = i.prepared.uses.filter((u) => u.blocksPublish && sameNode(i.server, nodeOf(i.prepared.body, u))?.disabled).map((u) => u.localId);
         throw new Error(`not updated, because ${failed}; n8n still runs the version it had${cut.length ? `, ${missing(cut)}` : ''}`);
       }
-      if (i.live || (i.sent!.handler !== undefined && ready(i.sent!.handler))) await send(i);
+      if (i.live || (i.sent!.handler !== undefined && ready(i.sent!.handler))) {
+        await send(i);
+        if (i.live) await confirm(i);
+      }
       if (!i.live) {
-        try { await run.change(i.row, 'workflows', i.id!, () => run.n8n.activateWorkflow(i.id!)); }
+        try { i.server = { ...i.server, ...await run.change(i.row, 'workflows', i.id!, () => run.n8n.activateWorkflow(i.id!)) }; }
         catch (e: any) {
           if (lacks(i) && noClearAnswer(e)) throw explained(e, `${e?.message} — it may be live ${missing(i.sent!.cut, i.sent!.handler)}; ${again}`);
           throw e;
         }
         i.live = true;
+        await confirm(i);
       }
       i.out = true;
       if (!lacks(i)) await run.done(i.row, i.doc);
@@ -220,6 +250,7 @@ export async function sendWorkflows(run: ApplyRun, items: Map<string, Item>): Pr
       if (user) throw new Error(`not unpublished, because ${user}`);
       await run.change(i.row, 'workflows', i.id!, () => run.n8n.deactivateWorkflow(i.id!));
       i.live = false;
+      await markStart(run, i, undefined);
       await send(i);
       if (!lacks(i)) await run.done(i.row, i.doc);
     });
@@ -247,10 +278,24 @@ function orderOf(items: Map<string, Item>): Item[] {
 }
 
 // Why this ID must stay as it is: a workflow whose update failed runs on in its old
-// version, and that one names it.
+// version, and that one names it. Where n8n took an update without saying which version
+// runs by now (`unsure`), in this run or in an earlier one, its copy is no guide to what
+// the running version names: nothing is taken away.
 export function stillNamedBy(run: ApplyRun, items: Map<string, Item>, id: string): string | undefined {
-  const user = [...items.values()].find((i) => i.live && run.hasFailed(i.row) && JSON.stringify([i.server?.nodes, i.server?.settings]).includes(JSON.stringify(id)));
+  const failed = [...items.values()].filter((i) => i.live && run.hasFailed(i.row));
+  const unsure = failed.find((i) => i.unsure);
+  if (unsure) return `workflow "${unsure.row.name}" failed and n8c cannot tell which of its versions n8n runs`;
+  const user = failed.find((i) => JSON.stringify([i.server?.nodes, i.server?.settings]).includes(JSON.stringify(id)));
   return user && `workflow "${user.row.name}" failed and its live version still uses this one`;
+}
+
+// Keeps what is known of a workflow's last start (UNSTARTED): nothing once it is confirmed.
+async function markStart(run: ApplyRun, i: Item, how: 'failed' | 'unclear' | undefined): Promise<void> {
+  if (i.start === how) return;
+  const { [i.row.localId]: _before, ...marks } = await run.ctx.getDefinitions(UNSTARTED);
+  if (how !== undefined) marks[i.row.localId] = how;
+  await run.saveDefinitions(UNSTARTED, marks);
+  i.start = how;
 }
 
 // Remembers a description this n8n refused, and forgets it once n8n takes one.
@@ -260,6 +305,22 @@ async function markDescription(run: ApplyRun, localId: string, description: unkn
   if (before === mark) return;
   if (mark !== undefined) marks[localId] = mark;
   await run.saveDefinitions(REFUSED_DESCRIPTIONS, marks);
+}
+
+// The same for a settings.timeSavedMode this n8n refused, where plan would list it again:
+// "fixed" means the same as no value. `theirs`: what n8n stores, which an editor before
+// 2.33 could write although the API refuses the key.
+async function markSetting(run: ApplyRun, i: Item, value: unknown): Promise<void> {
+  const localId = i.row.localId;
+  const theirs = i.server?.settings?.timeSavedMode;
+  const plain = (v: unknown) => (v === 'fixed' ? undefined : v);
+  const mark = run.n8n.timeSavedModeRefused && value !== undefined && plain(value) !== plain(theirs) ? settingMark(localId, value) : undefined;
+  // The client warns about every value it drops but the default, which n8n keeps here.
+  if (mark !== undefined && value === 'fixed') console.error(`  ⚠ workflow "${i.row.name}" keeps settings.timeSavedMode "${theirs}" on n8n: this n8n refuses the setting through its API (n8n takes it from 2.33 on), so n8c cannot set it to "fixed". \`n8c plan\` does not list it as a change again.`);
+  const { [localId]: before, ...marks } = await run.ctx.getDefinitions(REFUSED_SETTINGS);
+  if (before === mark) return;
+  if (mark !== undefined) marks[localId] = mark;
+  await run.saveDefinitions(REFUSED_SETTINGS, marks);
 }
 
 // 4. Archived, not deleted, where n8n can (from 2.15): an archived workflow can be

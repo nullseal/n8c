@@ -4,7 +4,7 @@ import { readTree, type Tree } from './apply.ts';
 import type { RefUse } from './refs.ts';
 import { checksum, canonicalize } from '../checksum.ts';
 import { stripManagedMarker, WRITABLE, WRITABLE_SETTINGS, WRITABLE_NODE } from '../layout.ts';
-import { prepareWorkflow, removedFromFiles } from '../entities/workflow.ts';
+import { prepareWorkflow, removedFromFiles, UNSTARTED } from '../entities/workflow.ts';
 
 export type PlanStatus = 'new' | 'changed' | 'identical' | 'removed';
 export type NodeRow = { id: string; name: string; status: PlanStatus };
@@ -76,6 +76,9 @@ const PUSHED_FIELDS = WRITABLE.filter((k) => k !== 'nodes' && k !== 'staticData'
 const NOT_STORED: Readonly<Record<string, unknown>> = {
   errorWorkflow: 'DEFAULT', timezone: 'DEFAULT', saveDataErrorExecution: 'DEFAULT', saveDataSuccessExecution: 'DEFAULT',
   saveManualExecutions: 'DEFAULT', saveExecutionProgress: 'DEFAULT', executionTimeout: -1,
+  // n8n does store "fixed", which the editor writes when settings are saved; it only
+  // means the default, as no value does.
+  timeSavedMode: 'fixed',
 };
 // n8n keeps a resource locator's display cache itself; it says nothing about what runs.
 const CACHE_KEYS = new Set(['cachedResultName', 'cachedResultUrl']);
@@ -141,8 +144,8 @@ function fieldDiffers(k: string, a: any, b: any): boolean {
 //    `settings` defaults — demanding equality there would leave every n8c-created
 //    workflow permanently "changed". An empty nodeGroups is never sent.
 //  • `settings` is compared key by key over the keys n8n's API accepts. Its GET
-//    returns UI-only extras (binaryMode, timeSavedMode) that its PUT rejects, so a
-//    diff on one of those could never be applied anyway.
+//    returns UI-only extras (binaryMode) that its PUT rejects, so a diff on one of
+//    those could never be applied anyway.
 export function diffPushedFields(desiredBody: any, serverBody: any): string[] {
   const changed: string[] = [];
   for (const k of PUSHED_FIELDS) {
@@ -229,6 +232,7 @@ export async function planAgainstServer(store: Store, desc: EntityDescriptor, ro
   // What the overlay excludes gets no row, whether or not n8n has it.
   const seen = new Set<string>(excluded[desc.kind]);
   const deployed = new Set(entries[desc.kind].map((e) => e.localId));
+  const unstarted = desc.kind === 'workflows' ? await ctx.getDefinitions(UNSTARTED) : {};
   const rows: PlanRow[] = [];
   for (const e of entries[desc.kind]) {
     seen.add(e.localId);
@@ -241,6 +245,14 @@ export async function planAgainstServer(store: Store, desc: EntityDescriptor, ro
     if (status === 'changed') {
       const before = last === undefined ? undefined : { ...(await prepareWorkflow(ctx, e.localId, last, credDefs, { plan: true })).body, active: last?.active };
       row.split = splitChanges(sent, theirs, before, { status, nodes, fields, setActive });
+    }
+    // n8n lists a workflow as published also when its triggers did not start, so there
+    // is nothing to compare: what apply remembers decides. An update with the same
+    // content makes n8n start them again.
+    const start = unstarted[e.localId];
+    if (status === 'identical' && sent.active && start !== undefined) {
+      row.status = 'changed';
+      row.fields = [start === 'unclear' ? 'start of triggers not confirmed' : 'triggers not started'];
     }
     const { kept } = removedFromFiles(last, p.body, theirs);
     if (kept.length) row.kept = kept;

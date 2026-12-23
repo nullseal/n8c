@@ -26,6 +26,10 @@ export async function sendCreate<T>(send: () => Promise<T>): Promise<T> {
   }
 }
 
+// How the versions of n8n word a settings key they do not know. Those before 2.33,
+// which refuse timeSavedMode, do not name the key; later wordings do.
+const UNKNOWN_SETTING = /request\/body\/settings (must NOT have additional properties|Unrecognized key(\(s\) in object)?: .*timeSavedMode)/;
+
 export class N8nClientV2 extends N8nClientBase {
   async createWorkflow(body: unknown, onCreated?: OnCreated): Promise<{ id: string }> {
     const created = await this.sendWorkflow('create', body, (b) => sendCreate(() => this.req('POST', '/api/v1/workflows', b)));
@@ -38,26 +42,49 @@ export class N8nClientV2 extends N8nClientBase {
   // any form (text, "" or null) with 400 "request/body must NOT have additional
   // properties" (live at 2.14.2). n8c sends one for every workflow built from a
   // nodes/ folder (its [n8c-managed] marker), so on that 400 the body is sent again
-  // without it, and every later call of the same kind leaves it out up front. If the
-  // retry fails as well, some other key was refused: that error propagates.
+  // without it, and every later call of the same kind leaves it out up front.
+  // settings.timeSavedMode is the same story for n8n before 2.33, which names
+  // request/body/settings instead; newer n8n words an unknown settings key in two
+  // other ways. One flag is enough: a new workflow's shell has empty settings.
+  // An n8n that refuses both reports one per answer. If the request still fails
+  // with a key left out, that error propagates.
   readonly descriptionRefused = { create: false, update: false };
+  timeSavedModeRefused = false;
   private async sendWorkflow(verb: 'create' | 'update', body: any, send: (body: unknown) => Promise<any>): Promise<any> {
-    if (!body || typeof body !== 'object' || !('description' in body)) return send(body);
-    const { description, ...rest } = body;
-    if (!this.descriptionRefused[verb]) {
+    if (!body || typeof body !== 'object') return send(body);
+    const description = 'description' in body;
+    const mode = body.settings?.timeSavedMode;
+    let noDescription = description && this.descriptionRefused[verb];
+    let noMode = mode !== undefined && this.timeSavedModeRefused;
+    let result: any;
+    for (;;) {
+      const out = { ...body };
+      if (noDescription) delete out.description;
+      if (noMode) { const { timeSavedMode: _, ...settings } = body.settings; out.settings = settings; }
       try {
-        return await send(body);
+        result = await send(out);
+        break;
       } catch (e: any) {
-        if (e?.status !== 400 || !/request\/body must NOT have additional properties/.test(rawMessage(e))) throw e;
+        if (e?.status !== 400) throw e;
+        if (description && !noDescription && /request\/body must NOT have additional properties/.test(rawMessage(e))) noDescription = true;
+        else if (mode !== undefined && !noMode && UNKNOWN_SETTING.test(rawMessage(e))) noMode = true;
+        else throw e;
       }
     }
-    const result = await send(rest);
-    this.descriptionRefused[verb] = true;
-    // The marker alone is n8c's own text: dropping it needs no word.
-    if (stripManagedMarker(description) !== '') {
-      console.error(verb === 'update'
-        ? `  ⚠ workflow "${body.name}" was saved without its description: this n8n refuses workflow descriptions (n8n stores them from 2.16 on). The description stays in your files, and \`n8c plan\` does not list it as a change again until you edit it.`
-        : `  ⚠ workflow "${body.name}" was created without its description: this n8n refuses one when creating a workflow. Its next update sends it (n8n before 2.16 refuses it there too).`);
+    if (noDescription) {
+      this.descriptionRefused[verb] = true;
+      // The marker alone is n8c's own text: dropping it needs no word.
+      if (stripManagedMarker(body.description) !== '') {
+        console.error(verb === 'update'
+          ? `  ⚠ workflow "${body.name}" was saved without its description: this n8n refuses workflow descriptions (n8n stores them from 2.16 on). The description stays in your files, and \`n8c plan\` does not list it as a change again until you edit it.`
+          : `  ⚠ workflow "${body.name}" was created without its description: this n8n refuses one when creating a workflow. Its next update sends it (n8n before 2.16 refuses it there too).`);
+      }
+    }
+    if (noMode) {
+      this.timeSavedModeRefused = true;
+      // "fixed" is the default: dropping it changes nothing, unless this n8n stores another
+      // value. Apply, which knows that, tells it then (markSetting).
+      if (mode !== 'fixed') console.error(`  ⚠ workflow "${body.name}" was saved without settings.timeSavedMode: this n8n refuses it (n8n takes it from 2.33 on). The setting stays in your files, and \`n8c plan\` does not list it as a change again.`);
     }
     return result;
   }

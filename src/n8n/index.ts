@@ -1,5 +1,6 @@
 import { N8nClientV2 } from './v2.ts';
 import { N8nClientV3 } from './v3.ts';
+import type { ClientOptions } from './base.ts';
 
 export type N8nVersion = '2' | '3';
 export type N8nClient = N8nClientV2; // engine-facing type
@@ -13,6 +14,6 @@ export function resolveN8nVersion(v: unknown): N8nVersion {
   throw new Error(`unsupported n8nVersion "${s}" — n8c supports n8n 2 and 3`);
 }
 
-export function createN8nClient(version: N8nVersion, baseUrl: string, apiKey: string, fetchImpl?: typeof fetch, projectId?: string): N8nClient {
-  return version === '2' ? new N8nClientV2(baseUrl, apiKey, fetchImpl, projectId) : new N8nClientV3(baseUrl, apiKey, fetchImpl, projectId);
+export function createN8nClient(version: N8nVersion, baseUrl: string, apiKey: string, fetchImpl?: typeof fetch, projectId?: string, opts?: ClientOptions): N8nClient {
+  return version === '2' ? new N8nClientV2(baseUrl, apiKey, fetchImpl, projectId, opts) : new N8nClientV3(baseUrl, apiKey, fetchImpl, projectId, opts);
 }
