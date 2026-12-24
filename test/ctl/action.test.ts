@@ -83,3 +83,24 @@ test("a failed action that left its change in place is in `partly`, any other is
   };
   assertEquals([await failed(true), await failed(false), await failed()], [true, false, false]);
 });
+
+test("an action that holds stops the run before it, and nothing does after it", async () => {
+  for (const [at, ran] of [["one", ["one"]], ["two", ["one", "two", "three"]]] as const) {
+    const events: string[] = [];
+    let stop: string | null = null;
+    let held = 0;
+    const list = actions(events);
+    list[1].holds = true;
+    const watch = {
+      starting: (name: string) => {
+        if (name === at) stop = "SIGTERM";
+      },
+      stopRequested: () => stop,
+      hold: () => held++,
+    };
+    await runActions(list, { dryRun: false, log: new MemoryLogger(), watch }).catch((e) => {
+      assertEquals(e.message, "two: stopped by SIGTERM before this action");
+    });
+    assertEquals([events, held], [[...ran], at === "one" ? 0 : 1]);
+  }
+});

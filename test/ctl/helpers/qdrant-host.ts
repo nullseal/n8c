@@ -260,8 +260,8 @@ export function stepsFor(
   webUi?: { version: string; sha256: string },
 ): Step[] {
   const ctx = ctxFor(r, log);
-  ctx.cfg.qdrant.sha256 = SUM_AARCH64;
-  if (webUi) ctx.cfg.qdrant.webUi = { ...webUi };
+  ctx.cfg.qdrant!.sha256 = SUM_AARCH64;
+  if (webUi) ctx.cfg.qdrant!.webUi = { ...webUi };
   return qdrantInstallSteps(ctx, { readyTimeoutMs: 30, readyIntervalMs: 5 });
 }
 

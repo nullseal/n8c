@@ -442,7 +442,7 @@ test("a host with no n8n: the n8n version and domain are open, the rest has defa
   const text = configTemplate(draft, META);
   assertStringIncludes(text, "No running n8n was found");
   const cfg = parseConfig(fillIn(text));
-  assertEquals(cfg.qdrant.sha256, SUM_X86_64);
+  assertEquals(cfg.qdrant!.sha256, SUM_X86_64);
   assertEquals([cfg.n8n.memoryHigh, cfg.n8n.memoryMax], ["2G", "2560M"]);
   assertEquals(cfg.nginx, undefined);
   assert(!text.includes("did not run here"));
@@ -1461,4 +1461,148 @@ test("N8N_USER_FOLDER is where the key is looked for; an exe readlink cannot nam
       "/usr/local/lib/node_modules/n8n;",
   );
   assertNoSecret(configTemplate(draft, META));
+});
+
+// Extra settings (n8n.env).
+
+/** foreignHost with settings the env file template does not write, in .env and the environment. */
+function extrasHost(): FakeRunner {
+  const r = foreignHost();
+  r.files.set(
+    "/proc/4242/environ",
+    environ({
+      HOME: "/home/n8n",
+      PATH: "/usr/bin",
+      PM2_HOME: "/home/n8n/.pm2",
+      NODE_VERSION: "24",
+      TZ: "Europe/Berlin",
+      https_proxy: "http://proxy.example.com:3128",
+      N8N_PAYLOAD_SIZE_MAX: "64",
+      EXECUTIONS_DATA_PRUNE: "true",
+      QUEUE_BULL_REDIS_PASSWORD: "MARKER-redis",
+      N8N_PORT: "5678",
+    }),
+  );
+  r.files.set(
+    "/proc/4242/cwd/.env",
+    r.files.get("/proc/4242/cwd/.env")! + lines(
+      "GENERIC_TIMEZONE=UTC",
+      "TZ=UTC",
+      "MY_FLAG=1.50",
+      'MY_BANNER="two\\nlines $x"',
+      "N8N_LICENSE_ACTIVATION_KEY=MARKER-license",
+      "my_token='MARKER-token'",
+      'N8N_CUSTOM_PEM_SECRET="-----BEGIN',
+      "MARKERbase64==",
+      '-----END"',
+      "DB_POSTGRESDB_HOST_FILE=/run/host",
+    ),
+  );
+  return r;
+}
+
+const ENV_FROM = "the environment of pm2-n8n.service";
+const DOTENV_FROM = "/home/n8n/app/.env, which n8n reads at start";
+
+test("discover writes the extra settings as n8n.env, each with where it came from", async () => {
+  const draft = await discover(extrasHost());
+  const text = configTemplate(draft, META);
+  assert(!text.includes("MARKER") && !JSON.stringify(draft).includes("MARKER"), "a secret leaked");
+  assertNoSecret(text);
+  const cfg = parseConfig(fillIn(text));
+  assertEquals(cfg.n8n.env, {
+    EXECUTIONS_DATA_PRUNE: "true",
+    GENERIC_TIMEZONE: "UTC",
+    MY_BANNER: "two\nlines $x",
+    MY_FLAG: "1.50",
+    N8N_PAYLOAD_SIZE_MAX: "64",
+    TZ: "Europe/Berlin",
+    https_proxy: "http://proxy.example.com:3128",
+  });
+  assertStringIncludes(text, `  env:\n    # from ${ENV_FROM}\n    EXECUTIONS_DATA_PRUNE: "true"\n`);
+  assertStringIncludes(text, `    # from ${DOTENV_FROM}\n    GENERIC_TIMEZONE: UTC\n`);
+  assertStringIncludes(text, `    # from ${ENV_FROM}\n    TZ: Europe/Berlin\n`);
+  const header = text.slice(0, text.indexOf("\nn8n:\n")).replace(/\n# +/g, " ");
+  assertStringIncludes(
+    header,
+    "n8n also has settings whose names look like secrets; discover does not write their values. " +
+      "Put each in /etc/n8nctl/secrets.yaml (root, mode 600) under `n8nEnv`: " +
+      "N8N_CUSTOM_PEM_SECRET, N8N_LICENSE_ACTIVATION_KEY, QUEUE_BULL_REDIS_PASSWORD, my_token.",
+  );
+});
+
+test("discover leaves out what the config would refuse, and says why", async () => {
+  const r = extrasHost();
+  r.files.set(
+    "/proc/4242/cwd/.env",
+    r.files.get("/proc/4242/cwd/.env")! + lines("BAD_CHAR=MARKER\uFFFE", "my.setting=MARKER"),
+  );
+  r.files.set(
+    "/proc/4242/environ",
+    r.files.get("/proc/4242/environ")! +
+      environ({ HTTP_PROXY: "user:MARKER@proxy.example.com:3128", N8N_X_URL: "redis://:MARKER@h" }),
+  );
+  const draft = await discover(r);
+  const text = configTemplate(draft, META);
+  assert(!text.includes("MARKER") && !JSON.stringify(draft).includes("MARKER"), "a secret leaked");
+  const env = parseConfig(fillIn(text)).n8n.env!;
+  for (const name of ["BAD_CHAR", "my.setting", "HTTP_PROXY", "N8N_X_URL"]) {
+    assert(!(name in env), name);
+  }
+  const header = text.slice(0, text.indexOf("\nn8n:\n")).replace(/\n# +/g, " ");
+  assertStringIncludes(
+    header,
+    "BAD_CHAR is left out of n8n.env: it holds the character U+FFFE, with which systemd does not " +
+      "read the env file.",
+  );
+  assertStringIncludes(
+    header,
+    "my.setting is left out of n8n.env: it is not a setting name: letters, digits and _, not " +
+      "starting with a digit.",
+  );
+  assertStringIncludes(
+    header,
+    "HTTP_PROXY, N8N_X_URL hold an address with a user or password, which discover does not " +
+      "write. Put each in /etc/n8nctl/secrets.yaml (root, mode 600) under `n8nEnv`.",
+  );
+});
+
+test("discover writes no value of a name that is under n8nEnv already", async () => {
+  const r = extrasHost();
+  r.files.set("/etc/n8nctl/secrets.yaml", "n8nEnv:\n  MY_FLAG: MARKER\n  MY_BANNER: MARKER\n");
+  const text = configTemplate(await discover(r), META);
+  const env = parseConfig(fillIn(text)).n8n.env!;
+  assert(!("MY_FLAG" in env) && !("MY_BANNER" in env));
+  assertStringIncludes(
+    text.replace(/\n# +/g, " "),
+    "MY_BANNER, MY_FLAG are in /etc/n8nctl/secrets.yaml under `n8nEnv`, so they are left out of " +
+      "n8n.env.",
+  );
+
+  r.files.set("/etc/n8nctl/secrets.yaml", "n8nEnv: [MARKER\n");
+  const broken = configTemplate(await discover(r), META);
+  assert(!broken.includes("MARKER"));
+  assertStringIncludes(
+    broken.replace(/\n# +/g, " "),
+    "discover could not read /etc/n8nctl/secrets.yaml, so check that n8n.env holds none of its " +
+      "secrets.",
+  );
+});
+
+test("discover writes no n8n.env block on a host without extra settings", async () => {
+  for (const host of [n8nctlHost, foreignHost, dockerHost, bareHost]) {
+    const text = configTemplate(await discover(host()), META);
+    assert(!/^ {2}env:$/m.test(text));
+    assert(!text.includes("n8nEnv") && !text.includes("n8n.env"));
+  }
+});
+
+test("the template says above the qdrant block that deleting it leaves qdrant alone", async () => {
+  const text = configTemplate(await discover(n8nctlHost()), META);
+  const above = text.slice(0, text.indexOf("\nqdrant:\n")).split("\n\n").at(-1)!;
+  assertEquals(
+    above.split("\n").map((l) => l.replace(/^# /, "")).join(" "),
+    "Delete the qdrant block to leave qdrant alone: n8c then neither installs, checks nor " +
+      "backs up a qdrant.",
+  );
 });

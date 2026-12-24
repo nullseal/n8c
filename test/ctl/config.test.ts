@@ -15,8 +15,15 @@ import {
   valueProblem,
 } from "../../src/ctl/core/config.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
-import { EXAMPLE_YAML, exampleConfig, exampleYamlWith, noNginxConfig } from "./helpers/helpers.ts";
+import {
+  EXAMPLE_YAML,
+  exampleConfig,
+  exampleYamlWith,
+  noNginxConfig,
+  noQdrantConfig,
+} from "./helpers/helpers.ts";
 import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
+import { n8nEnv } from "../../src/ctl/templates/n8n.ts";
 
 function problems(text: string): string[] {
   return assertThrows(() => parseConfig(text), ConfigError).problems;
@@ -34,7 +41,7 @@ test("defaults are filled in", () => {
   const text = EXAMPLE_YAML.replace("  port: 5678\n", "").replace("  httpPort: 6333\n", "");
   const cfg = parseConfig(text);
   assertEquals(cfg.n8n.port, 5678);
-  assertEquals(cfg.qdrant.httpPort, 6333);
+  assertEquals(cfg.qdrant!.httpPort, 6333);
 });
 
 test("smtp is optional and swapSize may be 0", () => {
@@ -362,7 +369,7 @@ test("qdrant.webUi takes an exact version and a sha256", () => {
   const cfg = parseConfig(exampleYamlWith((raw) => {
     raw.qdrant.webUi = { version: "0.2.12", sha256: WEB_UI_SUM };
   }));
-  assertEquals(cfg.qdrant.webUi, { version: "0.2.12", sha256: WEB_UI_SUM });
+  assertEquals(cfg.qdrant!.webUi, { version: "0.2.12", sha256: WEB_UI_SUM });
 });
 
 test("qdrant.webUi refuses loose versions, bad digests, missing and unknown keys", () => {
@@ -393,7 +400,7 @@ test("the example config carries the web ui block commented out, with the real d
   const uncommented = EXAMPLE_YAML.replace("  # webUi:\n", "  webUi:\n")
     .replace("  #   version: 0.2.12\n", "    version: 0.2.12\n")
     .replace(`  #   sha256: ${WEB_UI_SUM}\n`, `    sha256: ${WEB_UI_SUM}\n`);
-  assertEquals(parseConfig(uncommented).qdrant.webUi, { version: "0.2.12", sha256: WEB_UI_SUM });
+  assertEquals(parseConfig(uncommented).qdrant!.webUi, { version: "0.2.12", sha256: WEB_UI_SUM });
 });
 
 test("a FILL IN value is named as still open, whatever the key's type", () => {
@@ -467,7 +474,7 @@ test("a merge key merges the anchored map, as n8nctl read it; the block's own ke
   const cfg = parseConfig(merged);
   assertEquals(cfg, parseConfig(written));
   assertEquals(cfg.n8n.memoryHigh, "2G");
-  assertEquals(cfg.qdrant.webUi, { version: "0.2.12", sha256: WEB_UI_SUM });
+  assertEquals(cfg.qdrant!.webUi, { version: "0.2.12", sha256: WEB_UI_SUM });
 
   // A quoted "<<" is a plain key, which the schema refuses; nothing merges.
   assertEquals(problems(merged.replace("  <<: [{", "  '<<': [{")), [
@@ -518,4 +525,140 @@ test("an alias of an anchor around it is a config error, not a crash", () => {
     EXAMPLE_YAML.replace("n8n:\n", "n8n: &self\n").replace("  port: 5678", "  again: *self\n  port: 5678")
       .replace("domain: n8n.example.com", 'domain: "FILL IN"'),
   ), ["n8n.domain: still FILL IN; put the value in (the comment above it says what)"]);
+});
+
+/** The problems of the example config with `n8n.env` set to the YAML mapping `lines`. */
+function envProblems(...entries: string[]): string[] {
+  return problems(withEnv(...entries));
+}
+
+function withEnv(...entries: string[]): string {
+  return EXAMPLE_YAML.replace(
+    "\n  port: 5678\n",
+    `\n  port: 5678\n  env:\n${entries.map((e) => `    ${e}\n`).join("")}`,
+  );
+}
+
+test("n8n.env takes names with string values, and a config without it has none", () => {
+  assertEquals(exampleConfig().n8n.env, undefined);
+  const cfg = parseConfig(withEnv(
+    "GENERIC_TIMEZONE: Europe/Berlin",
+    'EXECUTIONS_DATA_PRUNE: "true"',
+    "_x1: ''",
+    `N8N_BANNER: "two\\nlines\\t\\x01 \\"quoted\\" $HOME"`,
+  ));
+  assertEquals(cfg.n8n.env, {
+    GENERIC_TIMEZONE: "Europe/Berlin",
+    EXECUTIONS_DATA_PRUNE: "true",
+    _x1: "",
+    N8N_BANNER: 'two\nlines\t\u0001 "quoted" $HOME',
+  });
+});
+
+test("n8n.env that is not a mapping is refused", () => {
+  const p = problems(EXAMPLE_YAML.replace("\n  port: 5678\n", "\n  env: [A, B]\n"));
+  assertEquals(p, ["n8n.env: must be a mapping of NAME: 'value' lines"]);
+});
+
+test("n8n.env: a name is letters, digits and _, not starting with a digit", () => {
+  assertEquals(envProblems("1X: a", "A-B: b", "A.B: c"), [
+    "n8n.env.1X: is not a setting name: letters, digits and _, not starting with a digit",
+    "n8n.env.A-B: is not a setting name: letters, digits and _, not starting with a digit",
+    "n8n.env.A.B: is not a setting name: letters, digits and _, not starting with a digit",
+  ]);
+});
+
+test("n8n.env: a number or boolean is refused, to be put in quotes", () => {
+  const why = "must be a string; put it in quotes (YAML would otherwise change how it is written)";
+  assertEquals(envProblems("A: 1.50", "B: true", "C:"), [
+    `n8n.env.A: ${why}`,
+    `n8n.env.B: ${why}`,
+    `n8n.env.C: ${why}`,
+  ]);
+});
+
+test("n8n.env: a name the env file template writes itself is refused and says what sets it", () => {
+  assertEquals(
+    envProblems(
+      'N8N_PORT: "5678"',
+      "NODE_ENV: development",
+      "WEBHOOK_URL: https://n8n.example.com/",
+      "N8N_WEBHOOK_URL: https://n8n.example.com/",
+      "N8N_SMTP_PASS: x",
+      "N8N_HOST_FILE: /etc/host",
+    ),
+    [
+      "n8n.env.N8N_PORT: n8c ctl writes N8N_PORT itself; set n8n.port",
+      "n8n.env.NODE_ENV: n8c ctl writes NODE_ENV itself; remove it",
+      "n8n.env.WEBHOOK_URL: n8c ctl writes WEBHOOK_URL itself; set n8n.domain",
+      "n8n.env.N8N_WEBHOOK_URL: n8c ctl writes N8N_WEBHOOK_URL itself; set n8n.domain",
+      "n8n.env.N8N_SMTP_PASS: n8c ctl writes N8N_SMTP_PASS itself; set smtpPassword in " +
+      "/etc/n8nctl/secrets.yaml",
+      "n8n.env.N8N_HOST_FILE: n8c ctl writes N8N_HOST itself, and N8N_HOST_FILE would set it a " +
+      "second time; set n8n.domain",
+    ],
+  );
+});
+
+test("n8n.env: every name the template can write is refused", () => {
+  const probe = { dbPassword: "-", encryptionKey: "-", smtpPassword: "-" };
+  const names = new Set<string>();
+  for (const version of ["2.29.9", "2.49.9"]) {
+    const cfg = exampleConfig();
+    cfg.n8n.version = version;
+    for (const m of n8nEnv(cfg, probe).matchAll(/^([A-Za-z0-9_]+)=/gm)) names.add(m[1]);
+  }
+  assert(names.size > 20);
+  for (const name of names) {
+    const p = envProblems(`${name}: x`);
+    assertStringIncludes(p[0], `n8c ctl writes ${name} itself`);
+  }
+});
+
+test("n8n.env: a name that looks like a secret goes into secrets.yaml, and no value shows", () => {
+  const names = [
+    "A_PASSWORD",
+    "A_PASS",
+    "A_PASSPHRASE",
+    "A_SECRET_B",
+    "a_token",
+    "Key",
+    "CREDENTIALS_OVERWRITE_DATA",
+    // Written as one word with what it belongs to.
+    "PGPASSWORD",
+    "DB_PASSWD",
+    "A_PWD",
+    "X_APIKEY",
+    "A_AUTHTOKEN",
+    "CLIENTSECRET_B",
+  ];
+  const p = envProblems(...names.map((n) => `${n}: MARKER-value`));
+  assertEquals(
+    p,
+    names.map((n) =>
+      `n8n.env.${n}: looks like a secret, and the config holds none; put it in ` +
+      "/etc/n8nctl/secrets.yaml under n8nEnv"
+    ),
+  );
+  // A part, not a piece of a word.
+  parseConfig(withEnv("MONKEY: a", "TOKENS_PER_MINUTE: b", "N8N_PASSTHROUGH: c"));
+});
+
+test("n8n.env: a value that would not reach n8n as written is refused, naming the character", () => {
+  const p = envProblems('A: "MARKER\\0"', 'B: "MARKER\\uFFFE"', 'C: "MARKER\\uD800"');
+  assertEquals(p, [
+    "n8n.env.A: holds a NUL character, which systemd cannot pass to n8n",
+    "n8n.env.B: holds the character U+FFFE, with which systemd does not read the env file",
+    "n8n.env.C: holds the character U+D800, with which systemd does not read the env file",
+  ]);
+});
+
+test("the qdrant block is optional; its webUi needs the block, and a block needs its keys", () => {
+  assertEquals(noQdrantConfig().qdrant, undefined);
+  const p = problems(exampleYamlWith((raw) => {
+    raw.qdrant = { webUi: { version: "0.2.12", sha256: "a".repeat(64) } };
+  }));
+  assertEquals(p, ["qdrant.version: Required", "qdrant.sha256: Required"]);
+  // The keys are still checked one by one, as discover does.
+  assertEquals(valueProblem(["qdrant", "httpPort"], 6333), null);
 });

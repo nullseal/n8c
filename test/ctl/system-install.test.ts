@@ -13,6 +13,7 @@ import {
   NODESOURCE_KEYRING,
   NODESOURCE_LIST,
   NODESOURCE_PIN,
+  nodeMajorProblem,
   nodeUpdateAction,
   npmVersionUrl,
   parseNodeRange,
@@ -637,6 +638,61 @@ test("node apply: CA bundle, NodeSource key, source, pin, apt install, record", 
     installedAt: "2026-12-13T03:00:00.000Z",
   });
   assertEquals(await node.check(), { state: "done" });
+});
+
+/** What NodeSource's setup script writes, and an older form of it. */
+const THEIRS = "Types: deb\nURIs: https://deb.nodesource.com/node_24.x\nSuites: nodistro\n" +
+  "Components: main\nSigned-By: /usr/share/keyrings/nodesource.gpg\n";
+const THEIR_LIST = "deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main\n";
+
+test("node: another apt source for NodeSource is refused before anything is written", async () => {
+  for (
+    const [path, text] of [
+      ["/etc/apt/sources.list.d/nodesource.sources", THEIRS],
+      ["/etc/apt/sources.list.d/other.sources", `Types: deb\nURIs: https://example.com/\n\n${THEIRS}`],
+      ["/etc/apt/sources.list.d/node.list", THEIR_LIST],
+      ["/etc/apt/sources.list", `# more\n${THEIR_LIST}`],
+    ]
+  ) {
+    for (const node of [null, "v24.0.0"]) {
+      const { r } = simHost({ node });
+      r.responses.set(N8N_URL, { status: 200, body: '{"engines":{"node":">=24.11.0"}}' });
+      r.files.set(path, text);
+      const before = new Map(r.files);
+      const step = systemInstallSteps(ctxFor(r), APT)[1];
+      const problem = await nodeMajorProblem(r, "2.49.9");
+      assert(problem !== null && problem.startsWith(`${path} already has apt get Node.js`), String(problem));
+      assert(problem.includes("sudo apt-get install nodejs) to a release that n8n 2.49.9 takes"));
+      await assertRejects(() => step.check(), Error, path);
+      await assertRejects(() => step.apply(), Error, path);
+      assertEquals(r.files, before);
+      assertEquals(lines(r).filter((l) => l.startsWith("apt-get")), []);
+    }
+  }
+});
+
+test("node: an apt source for NodeSource that is not in the way is no problem", async () => {
+  const sources = "/etc/apt/sources.list.d/nodesource.sources";
+  // The right Node.js is there, so the step writes no source.
+  const { r: ready } = simHost({ node: "v24.24.0" });
+  ready.files.set(sources, THEIRS);
+  assertEquals(await nodeMajorProblem(ready, "2.49.9"), null);
+  assertEquals(await systemInstallSteps(ctxFor(ready), APT)[1].check(), { state: "done" });
+  for (
+    const [path, text] of [
+      [sources, `Enabled: no\n${THEIRS}`],
+      [sources, THEIRS.replace(/^/gm, "# ")],
+      ["/etc/apt/sources.list.d/nodesource.list.save", THEIR_LIST],
+      // NodeSource's older script writes the file at n8c's own path, which the step overwrites.
+      [NODESOURCE_LIST, THEIR_LIST],
+      [NODESOURCE_LIST, `deb [signed-by=${NODESOURCE_KEYRING}] https://deb.nodesource.com/node_22.x nodistro main\n`],
+    ]
+  ) {
+    const { r } = simHost();
+    r.files.set(path, text);
+    assertEquals(await nodeMajorProblem(r, "2.49.9"), null, path);
+    await systemInstallSteps(ctxFor(r), APT)[1].apply();
+  }
 });
 
 test("node apply skips the CA bundle when it is installed", async () => {

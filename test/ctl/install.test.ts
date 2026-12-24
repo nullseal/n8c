@@ -15,6 +15,7 @@ import {
   N8N_REGISTRY_ANSWER,
   noNginxConfig,
   UBUNTU_24,
+  noQdrantConfig,
 } from "./helpers/helpers.ts";
 
 test("preflight passes on a fresh Ubuntu 22.04 or 24.04 host as root", async () => {
@@ -501,7 +502,7 @@ test("runInstall leaves an nginx it installed when the nginx block is gone, and 
 
 test("installSteps with qdrant.webUi adds the web ui files before the qdrant config and the served check after readiness", () => {
   const ctx = ctxFor(freshHost());
-  ctx.cfg.qdrant.webUi = {
+  ctx.cfg.qdrant!.webUi = {
     version: "0.2.12",
     sha256: "b2a898ce3a4b59e8e074415369e3c37fa8b245d43bb0757154909bdc150bd839",
   };
@@ -516,7 +517,7 @@ test("runInstall --dry-run with qdrant.webUi on a fresh host plans 34 steps and 
   const files = new Map(r.files);
   const log = new MemoryLogger();
   const ctx = ctxFor(r, log);
-  ctx.cfg.qdrant.webUi = {
+  ctx.cfg.qdrant!.webUi = {
     version: "0.2.12",
     sha256: "b2a898ce3a4b59e8e074415369e3c37fa8b245d43bb0757154909bdc150bd839",
   };
@@ -620,4 +621,88 @@ test("runInstall lets an error that is not a step failure through", async () => 
     caught = e;
   }
   assertEquals(caught, boom);
+});
+
+test("preflight checks n8nEnv of the secrets file, with or without smtp", async () => {
+  const r = freshHost();
+  const ctx = ctxFor(r);
+  delete ctx.cfg.n8n.smtp;
+  ctx.cfg.n8n.env = { TZ: "UTC" };
+  r.files.set(OPERATOR_SECRETS_PATH, "n8nEnv:\n  A_KEY: MARKER\n");
+  assertEquals(await preflight(ctx), []);
+
+  r.fileOptions.set(OPERATOR_SECRETS_PATH, { mode: 0o644, owner: "root:root" });
+  assertEquals(await preflight(ctx), [
+    `${OPERATOR_SECRETS_PATH} must be owned by root with mode 600 (chown root:root ${OPERATOR_SECRETS_PATH}; chmod 600 ${OPERATOR_SECRETS_PATH})`,
+  ]);
+  r.fileOptions.set(OPERATOR_SECRETS_PATH, { mode: 0o600, owner: "root:root" });
+
+  r.files.set(OPERATOR_SECRETS_PATH, "n8nEnv:\n  TZ: MARKER\n");
+  assertEquals(await preflight(ctx), [
+    `set in both n8n.env of the config and n8nEnv of ${OPERATOR_SECRETS_PATH}: TZ; ` +
+    "keep each in one of the two",
+  ]);
+  r.files.set(OPERATOR_SECRETS_PATH, "n8nEnv:\n  N8N_PORT: MARKER\n");
+  assertEquals(await preflight(ctx), [
+    `${OPERATOR_SECRETS_PATH}: n8nEnv.N8N_PORT: n8c ctl writes N8N_PORT itself; set n8n.port`,
+  ]);
+});
+
+/** A host with somebody else's qdrant: its ports, its unit and its binary. */
+function hostWithOwnQdrant() {
+  const r = freshHost()
+    .on("ss -Htln", {
+      stdout: "LISTEN 0 128 0.0.0.0:6333 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:6334 0.0.0.0:*\n",
+    })
+    .on("systemctl show qdrant --property=LoadState,ActiveState,UnitFileState,NRestarts", {
+      stdout: "LoadState=loaded\n",
+    });
+  r.files.set("/usr/local/bin/qdrant", "");
+  return r;
+}
+
+test("preflight without the qdrant block ignores qdrant's ports and any qdrant", async () => {
+  const r = hostWithOwnQdrant();
+  assertEquals(await preflight(ctxFor(r, new MemoryLogger(), noQdrantConfig())), []);
+  assert(!r.calls.some((c) => c.line.includes("qdrant")));
+  assertEquals(await preflight(ctxFor(hostWithOwnQdrant())), [
+    "port 6333 (qdrant) is in use, but n8c did not install qdrant",
+    "port 6334 (qdrant) is in use, but n8c did not install qdrant",
+    "qdrant is already on this host (qdrant.service), but n8c did not install it",
+  ]);
+});
+
+test("installSteps without the qdrant block has no qdrant step, also none for the web ui", () => {
+  const ctx = ctxFor(freshHost(), new MemoryLogger(), noQdrantConfig());
+  assertEquals(
+    installSteps(ctx).map((s) => s.name),
+    STEP_NAMES.filter((n) => !n.includes("qdrant")),
+  );
+});
+
+test("runInstall leaves a qdrant it installed when the qdrant block is gone, and says so", async () => {
+  const r = hostWithOwnQdrant();
+  // Another version than any config would say: without the block that is no refusal.
+  r.on("/usr/local/bin/qdrant --version", { stdout: "qdrant 1.17.0\n" });
+  const log = new MemoryLogger();
+  const ctx = ctxFor(r, log, noQdrantConfig());
+  await ctx.state.record("qdrant", ctx.now());
+  const files = new Map(r.files);
+  assertEquals(await runInstall(ctx, { dryRun: true }), 0, log.lines.join("\n"));
+  assertEquals(log.lines.slice(0, 2), [
+    "preflight passed",
+    "note: n8c installed qdrant on this host earlier, but the config has no qdrant block; " +
+    "install leaves qdrant, its data and its unit as they are (it never removes them) and " +
+    "status and backup no longer cover it",
+  ]);
+  assert(!log.lines.some((l) => l.startsWith("would ") && l.includes("qdrant")));
+  assert(!r.calls.some((c) => c.line.includes("qdrant")));
+  assertEquals(r.files, files);
+});
+
+test("runInstall says nothing of qdrant when the block is gone and n8c never installed it", async () => {
+  const log = new MemoryLogger();
+  const ctx = ctxFor(freshHost(), log, noQdrantConfig());
+  assertEquals(await runInstall(ctx, { dryRun: true }), 0);
+  assert(!log.lines.some((l) => l.includes("qdrant")), log.lines.join("\n"));
 });

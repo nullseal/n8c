@@ -1209,8 +1209,9 @@ parser, messages and exit codes (0, 1, 2). The server binary starts from `src/se
 - `src/ctl/main.ts`: the usage text, `parseCommandLine`, the checks of each command's options, the
   refusal on Node.js (`SERVER_BINARY_ONLY`), and `mutating`, the flow every command that changes the
   host shares: a dry run, or the lock, the plan and the question, the run log, the run.
-- `src/ctl/commands/`: one file per command. `install` runs steps; `backup`, `restore`, `upgrade` and
-  `rollback` run actions; `status` and `discover` only read.
+- `src/ctl/commands/`: one file per command. `install` runs steps; `backup`, `restore`, `upgrade`,
+  `rollback` and `adopt` run actions; `status` and `discover` only read. `adopt-preflight.ts` holds
+  what `adopt` reads and refuses before it changes anything.
 - `src/ctl/core/`, what every command uses:
   - `Runner` (`runner.ts`): every command, file, folder and HTTP request goes through it. Modules never
     touch the system themselves.
@@ -1221,16 +1222,18 @@ parser, messages and exit codes (0, 1, 2). The server binary starts from `src/se
     log; never stdin, environment values or file contents.
   - The lock (`lock.ts`): an exclusive `flock` on `/run/n8nctl.lock`, taken through util-linux's
     `flock` on a shared descriptor, since Node.js has none of its own.
-  - State (`state.ts`): `/var/lib/n8nctl/state.json`, the components and folders `n8c ctl` created, and
-    the last upgrade. `pending.ts` keeps the restarts a run still owes a service, and the record of an
-    unfinished restore or rollback (`unfinished.ts`).
+  - State (`state.ts`): `/var/lib/n8nctl/state.json`, the components and folders `n8c ctl` created, the
+    last upgrade, and an adoption. `pending.ts` keeps the restarts a run still owes a service, and the
+    record of an unfinished restore or rollback (`unfinished.ts`) and of an unfinished adopt
+    (`adoption.ts`).
   - `systemd.ts` writes unit files and reloads systemd, also for one it has not read; `disk.ts` has free
     space, sha256 and the flush to disk.
   - Steps (`step.ts`): `check()` says whether a step is done, `apply()` makes it so, and `runSteps`
     checks again after each apply. Idempotent: what install uses.
   - Actions (`action.ts`): run once each, in order, with the shell lines that undo them. `runActions`
     stops at the first failure, or between two actions when `RunGuard` (`interrupt.ts`) caught a signal.
-  - `config.ts` (YAML 1.2 through `yaml`, checked by a `zod` schema), `secrets.ts`, `log.ts`,
+  - `config.ts` (YAML 1.2 through `yaml`, checked by a `zod` schema), `secrets.ts`, `extra-env.ts`
+    (the rules for `n8n.env` and `n8nEnv`: names, values, what looks like a secret), `log.ts`,
     `config-edit.ts` (the one `version:` line that upgrade and rollback change), `host-probe.ts` and
     `nginx-conf.ts` (what discover reads).
 - `src/ctl/modules/`: one file per component, each with its install steps and its status checks:
@@ -1249,7 +1252,7 @@ flowchart TD
     PRE -->|"none"| SYS["system: swap file (unless swapSize is 0),<br/>Node.js from NodeSource"]
     SYS --> PG["postgres: packages, running, role, database,<br/>schema public, pg_hba, login test"]
     PG --> N8N["n8n: user, folders, package (npm install -g),<br/>encryption key, env file, unit, service, readiness"]
-    N8N --> QD["qdrant: binary, user, folders, API key, env file,<br/>web ui files, config, unit, service, readiness,<br/>web ui served (web ui: only with qdrant.webUi)"]
+    N8N --> QD["qdrant, only with the qdrant block: binary, user, folders,<br/>API key, env file, web ui files, config, unit, service,<br/>readiness, web ui served (web ui: only with qdrant.webUi)"]
     QD --> NG["nginx, only with the nginx block: install nginx,<br/>default site off, vhost n8n, nginx running"]
     NG --> BK["backup: timer units, backup directory,<br/>backup timer enabled"]
     BK --> ST["status report"]
@@ -1259,11 +1262,11 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    PRE["preflight: root, n8n is n8c's, backup folder<br/>root:root 700, Postgres and qdrant answer,<br/>free disk for every part plus 256 MB"] -->|"a problem"| STOP(["exit 1, nothing written"])
+    PRE["preflight: root, n8n is n8c's, backup folder<br/>root:root 700, Postgres answers, and qdrant<br/>with the qdrant block, free disk for every<br/>part plus 256 MB"] -->|"a problem"| STOP(["exit 1, nothing written"])
     PRE --> F["backup folder &lt;UTC time&gt;_&lt;n8n version&gt;:<br/>root:root 700, manifest.json written as incomplete"]
     F --> D["postgres: db.dump (pg_dump -Fc as the n8n role,<br/>read back with pg_restore -l)"]
     D --> T["n8n files: etc-n8n.tar.gz, var-lib-n8n.tar.gz"]
-    T --> Q["qdrant: qdrant.snapshot through the API,<br/>checked against qdrant's sha256"]
+    T --> Q["qdrant, only with the qdrant block:<br/>qdrant.snapshot through the API,<br/>checked against qdrant's sha256"]
     Q --> M["manifest: size and sha256 of each file; flush<br/>them to disk; complete"]
     M --> P["retention: keep the newest backup.keep complete backups<br/>and the last upgrade's backup; prune the rest<br/>and every incomplete one (only folders<br/>named exactly like a backup)"]
     F & D & T & Q -->|"a failure"| INC(["exit 1: the backup stays incomplete;<br/>the next good backup prunes it"])
@@ -1301,4 +1304,49 @@ flowchart TD
   `status` fails with `unfinished restore`.
 - An n8n still migrating when the wait ends is reported as such, and the state stays `running`.
 
-**Source:** `src/ctl/main.ts` (`parseCommandLine`, `run`, `mutating`, `locked`, `runCtl`), `src/server.ts`, `src/cli.ts` (`runCli`), `src/ctl/commands/install.ts` (`installSteps`, `preflight`, `runInstall`), `src/ctl/commands/backup.ts` (`backupPreflight`, `backupActions`, `runBackup`), `src/ctl/commands/upgrade.ts` (`upgradePreflight`, `runUpgrade`), `src/ctl/commands/rollback.ts` (`rollbackPreflight`, `runRollback`), `src/ctl/commands/restore.ts` (`restoreDataActions`, `runRestore`), `src/ctl/core/step.ts` (`runSteps`), `src/ctl/core/action.ts` (`runActions`), `src/ctl/core/interrupt.ts` (`RunGuard`), `src/ctl/core/lock.ts` (`acquireLock`), `src/ctl/core/unfinished.ts`, `src/ctl/core/state.ts`, `src/ctl/core/runner.ts`, `src/ctl/core/real-runner.ts`, `src/ctl/core/fake-runner.ts`, `src/ctl/core/logging-runner.ts`, `src/ctl/modules/*.ts` (`*InstallSteps`), `src/ctl/modules/backup.ts` (`pruneList`).
+**Adopt.** `adopt` takes over an n8n that was installed by hand, and its Postgres on the same host
+([docs/ctl/adopt.md](ctl/adopt.md)). The data stays where it is; what changes is how n8n is run, and
+the last actions are install's own steps. Everything before the stop leaves the old n8n running.
+
+```mermaid
+flowchart TD
+    PRE["preflight (adopt-preflight.ts): root, the unit that runs n8n,<br/>n8n from npm in the config's version, its Postgres (Ubuntu<br/>packages, this host, port 5432), role and database, the settings<br/>that are carried, changed or lost, disk for the dump and the copy"] -->|"a problem"| STOP(["exit 1: every problem; nothing changed"])
+    PRE --> PLAN["the plan and the question (--dry-run ends here)"]
+    PLAN --> SAFE["safety copy backup.directory/adopt-&lt;UTC time&gt;, root 700:<br/>db.dump, the unit file and drop-ins, the unit's settings files"]
+    SAFE --> MARK["mark: /var/lib/n8nctl/pending/adopt"]
+    MARK --> CARRY["encryption key and database password to /etc/n8n;<br/>swap, Node.js, postgresql-contrib, the n8n package"]
+    CARRY --> STOPU["stop and disable the old unit"]
+    STOPU --> FILES["n8n user and folders; copy the old .n8n to<br/>/var/lib/n8n/.n8n; home of an existing user n8n"]
+    FILES --> REC["state: n8n and postgres"]
+    REC --> INST["install: every step that is not done yet"]
+    INST --> FIN["n8n.service runs n8n: state gets the adoption, the mark goes"]
+    FIN --> OK(["adopt complete: what was left, and how to go back"])
+    SAFE & MARK & CARRY -->|"a failure"| SAME(["the old n8n runs as before; exit 1"])
+    STOPU & FILES & REC & INST & FIN -->|"a failure"| BACK["the way back: n8c ctl's n8n stopped; the old unit, its settings<br/>files and the user's home back; the copy of the files set aside;<br/>the old n8n started"]
+    BACK --> OLD(["the old n8n runs again; exit 1"])
+    BACK -->|"a failure"| HAND(["the lines to run by hand; the mark stays"])
+```
+
+- `adopt --undo` runs the same way back for an adoption that finished or was cut off. When the old n8n
+  of a finished adoption does not come up, it puts `n8c ctl`'s n8n back.
+- The mark decides what the next run may do. While it is there, `mutating` runs only `adopt` and
+  `adopt --undo`, and `status` fails with `unfinished adopt`.
+
+| The host | `adopt` | `adopt --undo` |
+|---|---|---|
+| A take-over that was cut off | goes on from the action it stopped at | the way back |
+| An undo of a finished adoption that was cut off | stays with `n8c ctl`'s n8n: stops the old unit, starts `n8n.service`; copies nothing | tries the old n8n again |
+| An undo of an unfinished adoption that was cut off | takes the host over again, with a new copy of the old `.n8n` | the way back again |
+
+- The undo of a finished adoption writes its mark before it stops anything, and refuses when it cannot.
+  The mark goes last, after the state file, in both directions.
+- From the stop of an n8n to the start of one, `adopt` holds a `RunGuard` and ignores SIGINT and
+  SIGTERM too, and every program it calls has a time limit. The old unit's stop and start get theirs
+  from the unit's own `TimeoutStopSec=` and `TimeoutStartSec=`.
+- Whether the copy in `/var/lib/n8n/.n8n` may be used is read from the host, not from the mark: for an
+  adoption that has not finished, only when `n8c ctl`'s unit is in place and enabled and the old unit is
+  neither running nor enabled. Otherwise the old folder is copied again.
+- `adopt` never records Node.js, qdrant or nginx: install takes any Node.js of the right major, and the
+  other two are refused by install's own rule when the config has their block.
+
+**Source:** `src/ctl/main.ts` (`parseCommandLine`, `run`, `mutating`, `locked`, `runCtl`), `src/server.ts`, `src/cli.ts` (`runCli`), `src/ctl/commands/install.ts` (`installSteps`, `preflight`, `runInstall`), `src/ctl/commands/backup.ts` (`backupPreflight`, `backupActions`, `runBackup`), `src/ctl/commands/upgrade.ts` (`upgradePreflight`, `runUpgrade`), `src/ctl/commands/rollback.ts` (`rollbackPreflight`, `runRollback`), `src/ctl/commands/restore.ts` (`restoreDataActions`, `runRestore`), `src/ctl/commands/adopt.ts` (`adoptActions`, `backActions`, `ctlActions`, `runAdopt`, `runAdoptUndo`), `src/ctl/commands/adopt-preflight.ts` (`adoptPreflight`), `src/ctl/core/adoption.ts`, `src/ctl/core/step.ts` (`runSteps`), `src/ctl/core/action.ts` (`runActions`), `src/ctl/core/interrupt.ts` (`RunGuard`), `src/ctl/core/lock.ts` (`acquireLock`), `src/ctl/core/unfinished.ts`, `src/ctl/core/state.ts`, `src/ctl/core/runner.ts`, `src/ctl/core/real-runner.ts`, `src/ctl/core/fake-runner.ts`, `src/ctl/core/logging-runner.ts`, `src/ctl/modules/*.ts` (`*InstallSteps`), `src/ctl/modules/backup.ts` (`pruneList`).

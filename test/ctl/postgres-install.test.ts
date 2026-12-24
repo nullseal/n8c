@@ -187,7 +187,8 @@ class FakePg extends FakeRunner {
       this.dbs.set(m[1], m[2]);
       return {};
     }
-    if ((m = /^SELECT has_schema_privilege\('(\w+)', 'public', 'CREATE'\)$/.exec(sql))) {
+    if ((m = /^SELECT has_schema_privilege\(oid, 'public', 'CREATE'\) FROM pg_roles WHERE rolname = '(\w+)'$/.exec(sql))) {
+      if (!this.roles.has(m[1])) return {};
       return { stdout: this.canCreate(db, m[1]) ? "t\n" : "f\n" };
     }
     if ((m = /^GRANT USAGE, CREATE ON SCHEMA public TO "(\w+)"$/.exec(sql))) {
@@ -355,6 +356,23 @@ test("a dry run on a fresh host changes nothing and reports every step as needed
   assertEquals(r.files, before);
   assertEquals(r.dirs.size, 0);
   assertFalse(lines(r.calls).some((l) => /^apt-get|^systemctl (enable|restart)/.test(l)));
+});
+
+test("only the missing package is installed", async () => {
+  const { r, log, steps } = setup();
+  r.installPostgres();
+  r.installed.delete("postgresql-contrib");
+  await runSteps(steps.slice(0, 1), { dryRun: false, log });
+  const apt = lines(r.calls).filter((l) => l.includes(" install "));
+  assertEquals(apt.length, 1);
+  assert(apt[0].endsWith(" postgresql-contrib") && !apt[0].includes("postgresql "), apt[0]);
+});
+
+test("schema public: a database whose role is missing is needed, not an error", async () => {
+  const { r, steps } = setup();
+  r.installPostgres();
+  r.dbs.set("n8n", "postgres");
+  assertEquals(await steps[4].check(), { state: "needed", reason: "role missing" });
 });
 
 test("a fresh install applies every step in order and records postgres", async () => {
@@ -595,6 +613,7 @@ test("schema public: grants CREATE when the role cannot create tables", async ()
   const schema = postgresSteps(ctx, FAST)[4];
   assertEquals(await schema.check(), { state: "needed", reason: "database missing" });
   r.dbs.set(DB, USER);
+  r.roles.set(USER, { login: true, superuser: false, verifier: null });
   r.ownerCanCreate = false;
   assertEquals(await schema.check(), {
     state: "needed",

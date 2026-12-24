@@ -7,6 +7,7 @@ import {
   OPERATOR_SECRETS_PATH,
   readOperatorSecrets,
   readSecret,
+  secretSettingNames,
 } from "../../src/ctl/core/secrets.ts";
 import { parseConfig } from "../../src/ctl/core/config.ts";
 import { NotFoundError, PermissionDeniedError } from "../../src/ctl/core/errors.ts";
@@ -133,4 +134,53 @@ test("an unquoted password that YAML reads as a tag or directive is not printed 
   }
   const config = "n8n: !hunter2 x\n? { hunter2: 1 }\n: x\n";
   assertEquals(await warningsOf(() => assertRejects(async () => parseConfig(config))), []);
+});
+
+test("readOperatorSecrets: n8nEnv holds extra settings, secret-looking names too", async () => {
+  const r = new FakeRunner();
+  r.files.set(
+    OPERATOR_SECRETS_PATH,
+    "n8nEnv:\n  QUEUE_BULL_REDIS_PASSWORD: ' a$b '\n  N8N_LICENSE_ACTIVATION_KEY: k\n",
+  );
+  assertEquals(await readOperatorSecrets(r), {
+    n8nEnv: { QUEUE_BULL_REDIS_PASSWORD: " a$b ", N8N_LICENSE_ACTIVATION_KEY: "k" },
+  });
+});
+
+test("readOperatorSecrets: n8nEnv refusals name the setting, never its value", async () => {
+  const cases: [string, string][] = [
+    ["n8nEnv: MARKER\n", "n8nEnv must be a mapping of NAME: 'value' lines"],
+    ["n8nEnv:\n  - MARKER\n", "n8nEnv must be a mapping of NAME: 'value' lines"],
+    [
+      "n8nEnv:\n  A_KEY: 4711\n",
+      "n8nEnv.A_KEY: must be a string; put it in quotes (YAML would otherwise change how it is " +
+      "written)",
+    ],
+    ["n8nEnv:\n  N8N_PORT: MARKER\n", "n8nEnv.N8N_PORT: n8c ctl writes N8N_PORT itself; set n8n.port"],
+    [
+      'n8nEnv:\n  A_KEY: "MARKER\\0"\n',
+      "n8nEnv.A_KEY: holds a NUL character, which systemd cannot pass to n8n",
+    ],
+    // `{NAME:value}` without a space is a name to YAML, and holds the value.
+    [
+      "n8nEnv: {A_KEY:MARKER}\n",
+      "n8nEnv: entry 1 is not a setting name: letters, digits and _, not starting with a digit",
+    ],
+  ];
+  for (const [text, why] of cases) {
+    const r = new FakeRunner();
+    r.files.set(OPERATOR_SECRETS_PATH, text);
+    const e = await assertRejects(() => readOperatorSecrets(r), Error);
+    assertEquals(e.message, `${OPERATOR_SECRETS_PATH}: ${why}`);
+    assert(!e.message.includes("MARKER") && !e.message.includes("4711"));
+  }
+});
+
+test("secretSettingNames: the names under n8nEnv, whatever else is wrong in the file", async () => {
+  const r = new FakeRunner();
+  assertEquals(await secretSettingNames(r), []);
+  r.files.set(OPERATOR_SECRETS_PATH, "other: 1\nn8nEnv:\n  A: 5\n  B_KEY: x\n");
+  assertEquals(await secretSettingNames(r), ["A", "B_KEY"]);
+  r.files.set(OPERATOR_SECRETS_PATH, "n8nEnv: [\n");
+  assertEquals(await secretSettingNames(r), null);
 });

@@ -9,6 +9,7 @@ import { isOwed, owe, settle } from "../core/pending.ts";
 import type { FileStat, Runner } from "../core/runner.ts";
 import {
   ensureSecretFile,
+  inBothFiles,
   OPERATOR_SECRETS_PATH,
   readOperatorSecrets,
   readSecret,
@@ -39,10 +40,10 @@ export const N8N_PACKAGE_JSON = `${N8N_NPM_PREFIX}/lib/node_modules/n8n/package.
 /** The link npm makes to n8n's bin (`<prefix>/bin`); the unit's ExecStart. */
 export const N8N_BIN = `${N8N_NPM_PREFIX}/bin/n8n`;
 
-/** The installed n8n version for status; null when missing or unreadable. */
-export async function installedN8nVersion(runner: Runner): Promise<string | null> {
+/** The installed n8n version, or that of the package.json at `path`; null when missing or unreadable. */
+export async function installedN8nVersion(runner: Runner, path = N8N_PACKAGE_JSON): Promise<string | null> {
   try {
-    const version = JSON.parse(await runner.readFile(N8N_PACKAGE_JSON)).version;
+    const version = JSON.parse(await runner.readFile(path)).version;
     return typeof version === "string" ? version : null;
   } catch {
     return null;
@@ -145,7 +146,7 @@ const NOT_FOUND = 127;
  * npm is not installed yet. Another prefix (an npmrc `prefix`, a Node.js not from
  * NodeSource) is an error: n8n would land where status and preflight do not look.
  */
-async function npmReady(runner: Runner): Promise<boolean> {
+export async function npmReady(runner: Runner): Promise<boolean> {
   const args = ["prefix", "-g"];
   // Checks and dry runs ask this too: without it npm writes a log file in root's home each time.
   const env = { ...NPM_ENV, npm_config_logs_max: "0" };
@@ -419,7 +420,7 @@ function keyInEnvFile(runner: Runner): Promise<string | null> {
  * and 255): it drops backslashes and a quote at the start, and a line break ends the value. Every
  * other character arrives as written.
  */
-function changedBySystemd(key: string): string[] {
+export function changedBySystemd(key: string): string[] {
   return [
     ...(key.includes("\\") ? ["a backslash"] : []),
     ...(/^['"]/.test(key) ? ["a quote at its start"] : []),
@@ -506,14 +507,14 @@ async function renderEnv(
   }
   if (!(await runner.exists(N8N_KEY_PATH))) return { missing: `${N8N_KEY_PATH} is missing` };
   const encryptionKey = await readSecret(runner, N8N_KEY_PATH);
-  let smtpPassword: string | undefined;
-  if (cfg.n8n.smtp) {
-    smtpPassword = (await readOperatorSecrets(runner)).smtpPassword;
-    if (smtpPassword === undefined) {
-      return { missing: `n8n.smtp is set but ${OPERATOR_SECRETS_PATH} has no smtpPassword` };
-    }
+  const secrets = await readOperatorSecrets(runner);
+  const { smtpPassword, n8nEnv: extra } = secrets;
+  if (cfg.n8n.smtp && smtpPassword === undefined) {
+    return { missing: `n8n.smtp is set but ${OPERATOR_SECRETS_PATH} has no smtpPassword` };
   }
-  return { content: n8nEnv(cfg, { dbPassword, encryptionKey, smtpPassword }) };
+  const both = inBothFiles(cfg.n8n.env, secrets);
+  if (both) return { missing: both };
+  return { content: n8nEnv(cfg, { dbPassword, encryptionKey, smtpPassword, extra }) };
 }
 
 /**

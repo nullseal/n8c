@@ -1,5 +1,5 @@
 import { type Action, putBackLines } from "../core/action.ts";
-import type { Config } from "../core/config.ts";
+import { type Config, qdrantOf } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
 import { LONG_TIMEOUT_MS, sha256File } from "../core/disk.ts";
 import { runChecked } from "../core/exec.ts";
@@ -28,7 +28,7 @@ async function api(
   timeoutMs = 30_000,
 ): Promise<FetchResult> {
   const key = await readSecret(runner, QDRANT_KEY_PATH);
-  return await runner.fetch(`http://127.0.0.1:${cfg.qdrant.httpPort}${path}`, {
+  return await runner.fetch(`http://127.0.0.1:${qdrantOf(cfg).httpPort}${path}`, {
     method,
     headers: { "api-key": key },
     timeoutMs,
@@ -135,7 +135,7 @@ export function restoreQdrantActions(
   const aside = `${QDRANT_STORAGE}.pre-restore-${ts}`;
   const copy = `${QDRANT_SNAPSHOTS}/n8nctl-restore-${ts}.snapshot`;
   const ready = async () =>
-    (await runner.fetch(`http://127.0.0.1:${cfg.qdrant.httpPort}/readyz`, { timeoutMs: 5000 }))
+    (await runner.fetch(`http://127.0.0.1:${qdrantOf(cfg).httpPort}/readyz`, { timeoutMs: 5000 }))
       .status === 200;
   const want = [...collections].sort();
 

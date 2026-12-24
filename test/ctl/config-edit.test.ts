@@ -22,7 +22,7 @@ test("setN8nVersion changes the one line and keeps its comment", () => {
   ]]);
   const cfg = parseConfig(out);
   assertEquals(cfg.n8n.version, "2.50.16");
-  assertEquals(cfg.qdrant.version, "1.18.1");
+  assertEquals(cfg.qdrant!.version, "1.18.1");
 });
 
 test("setN8nVersion keeps quotes, CRLF line ends and a key before version", () => {

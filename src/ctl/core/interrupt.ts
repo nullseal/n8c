@@ -21,6 +21,7 @@ const PROCESS_SIGNALS: SignalSource = {
  *   changed yet.
  * - SIGINT or SIGTERM once an action started is remembered: `runActions` stops before the next
  *   action and the command reports that like a failure. Every such signal prints a line.
+ * - After `hold` both are only answered with a line: the run goes on to its end.
  *
  * The children the run starts must be in sessions of their own (`RealRunner`'s `detached`),
  * so the terminal's signals reach only this process.
@@ -28,6 +29,7 @@ const PROCESS_SIGNALS: SignalSource = {
 export class RunGuard implements ActionWatch {
   private signal: StopSignal | null = null;
   private current: string | null = null;
+  private held = false;
   private readonly handlers: [NodeJS.Signals, () => void][];
   private readonly say: (line: string) => void;
   private readonly exit: (code: number) => void;
@@ -57,6 +59,10 @@ export class RunGuard implements ActionWatch {
     return this.signal;
   }
 
+  hold(): void {
+    this.held = true;
+  }
+
   dispose(): void {
     for (const [s, h] of this.handlers) this.signals.remove(s, h);
   }
@@ -65,6 +71,10 @@ export class RunGuard implements ActionWatch {
     if (this.current === null) {
       this.say(`${signal}: stopped before changing anything`);
       this.exit(1);
+      return;
+    }
+    if (this.held) {
+      this.say(`${signal}: not stopping now, as n8n may be down; the run goes on until n8n runs again`);
       return;
     }
     this.signal ??= signal;

@@ -55,6 +55,15 @@ test("a signal during the actions is remembered and announced each time", () => 
   ]);
 });
 
+test("a signal while the run holds is answered and not remembered", () => {
+  const { g, signals, said, exits } = guard();
+  g.starting("stop and disable n8n-hand.service");
+  g.hold();
+  signals.send("SIGINT");
+  assertEquals([g.stopRequested(), exits], [null, []]);
+  assertEquals(said, ["SIGINT: not stopping now, as n8n may be down; the run goes on until n8n runs again"]);
+});
+
 test("dispose removes every listener", () => {
   const { g, signals } = guard();
   g.dispose();

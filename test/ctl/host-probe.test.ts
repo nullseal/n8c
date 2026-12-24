@@ -160,3 +160,26 @@ test("unitOfCgroup without a v2 or systemd line finds no unit", () => {
   });
   assertEquals(unitOfCgroup(""), { unit: null, container: false });
 });
+
+test("parseDotenv reads a quoted value over several lines as dotenv does", () => {
+  const env = parseDotenv([
+    'A="-----BEGIN',
+    "bWFya2Vy==",
+    '-----END" # comment',
+    "B='one",
+    "two'",
+    "C=`back tick`",
+    "D='never closed",
+    "E=5",
+    "# don't take this as D's end",
+    "F=6",
+  ].join("\r\n"));
+  assertEquals(Object.fromEntries(env), {
+    A: "-----BEGIN\nbWFya2Vy==\n-----END",
+    B: "one\ntwo",
+    C: "back tick",
+    D: "'never closed",
+    E: "5",
+    F: "6",
+  });
+});

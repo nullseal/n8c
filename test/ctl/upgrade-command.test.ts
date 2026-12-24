@@ -24,6 +24,7 @@ import {
   UpgradeHost,
   upToStatus,
   yamlAt,
+  YAML_NO_QDRANT,
 } from "./helpers/upgrade-host.ts";
 
 const NAME = `20261213T030000Z_${FROM}`;
@@ -613,4 +614,18 @@ test("an error from outside the actions propagates and is not reported as a fail
   assert(!log.lines.some((l) => l.startsWith("ERROR upgrade failed")), log.lines.join("\n"));
   assertEquals(r.changes(), []);
   assertEquals(r.lastUpgrade(), undefined);
+});
+
+test("an upgrade without the qdrant block backs up and checks without qdrant", async () => {
+  const r = new UpgradeHost(FROM, yamlAt(FROM, YAML_NO_QDRANT));
+  r.responses.delete("GET http://127.0.0.1:6333/readyz");
+  const res = await upgrade(r);
+  assert(res.lines.includes(`upgrade complete: n8n ${TO} (was ${FROM}); backup ${NAME}`));
+  assertEquals(
+    upToStatus(res.lines).filter((l) => l.startsWith("run")).slice(1, 5),
+    BACKUP_RUNS.filter((l) => !l.includes("qdrant")),
+  );
+  assert(!res.lines.some((l) => l.includes("qdrant")), res.lines.join("\n"));
+  assert(!r.calls.some((c) => c.line.includes("qdrant")));
+  assert(!r.fetchLog.some((f) => f.url.includes(":6333")));
 });

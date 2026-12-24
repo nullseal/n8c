@@ -4,10 +4,16 @@ For a host where n8n, and perhaps Postgres, qdrant and nginx, was installed by h
 tool. `n8c ctl discover` reads what runs there and writes a config for you to complete. You run
 these commands by hand over SSH. [README.md](README.md) is the reference for every command.
 
-What `discover` does not do: it does not take over the stack it reads. `install` still refuses
-Postgres, nginx, qdrant, n8n or ports it did not install. The config is for an `n8c ctl` install on
-a clean host, or on this host once the old stack is removed. `discover` copies no secret and moves
-no data. Section 4 lists the steps to move the data by hand.
+The config is for one of two things:
+
+- **`n8c ctl adopt` on this host**, when n8n is from npm, a systemd unit runs it, and its database is
+  in a Postgres from Ubuntu packages on the same host. The data stays where it is:
+  [adopt.md](adopt.md).
+- **`n8c ctl install` on a clean host**, for every other stack. Section 4 lists the steps to move the
+  data by hand.
+
+`discover` itself takes nothing over, copies no secret and moves no data. `install` still refuses
+Postgres, nginx, qdrant, n8n or ports it did not install.
 
 ## 1. Put the binary on the host
 
@@ -68,8 +74,9 @@ Where each value comes from:
 | `n8n.listenAddress` | 127.0.0.1 with an nginx block; otherwise the IPv4 address n8n listens on. An n8n that listens on all interfaces gets a `check` |
 | `n8n.memoryHigh`, `memoryMax` | `MemoryHigh` and `MemoryMax` of n8n's systemd unit. When a limit is not set, or n8n is not under systemd, a suggestion: half and five eighths of the RAM, at most `4G` and `5G`. `memoryHigh` is raised to the next whole GiB above what n8n uses now, and `memoryMax` to at least 1 GiB above that; `memoryMax` is never below `memoryHigh`. Without `/proc/meminfo` the values are left open |
 | `n8n.smtp` | `N8N_SMTP_HOST`, `N8N_SMTP_PORT`, `N8N_SMTP_USER`, `N8N_SMTP_SENDER` and `N8N_SMTP_SSL`. Left out when `N8N_EMAIL_MODE` is not `smtp` |
+| `n8n.env` | Every other setting of n8n's `.env` that `n8c ctl` does not write itself, and from the process environment those n8n reads (below). Left out when there are none |
 | `postgres.database`, `user` | `DB_POSTGRESDB_DATABASE` and `DB_POSTGRESDB_USER`, else n8n's defaults (`n8n`, `postgres`). On SQLite: `n8c ctl`'s defaults, with a `check` |
-| `qdrant` | The running qdrant's answer to `GET /` (its version; no API key needed) and its ports. `sha256` comes from n8c's own list of digests (qdrant 1.18.1). For another version the comment gives the download URL whose sha256 to put there. When no qdrant answers: version 1.18.1 and ports 6333 and 6334, with a `check` |
+| `qdrant` | The running qdrant's answer to `GET /` (its version; no API key needed) and its ports. `sha256` comes from n8c's own list of digests (qdrant 1.18.1). For another version the comment gives the download URL whose sha256 to put there. When no qdrant answers: version 1.18.1 and ports 6333 and 6334, with a `check`. The block is always written, under this comment: delete the qdrant block to leave qdrant alone; n8c then neither installs, checks nor backs up a qdrant |
 | `nginx` | The server that proxies to n8n's port: `ssl_certificate`, `ssl_certificate_key` and `client_max_body_size` (from the server, else from the http block). When several servers proxy to n8n, the one named like n8n's domain. Left out, with a comment, when no nginx proxies to n8n |
 | `system.swapSize` | The active swap (`/proc/swaps`) |
 | `backup` | `n8c ctl`'s defaults, with a `check` |
@@ -81,6 +88,22 @@ device, a larger file, or one that is replaced while it is read is not read at a
 so. The database password, the encryption key and the SMTP password show up only as "is set":
 discover never writes their values, in the file or on the screen.
 
+For `n8n.env`, discover takes from the process environment only names that start with `N8N_`,
+`DB_`, `EXECUTIONS_`, `GENERIC_`, `WEBHOOK_`, `QUEUE_`, `NODE_FUNCTION_`, `NODES_`, `CREDENTIALS_`,
+`WORKFLOWS_`, `EXTERNAL_`, `CODE_`, `LANGCHAIN_` or `VUE_APP_`, and `TZ`, `NODE_OPTIONS`,
+`HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (upper or lower case). Some settings it does not write,
+and the header names each:
+
+- A name that looks like a secret (a part between `_` is `PASS`, `PASSPHRASE`, `PWD`, `KEY` or
+  `CREDENTIALS`, or ends in `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN` or `APIKEY`): put it in
+  `/etc/n8nctl/secrets.yaml` under `n8nEnv`.
+- An address with a user or password in it, such as a proxy: put it there too.
+- A name that is under `n8nEnv` in that file already.
+- A name or value that the config would refuse, with the reason.
+
+The check for secrets reads names and addresses only. Look through `n8n.env` for a secret under
+another name before you share the file.
+
 Every command discover runs (`id`, `uname`, `ps`, `ss`, `readlink`, `nginx -T`, `systemctl show`)
 is stopped after 10 seconds, and so is a read of the `.env` or `package.json`. `systemctl show` runs
 only when n8n runs in a systemd unit. qdrant gets 3 seconds to answer. discover goes on without that
@@ -90,7 +113,9 @@ answer and names what it missed in the header. Only a stuck `id -u` stops discov
 
 1. Replace every `"FILL IN"`, and look at every `check` comment.
 2. If the config has an `n8n.smtp` block, `n8c ctl` needs the SMTP password in
-   `/etc/n8nctl/secrets.yaml` (root, mode 600), as in section 3 of [install.md](install.md).
+   `/etc/n8nctl/secrets.yaml` (root, mode 600), as in section 3 of [install.md](install.md). Put the
+   settings the header lists as secrets there too, under `n8nEnv`. Look at each `n8n.env` value:
+   one that was right for the old host, such as a path, may not be right for the new one.
 3. Let `n8c ctl` check the file. A config with a `"FILL IN"` left is refused, exit 2:
 
 ```bash
@@ -104,11 +129,16 @@ config: postgres.user: still FILL IN; put the value in (the comment above it say
 Once every value is in, the same command runs the checks. On a host with the old stack they fail,
 because `n8c ctl` did not install that stack. Any `config: …` line names a value to fix.
 
-4. On the host for the install, copy the file to `/etc/n8nctl/config.yaml` and follow
+4. To take over the n8n on this host, delete the `qdrant` and `nginx` blocks unless n8c installed those,
+   copy the file to `/etc/n8nctl/config.yaml` and follow [adopt.md](adopt.md) from section 1, step 4.
+
+5. Otherwise, on the host for the install, copy the file to `/etc/n8nctl/config.yaml` and follow
    [install.md](install.md) from section 3. That can be a clean host, or this host once the old
    stack is removed. To keep n8n's data, read section 4 first.
 
 ## 4. Moving the data (not done by `n8c ctl`)
+
+For a host that `n8c ctl adopt` can take over, none of this is needed: [adopt.md](adopt.md).
 
 No test runs these steps. Try them on a copy first. Use the same n8n version on both hosts:
 `n8n.version` from discover is the old host's version. Move to a newer one afterwards with
@@ -218,7 +248,8 @@ sudo systemctl start n8n
 
 ## 6. Known limits
 
-- The data is not moved: the config is a config, not a migration (section 4).
+- The data is not moved: the config is a config, not a migration (section 4). `adopt` takes over a host
+  that fits ([adopt.md](adopt.md)).
 - Values n8n reads from `N8N_CONFIG_FILES` or from `_FILE` variables are not read. The header says
   when n8n uses them.
 - A Postgres on another host, queue mode and an IPv6-only listen address have no place in the

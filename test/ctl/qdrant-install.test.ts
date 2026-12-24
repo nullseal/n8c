@@ -148,7 +148,7 @@ test("binary: apply refuses another installed version and changes nothing", asyn
 test("binary: downloads, verifies, extracts, then installs root 755 and records qdrant", async () => {
   const r = new QdrantHost();
   const ctx = ctxFor(r);
-  ctx.cfg.qdrant.sha256 = SUM_AARCH64;
+  ctx.cfg.qdrant!.sha256 = SUM_AARCH64;
   await step(qdrantInstallSteps(ctx), "qdrant binary 1.18.1").apply();
   assertEquals(lines(r), [
     `${QDRANT_BIN} --version`,
@@ -171,7 +171,7 @@ test("binary: x86_64 downloads the gnu build", async () => {
   r.arch = "x86_64";
   r.downloadedSum = SUM_X86_64;
   const ctx = ctxFor(r);
-  ctx.cfg.qdrant.sha256 = SUM_X86_64;
+  ctx.cfg.qdrant!.sha256 = SUM_X86_64;
   await step(qdrantInstallSteps(ctx), "qdrant binary 1.18.1").apply();
   assert(lines(r).some((l) => l.endsWith(`${BASE}/qdrant-x86_64-unknown-linux-musl.tar.gz`)));
   assertEquals(r.version, "1.18.1");
@@ -222,7 +222,7 @@ test("binary: a checksum mismatch on a fresh host records nothing", async () => 
   const r = new QdrantHost();
   r.downloadedSum = "f".repeat(64);
   const ctx = ctxFor(r);
-  ctx.cfg.qdrant.sha256 = SUM_AARCH64;
+  ctx.cfg.qdrant!.sha256 = SUM_AARCH64;
   const binary = qdrantInstallSteps(ctx)[0];
   await assertRejects(() => binary.apply(), Error, "qdrant.sha256");
   assertEquals(await ctx.state.has("qdrant"), false);
@@ -487,8 +487,8 @@ test("dry run on a fresh host changes nothing and every step would apply", async
 test("a changed config or unit restarts the running service", async () => {
   const r = await installedHost();
   const ctx = ctxFor(r);
-  ctx.cfg.qdrant.sha256 = SUM_AARCH64;
-  ctx.cfg.qdrant.httpPort = 7333;
+  ctx.cfg.qdrant!.sha256 = SUM_AARCH64;
+  ctx.cfg.qdrant!.httpPort = 7333;
   const reports = await runSteps(
     qdrantInstallSteps(ctx, { readyTimeoutMs: 30, readyIntervalMs: 5 }),
     {
@@ -588,7 +588,7 @@ test("the API key appears in no command line, env value, log line or file-log li
   const log = new MemoryLogger();
   const ctx = ctxFor(fake, log);
   ctx.runner = logged;
-  ctx.cfg.qdrant.sha256 = SUM_AARCH64;
+  ctx.cfg.qdrant!.sha256 = SUM_AARCH64;
   const run = () =>
     runSteps(qdrantInstallSteps(ctx, { readyTimeoutMs: 30, readyIntervalMs: 5 }), {
       dryRun: false,
@@ -629,8 +629,8 @@ test("there is no default key: two fresh hosts get different keys", async () => 
 test("a run that dies between a config change and the restart leaves the restart owed", async () => {
   const r = await installedHost();
   const ctx = ctxFor(r);
-  ctx.cfg.qdrant.sha256 = SUM_AARCH64;
-  ctx.cfg.qdrant.httpPort = 7333;
+  ctx.cfg.qdrant!.sha256 = SUM_AARCH64;
+  ctx.cfg.qdrant!.httpPort = 7333;
   const opts = { readyTimeoutMs: 30, readyIntervalMs: 5 };
   // The first run writes the new config, then dies before the service step.
   await step(qdrantInstallSteps(ctx, opts), "qdrant config").apply();
@@ -765,7 +765,7 @@ test("readiness: a missing key file or an API that does not answer is named", as
 test("readiness: without timings it waits with the defaults and returns once qdrant is ready", async () => {
   const r = await installedHost();
   const ctx = ctxFor(r);
-  ctx.cfg.qdrant.sha256 = SUM_AARCH64;
+  ctx.cfg.qdrant!.sha256 = SUM_AARCH64;
   await step(qdrantInstallSteps(ctx), "qdrant readiness").apply();
   assertEquals(r.fetches[0].url, "http://127.0.0.1:6333/readyz");
 });

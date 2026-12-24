@@ -2,6 +2,7 @@ import { parse } from "yaml";
 import { z } from "zod";
 import type { Runner } from "./runner.ts";
 import { NotFoundError, PermissionDeniedError } from "./errors.ts";
+import { looksSecret, nameProblem, NOT_A_MAPPING, settingProblem } from "./extra-env.ts";
 
 export const DEFAULT_CONFIG_PATH = "/etc/n8nctl/config.yaml";
 
@@ -122,6 +123,21 @@ const HOST_NAME = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])
 const word = z.string().regex(/^[^\s\p{Cc}]+$/u, "must have no spaces or control characters");
 const line = z.string().regex(/^[^\p{Cc}]+$/u, "must have no control characters");
 
+/** `n8n.env`: settings of n8n that the env file template does not know. */
+const extraSettings = z.record(z.string(), z.unknown(), {
+  errorMap: () => ({ message: NOT_A_MAPPING }),
+}).superRefine((settings, c) => {
+  for (const [name, value] of Object.entries(settings)) {
+    // A secret-looking name is answered without a look at its value.
+    const problem = nameProblem(name) ??
+      (looksSecret(name)
+        ? "looks like a secret, and the config holds none; put it in " +
+          "/etc/n8nctl/secrets.yaml under n8nEnv"
+        : settingProblem(name, value));
+    if (problem) c.addIssue({ code: z.ZodIssueCode.custom, path: [name], message: problem });
+  }
+}).transform((settings) => settings as Record<string, string>);
+
 const ConfigSchema = z.object({
   n8n: z.object({
     version,
@@ -133,6 +149,7 @@ const ConfigSchema = z.object({
     listenAddress: ipv4.default(DEFAULT_LISTEN_ADDRESS),
     memoryHigh: size,
     memoryMax: size,
+    env: extraSettings.optional(),
     smtp: z.object({
       host: word,
       port,
@@ -142,6 +159,7 @@ const ConfigSchema = z.object({
     }).strict().optional(),
   }).strict(),
   postgres: z.object({ database: pgName, user: pgName }).strict(),
+  // Optional: without the block n8c leaves any qdrant on the host alone.
   qdrant: z.object({
     version,
     sha256,
@@ -150,7 +168,7 @@ const ConfigSchema = z.object({
     // Optional (0.2.2): the qdrant-web-ui release qdrant serves at /dashboard. Absent: no web
     // ui, the qdrant config is exactly the one of 0.2.1.
     webUi: z.object({ version, sha256 }).strict().optional(),
-  }).strict(),
+  }).strict().optional(),
   nginx: z.object({
     certificate: absPath,
     certificateKey: absPath,
@@ -180,6 +198,14 @@ const ConfigSchema = z.object({
 });
 
 export type Config = z.infer<typeof ConfigSchema>;
+
+export type QdrantConfig = NonNullable<Config["qdrant"]>;
+
+/** The `qdrant` block, for the code that only runs with one. */
+export function qdrantOf(cfg: Config): QdrantConfig {
+  if (!cfg.qdrant) throw new Error("the config has no qdrant block");
+  return cfg.qdrant;
+}
 
 /**
  * The value `discover` writes where it found nothing usable. A config that still holds it is

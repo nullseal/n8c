@@ -1,4 +1,5 @@
 import { type Action, ActionError, type ActionWatch, runActions } from "../core/action.ts";
+import type { Config } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
 import { readDbPassword } from "../core/db-password.ts";
 import { sha256File } from "../core/disk.ts";
@@ -14,9 +15,9 @@ import {
 } from "../core/unfinished.ts";
 import { compareVersions, parseVersion } from "../core/version.ts";
 import {
-  BACKUP_FILES,
   BACKUP_NAME,
   type BackupFile,
+  backupFiles,
   listBackups,
   type Manifest,
   readManifest,
@@ -60,9 +61,19 @@ export interface RestorePlan {
   manifest?: Manifest;
 }
 
-/** The files a restore reads. */
-function needed(dbOnly: boolean): BackupFile[] {
-  return dbOnly ? ["db.dump"] : [...BACKUP_FILES];
+/** A restore touches qdrant only with a `qdrant` block and a backup that holds a snapshot. */
+export function restoresQdrant(cfg: Config, manifest: Manifest): boolean {
+  return cfg.qdrant !== undefined && manifest.files["qdrant.snapshot"] !== undefined;
+}
+
+/** What to say when the backup and the config disagree about qdrant, or null. */
+function qdrantLeftNote(cfg: Config, name: string, manifest: Manifest): string | null {
+  const held = manifest.files["qdrant.snapshot"] !== undefined;
+  if (held === (cfg.qdrant !== undefined)) return null;
+  return held
+    ? `${name} holds a qdrant snapshot, but the config has no qdrant block; ` +
+      "qdrant is left as it is"
+    : `${name} holds no qdrant snapshot; qdrant is left as it is`;
 }
 
 /**
@@ -109,7 +120,16 @@ export async function restorePreflight(
       `${name} holds the database ${manifest.database}, the config says ${cfg.postgres.database}`,
     );
   }
-  for (const f of needed(opts.dbOnly)) {
+  const qdrant = !opts.dbOnly && restoresQdrant(cfg, manifest);
+  // An incomplete backup is refused anyway; what it lacks says nothing about qdrant.
+  const left = !opts.dbOnly && manifest.status === "complete"
+    ? qdrantLeftNote(cfg, name, manifest)
+    : null;
+  if (left) notes.push(left);
+  const needed: BackupFile[] = opts.dbOnly
+    ? ["db.dump"]
+    : backupFiles(cfg).filter((f) => f !== "qdrant.snapshot" || qdrant);
+  for (const f of needed) {
     const want = manifest.files[f];
     const st = await runner.stat(`${folder}/${f}`);
     if (!want || !st?.isFile) {
@@ -132,11 +152,11 @@ export async function restorePreflight(
       `${name} is of n8n ${manifest.n8nVersion}; n8n ${n8n} migrates the database at its start`,
     );
   }
-  if (!opts.dbOnly) {
-    const qdrant = await installedQdrantVersion(runner);
-    if (newerVersion(manifest.qdrantVersion, qdrant)) {
+  if (qdrant) {
+    const installed = await installedQdrantVersion(runner);
+    if (newerVersion(manifest.qdrantVersion, installed)) {
       problems.push(
-        `${name} is of qdrant ${manifest.qdrantVersion}, newer than the installed ${qdrant}`,
+        `${name} is of qdrant ${manifest.qdrantVersion}, newer than the installed ${installed}`,
       );
     }
   }
@@ -169,7 +189,7 @@ export async function restorePreflight(
   if (!opts.dbOnly) {
     const kb = (f: BackupFile) => Math.ceil(manifest.files[f]!.size / 1024);
     needs.push(["/var/lib/n8n", (kb("etc-n8n.tar.gz") + kb("var-lib-n8n.tar.gz")) * 3]);
-    needs.push([QDRANT_HOME, kb("qdrant.snapshot") * 2]);
+    if (qdrant) needs.push([QDRANT_HOME, kb("qdrant.snapshot") * 2]);
   }
   needs.push(...opts.extraNeeds ?? []);
   problems.push(...await spaceProblems(runner, needs, opts.what ?? "the restore"));
@@ -223,7 +243,14 @@ export function stopN8nAction(ctx: InstallContext): Action {
  */
 export function stopAndHoldN8nAction(
   ctx: InstallContext,
-  run: { command: Unfinished["command"]; backup: string; ts: string; dbOnly: boolean },
+  run: {
+    command: Unfinished["command"];
+    backup: string;
+    ts: string;
+    dbOnly: boolean;
+    /** The run replaces qdrant's storage (`restoresQdrant`). */
+    qdrant: boolean;
+  },
   rest: Action[],
 ): Action {
   const stop = stopN8nAction(ctx);
@@ -239,7 +266,9 @@ export function stopAndHoldN8nAction(
         startedAt: ctx.now().toISOString(),
         kept: [
           `the database ${preRestoreName(ctx.cfg.postgres.database, run.ts)}`,
-          ...(run.dbOnly ? [] : ASIDE_FOLDERS.map((path) => `${path}.pre-restore-${run.ts}`)),
+          ...(run.dbOnly ? [] : ASIDE_FOLDERS
+            .filter((path) => path !== QDRANT_STORAGE || run.qdrant)
+            .map((path) => `${path}.pre-restore-${run.ts}`)),
         ],
         undo: [
           ...[...rest].reverse().flatMap((a) => [...a.undo ?? [], ...a.undoIfKilled ?? []]),
@@ -267,7 +296,8 @@ export function startN8nAction(ctx: InstallContext, readyTimeoutMs: number): Act
 
 /**
  * The actions of a restore between stopping and starting n8n: the database, and without
- * `dbOnly` the n8n folders, qdrant and the role password of the restored env file.
+ * `dbOnly` the n8n folders, qdrant (see `restoresQdrant`) and the role password of the restored
+ * env file.
  */
 export function restoreDataActions(
   ctx: InstallContext,
@@ -284,9 +314,11 @@ export function restoreDataActions(
     // either way.
     database.undoIfKilled = [rolePasswordLine(cfg)];
     actions.push(...restoreN8nFilesActions(ctx, folder, ts));
-    actions.push(
-      ...restoreQdrantActions(ctx, `${folder}/qdrant.snapshot`, manifest.qdrantCollections, ts),
-    );
+    if (restoresQdrant(cfg, manifest)) {
+      actions.push(
+        ...restoreQdrantActions(ctx, `${folder}/qdrant.snapshot`, manifest.qdrantCollections, ts),
+      );
+    }
     actions.push({
       name: `postgres: password of ${cfg.postgres.user} from the restored /etc/n8n/n8n.env`,
       async run() {
@@ -394,7 +426,13 @@ export async function runRestore(
   const ts = restoreStamp(ctx.now());
 
   const data = restoreDataActions(ctx, folder, manifest, ts, opts);
-  const run = { command: "restore", backup: name, ts, dbOnly: opts.dbOnly } as const;
+  const run = {
+    command: "restore",
+    backup: name,
+    ts,
+    dbOnly: opts.dbOnly,
+    qdrant: restoresQdrant(cfg, manifest),
+  } as const;
   const actions: Action[] = [
     stopAndHoldN8nAction(ctx, run, data),
     ...data,

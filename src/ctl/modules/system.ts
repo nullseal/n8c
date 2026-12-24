@@ -428,15 +428,39 @@ function otherMajor(cur: string, version: string, req: NodeRequirement): string 
 }
 
 /**
+ * An apt source other than n8c's own that already names NodeSource, or null. A second one with
+ * another key makes every `apt-get update` fail ("Conflicting values set for option Signed-By"), so
+ * the Node.js step never writes its own beside it.
+ */
+async function foreignNodeSource(runner: Runner, version: string): Promise<string | null> {
+  const dir = "/etc/apt/sources.list.d";
+  const files = (await runner.listDir(dir)).filter((f) => /\.(list|sources)$/.test(f));
+  for (const path of ["/etc/apt/sources.list", ...files.map((f) => `${dir}/${f}`)]) {
+    // The step writes this file itself, over one that NodeSource's older script left there too.
+    if (path === NODESOURCE_LIST || !(await runner.exists(path))) continue;
+    const text = (await runner.readFile(path)).replace(/^\s*#.*$/gm, "");
+    const active = text.split(/\n\s*\n/).some((s) =>
+      s.includes("deb.nodesource.com") && !/^Enabled:\s*(no|false|off|0)\s*$/im.test(s)
+    );
+    if (!active) continue;
+    return `${path} already has apt get Node.js from deb.nodesource.com, and a second source of n8c's ` +
+      "would break apt-get update; either install or update Node.js from it yourself (sudo apt-get " +
+      `update, sudo apt-get install nodejs) to a release that n8n ${version} takes, or remove that file`;
+  }
+  return null;
+}
+
+/**
  * Preflight: null when Node.js is missing or of the major the pinned n8n needs;
  * otherwise the same refusal the Node.js step gives. Reads the npm registry only
- * when a Node.js is installed.
+ * when a Node.js is installed. Also a NodeSource source of somebody else's that is in the step's way.
  */
 export async function nodeMajorProblem(runner: Runner, version: string): Promise<string | null> {
   const cur = await installedNode(runner);
-  if (!cur) return null;
+  if (!cur) return await foreignNodeSource(runner, version);
   const req = await readNodeRequirement(runner, version);
-  return cur.v[0] === req.major ? null : otherMajor(cur.text, version, req);
+  if (cur.v[0] !== req.major) return otherMajor(cur.text, version, req);
+  return satisfies(cur.v, req.range) ? null : await foreignNodeSource(runner, version);
 }
 
 function nodeStep(ctx: InstallContext, apt: AptOptions): Step {
@@ -453,6 +477,11 @@ function nodeStep(ctx: InstallContext, apt: AptOptions): Step {
       if (e instanceof NotFoundError) return false;
       throw e;
     }
+  }
+
+  async function refuseForeignSource(): Promise<void> {
+    const foreign = await foreignNodeSource(runner, version);
+    if (foreign) throw new Error(foreign);
   }
 
   async function installRepository(major: number): Promise<void> {
@@ -492,9 +521,13 @@ function nodeStep(ctx: InstallContext, apt: AptOptions): Step {
       const req = await need();
       const { range, major } = req;
       const cur = await installedNode(runner);
-      if (!cur) return { state: "needed", reason: `install Node.js ${major} (n8n needs ${range})` };
+      if (!cur) {
+        await refuseForeignSource();
+        return { state: "needed", reason: `install Node.js ${major} (n8n needs ${range})` };
+      }
       if (cur.v[0] !== major) throw new Error(otherMajor(cur.text, version, req));
       if (!satisfies(cur.v, range)) {
+        await refuseForeignSource();
         return { state: "needed", reason: `Node.js ${cur.text} does not satisfy ${range}` };
       }
       if (await stalePin()) {
@@ -515,6 +548,7 @@ function nodeStep(ctx: InstallContext, apt: AptOptions): Step {
         }
         return;
       }
+      await refuseForeignSource();
       // apt needs the CA bundle to reach the NodeSource repository over HTTPS.
       if (!(await packageInstalled(runner, "ca-certificates"))) {
         await aptInstall(runner, ["ca-certificates"], apt);

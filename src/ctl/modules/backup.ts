@@ -25,7 +25,7 @@ export const BACKUP_SERVICE = "n8nctl-backup.service";
  */
 export const BACKUP_NAME = /^\d{8}T\d{6}Z_(\d+\.\d+\.\d+|unknown)$/;
 
-/** The data files of a backup, besides manifest.json. */
+/** The data files of a backup, besides manifest.json; see `backupFiles`. */
 export const BACKUP_FILES = [
   "db.dump",
   "etc-n8n.tar.gz",
@@ -34,6 +34,11 @@ export const BACKUP_FILES = [
 ] as const;
 export type BackupFile = (typeof BACKUP_FILES)[number];
 export const MANIFEST = "manifest.json";
+
+/** The data files a backup of this config holds: qdrant.snapshot only with a `qdrant` block. */
+export function backupFiles(cfg: Config): BackupFile[] {
+  return BACKUP_FILES.filter((f) => f !== "qdrant.snapshot" || cfg.qdrant !== undefined);
+}
 
 /** What a backup holds. Written first as incomplete, rewritten as complete at the very end. */
 export interface Manifest {
@@ -260,20 +265,8 @@ export function backupTimerInstallSteps(ctx: InstallContext): Step[] {
         return DONE;
       },
       async apply() {
-        if (!UNIT_SAFE_PATH.test(ctx.configPath)) {
-          throw new Error(
-            `the config path ${JSON.stringify(ctx.configPath)} cannot be named in a systemd ` +
-              `unit; use an absolute path of letters, digits, . _ - /`,
-          );
-        }
-        const cal = await runner.run("systemd-analyze", ["calendar", cfg.backup.schedule]);
-        if (cal.code !== 0 || cal.timedOut) {
-          throw new Error(
-            `backup.schedule is not a valid systemd OnCalendar value: ${
-              lastLines(cal.stderr) || `systemd-analyze exited ${cal.code}`
-            }`,
-          );
-        }
+        const problem = await backupUnitsProblem(ctx);
+        if (problem) throw new Error(problem);
         let timerChanged = false;
         for (const [name, content] of units()) {
           const changed = await writeUnit(runner, name, content);
@@ -315,6 +308,19 @@ export function backupTimerInstallSteps(ctx: InstallContext): Step[] {
       },
     },
   ];
+}
+
+/** Why the units of the backup timer cannot be written, or null. adopt asks before it starts. */
+export async function backupUnitsProblem(ctx: InstallContext): Promise<string | null> {
+  if (!UNIT_SAFE_PATH.test(ctx.configPath)) {
+    return `the config path ${JSON.stringify(ctx.configPath)} cannot be named in a systemd ` +
+      `unit; use an absolute path of letters, digits, . _ - /`;
+  }
+  const cal = await ctx.runner.run("systemd-analyze", ["calendar", ctx.cfg.backup.schedule]);
+  if (cal.code === 0 && !cal.timedOut) return null;
+  return `backup.schedule is not a valid systemd OnCalendar value: ${
+    lastLines(cal.stderr) || `systemd-analyze exited ${cal.code}`
+  }`;
 }
 
 /**

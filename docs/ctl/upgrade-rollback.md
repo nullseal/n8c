@@ -93,7 +93,7 @@ Then, in order, one `run   <step>` line each:
 
 1. `n8n: stop`.
 2. The backup, as `backup` makes it: `backup folder …`, `postgres: db.dump`, `n8n files: …`,
-   `qdrant: qdrant.snapshot`, `manifest: sizes, sha256, complete`. Its folder name carries the
+   `qdrant: qdrant.snapshot` (only with the `qdrant` block), `manifest: sizes, sha256, complete`. Its folder name carries the
    **old** version, for example `20261221T030000Z_2.49.9`, and its manifest says
    `n8nRunning: false`: with n8n stopped, the backup is one point in time.
 3. `state: upgrade 2.49.9 -> 2.50.16, backup <name>`: the state file records the rollback point.
@@ -128,6 +128,10 @@ Update them in n8n's settings if the new version needs it.
 and qdrant stored after the backup was taken is lost: executions, edited workflows, new
 credentials, qdrant points. It says so before it starts:
 `NOTE <name> was taken at <time>: what n8n and qdrant stored after that is lost`.
+
+Without the `qdrant` block in the config, or with a backup that holds no qdrant snapshot, qdrant is
+left as it is. The line then reads `what n8n stored after that is lost`, and a second `NOTE` says
+why, as for `restore` ([backup-restore.md](backup-restore.md), section 4).
 
 Without a name it takes the backup of the last upgrade:
 

@@ -22,6 +22,7 @@ import {
   reportRestoreFailure,
   restoreDataActions,
   restorePreflight,
+  restoresQdrant,
   restoreStamp,
   startN8nAction,
   stopAndHoldN8nAction,
@@ -142,7 +143,8 @@ export async function rollbackPreflight(
   const v = manifest.n8nVersion;
   const problems = [...restore.problems];
   const notes = [
-    `${name} was taken at ${manifest.createdAt}: what n8n and qdrant stored after that is lost`,
+    `${name} was taken at ${manifest.createdAt}: what ` +
+    `${restoresQdrant(cfg, manifest) ? "n8n and qdrant" : "n8n"} stored after that is lost`,
     ...restore.notes,
   ];
 
@@ -230,7 +232,13 @@ export async function runRollback(
   }
   changes.push(...restoreDataActions(ctx, folder, manifest, ts, { dbOnly: false }));
   const actions: Action[] = [
-    stopAndHoldN8nAction(ctx, { command: "rollback", backup: name, ts, dbOnly: false }, changes),
+    stopAndHoldN8nAction(ctx, {
+      command: "rollback",
+      backup: name,
+      ts,
+      dbOnly: false,
+      qdrant: restoresQdrant(cfg, manifest),
+    }, changes),
     ...changes,
     startN8nAction(ctx, opts.n8nReadyTimeoutMs ?? LONG_READY_TIMEOUT_MS),
   ];

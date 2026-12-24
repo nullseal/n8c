@@ -24,6 +24,47 @@ test("record writes a root-only state file and has() sees it", async () => {
   assertEquals((await r.stat("/var/lib/n8nctl"))?.mode, 0o700);
 });
 
+test("an adoption is recorded, and goes with n8n and postgres when it is undone", async () => {
+  const a = {
+    startedAt: "2026-12-13T03:00:00.000Z",
+    unit: "n8n-hand.service",
+    enabled: true,
+    files: [{ path: "/etc/systemd/system/n8n-hand.service", kept: "/b/unit", mode: 0o644, owner: "root:root" }],
+    version: "2.49.9",
+    packageDir: "/usr/lib/node_modules/n8n",
+    port: 5678,
+    userFolder: "/home/node",
+    inPlace: false,
+    oldHome: null,
+    folders: [],
+    envFiles: [],
+    rights: [],
+    oldOwner: null,
+    packages: [],
+    copy: "/b",
+    checked: {},
+    stage: "switch" as const,
+    filesCopied: true,
+    undoing: false,
+  };
+  const r = new FakeRunner();
+  const s = openState(r);
+  assertEquals([await s.adoption(), await s.adoptionUndoneAt()], [null, null]);
+  await s.record("n8n", T1);
+  await s.record("node", T1);
+  await s.finishAdoption(a);
+  assertEquals(await s.adoption(), a);
+  await s.undoAdoption(T2);
+  assertEquals([await s.adoption(), await s.adoptionUndoneAt()], [null, T2.toISOString()]);
+  assertEquals([await s.has("n8n"), await s.has("node")], [false, true]);
+  await s.finishAdoption(a);
+  assertEquals(await s.adoptionUndoneAt(), null);
+  for (const broken of [{ ...a, stage: "x" }, { ...a, files: [{}] }, { ...a, oldHome: 1 }, { ...a, envFiles: null }, { ...a, rights: 1 }, { ...a, packages: undefined }, { ...a, oldOwner: 1 }, [], null]) {
+    r.files.set(STATE_PATH, JSON.stringify({ components: {}, adoption: broken }));
+    await assertRejects(() => s.adoption(), Error, "has an unreadable adoption");
+  }
+});
+
 test("record keeps the first time and the other components", async () => {
   const r = new FakeRunner();
   const s = openState(r, "/tmp/state.json");

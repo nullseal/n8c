@@ -1,6 +1,6 @@
 import { aptInstall, type AptOptions } from "../core/apt.ts";
 import { type CheckItem, item } from "../core/check.ts";
-import type { Config } from "../core/config.ts";
+import { type Config, type QdrantConfig, qdrantOf } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
 import { runChecked } from "../core/exec.ts";
 import type { FileOptions, Runner } from "../core/runner.ts";
@@ -34,7 +34,7 @@ export interface WebUiOptions {
   apt?: AptOptions;
 }
 
-type WebUi = NonNullable<Config["qdrant"]["webUi"]>;
+type WebUi = NonNullable<QdrantConfig["webUi"]>;
 
 const done: CheckResult = { state: "done" };
 const needed = (reason: string): CheckResult => ({ state: "needed", reason });
@@ -233,7 +233,7 @@ export function webUiSteps(
 ): { files: Step; served: Step } {
   const { runner } = ctx;
   const dir = qdrantWebUiDir(w.version);
-  const url = `http://127.0.0.1:${ctx.cfg.qdrant.httpPort}/dashboard/`;
+  const url = `http://127.0.0.1:${qdrantOf(ctx.cfg).httpPort}/dashboard/`;
 
   const files: Step = {
     name: `qdrant web ui ${w.version}`,
@@ -284,9 +284,10 @@ export function webUiSteps(
 
 /** The status line of the web ui; only with the `qdrant.webUi` block. */
 export async function webUiChecks(runner: Runner, cfg: Config): Promise<CheckItem[]> {
-  const w = cfg.qdrant.webUi;
+  const qdrant = qdrantOf(cfg);
+  const w = qdrant.webUi;
   if (!w) return [];
-  const res = await runner.fetch(`http://127.0.0.1:${cfg.qdrant.httpPort}/dashboard/`, {
+  const res = await runner.fetch(`http://127.0.0.1:${qdrant.httpPort}/dashboard/`, {
     timeoutMs: 5000,
   });
   return [

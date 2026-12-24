@@ -23,6 +23,7 @@ import {
   UpgradeHost,
   upToStatus,
   yamlAt,
+  YAML_NO_QDRANT,
 } from "./helpers/upgrade-host.ts";
 
 const NAME = `20261212T023000Z_${FROM}`;
@@ -445,4 +446,48 @@ test("a rollback killed while npm runs is known, with the version and the config
     "  systemctl start n8n",
     "then run the rollback again, if you still want it",
   ]);
+});
+
+test("rollback without the qdrant block leaves qdrant as it is and says so", async () => {
+  const r = await new UpgradeHost(TO, yamlAt(TO, YAML_NO_QDRANT)).withVerifier();
+  r.files.set(`${F}/manifest.json`, manifestOf(FROM));
+  for (const f of FILES) r.files.set(`${F}/${f}`, f);
+  r.setLastUpgrade(RECORD);
+  const res = await rollback(r);
+  assert(res.lines.includes(`rollback complete: n8n ${FROM} from ${NAME}`), res.lines.join("\n"));
+  assertEquals(res.lines.slice(0, 4), [
+    `rollback to n8n ${FROM} from ${NAME}`,
+    `NOTE ${NAME} was taken at 2026-12-12T02:30:00Z: what n8n stored after that is lost`,
+    `NOTE ${NAME} holds a qdrant snapshot, but the config has no qdrant block; qdrant is left as it is`,
+    "preflight passed",
+  ]);
+  assert(!upToStatus(res.lines).some((l) => /^(run|kept) .*qdrant/.test(l)));
+  assert(!r.calls.some((c) => /qdrant(?!\.snapshot)|systemd-run/.test(c.line)));
+  assert(!r.fetchLog.some((f) => f.url.includes(":6333")));
+  assertEquals(r.installed(), FROM);
+  // The status report too.
+  assert(!res.lines.slice(res.lines.indexOf("status:")).some((l) => l.includes("qdrant")));
+});
+
+test("rollback to a backup without a qdrant snapshot leaves qdrant as it is and says so", async () => {
+  const r = await upgraded();
+  const three = FILES.filter((f) => f !== "qdrant.snapshot");
+  r.files.delete(`${F}/qdrant.snapshot`);
+  r.files.set(
+    `${F}/manifest.json`,
+    manifestOf(FROM, {
+      qdrantVersion: "none",
+      qdrantCollections: [],
+      files: Object.fromEntries(three.map((f) => [f, { size: f.length, sha256: "a".repeat(64) }])),
+    }),
+  );
+  const res = await rollback(r, { dryRun: true });
+  assertEquals(res.code, 0, res.lines.join("\n"));
+  assertEquals(res.lines.slice(0, 4), [
+    `rollback to n8n ${FROM} from ${NAME}`,
+    `NOTE ${NAME} was taken at 2026-12-12T02:30:00Z: what n8n stored after that is lost`,
+    `NOTE ${NAME} holds no qdrant snapshot; qdrant is left as it is`,
+    "preflight passed",
+  ]);
+  assert(!res.lines.some((l) => l.startsWith("would qdrant")), res.lines.join("\n"));
 });

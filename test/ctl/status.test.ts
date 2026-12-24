@@ -4,7 +4,13 @@ import { collectStatus, runStatus } from "../../src/ctl/commands/status.ts";
 import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
 import { UNFINISHED_PATH } from "../../src/ctl/core/unfinished.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
-import { exampleConfig, healthyRunner, healthyRunnerNoNginx, noNginxConfig } from "./helpers/helpers.ts";
+import {
+  exampleConfig,
+  healthyRunner,
+  healthyRunnerNoNginx,
+  noNginxConfig,
+  noQdrantConfig,
+} from "./helpers/helpers.ts";
 
 const cfg = exampleConfig();
 const NOW = new Date("2026-12-13T03:00:00Z");
@@ -265,7 +271,7 @@ test("with qdrant.webUi, status has one more check, qdrant web ui: 25 and 21 che
       [healthyRunnerNoNginx(), noNginxConfig(), 21],
     ] as const
   ) {
-    config.qdrant.webUi = webUi;
+    config.qdrant!.webUi = webUi;
     runner.responses.set("http://127.0.0.1:6333/dashboard/", { status: 200, body: "<html>" });
     const lines: string[] = [];
     const code = await runStatus(runner, config, { json: true, now: NOW }, (l) => lines.push(l));
@@ -353,4 +359,26 @@ test("status fails on an unfinished restore, and says nothing of one without roo
   const exists = plain.exists.bind(plain);
   plain.exists = (p) => p === UNFINISHED_PATH ? Promise.reject(new PermissionDeniedError("denied")) : exists(p);
   assertEquals((await run(plain)).code, 0);
+});
+
+test("without qdrant: no qdrant check and no check of its ports, whatever runs there", async () => {
+  const r = healthyRunner();
+  // A qdrant of someone else's: down, and open to the network. None of it is status's business.
+  r.responses.delete("http://127.0.0.1:6333/readyz");
+  r.on("ss -Htln", {
+    stdout: [
+      "LISTEN 0 511 127.0.0.1:5678 0.0.0.0:*",
+      "LISTEN 0 128 0.0.0.0:6333 0.0.0.0:*",
+      "LISTEN 0 244 127.0.0.1:5432 0.0.0.0:*",
+      "LISTEN 0 511 0.0.0.0:80 0.0.0.0:*",
+      "LISTEN 0 511 0.0.0.0:443 0.0.0.0:*",
+    ].join("\n"),
+  });
+  const lines: string[] = [];
+  const now = new Date("2026-12-13T03:00:00Z");
+  const code = await runStatus(r, noQdrantConfig(), { json: false, now }, (l) => lines.push(l));
+  assertEquals(code, 0, lines.join("\n"));
+  assert(!lines.some((l) => /qdrant|6333|6334/.test(l)), lines.join("\n"));
+  assert(!r.calls.some((c) => c.line.includes("qdrant")));
+  assert(!r.fetchLog.some((f) => f.url.includes(":6333")));
 });

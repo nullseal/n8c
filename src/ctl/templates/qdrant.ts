@@ -1,4 +1,4 @@
-import type { Config } from "../core/config.ts";
+import type { QdrantConfig } from "../core/config.ts";
 /** Paths of the qdrant install; the templates and the install steps share them. */
 export const QDRANT_BIN = "/usr/local/bin/qdrant";
 export const QDRANT_CONFIG_DIR = "/etc/qdrant";
@@ -24,7 +24,7 @@ export function qdrantWebUiDir(version: string): string {
  * QDRANT__SERVICE__API_KEY from the env file (see `qdrantEnv`). With `webUi`, qdrant serves
  * that version's folder at /dashboard; without it the text is exactly the one of 0.2.1.
  */
-export function qdrantConfig(v: Pick<Config["qdrant"], "httpPort" | "grpcPort" | "webUi">): string {
+export function qdrantConfig(v: Pick<QdrantConfig, "httpPort" | "grpcPort" | "webUi">): string {
   const webUi = v.webUi
     ? `  # The qdrant Web UI (qdrant-web-ui ${v.webUi.version}), served at /dashboard; installed by n8nctl.
   enable_static_content: true

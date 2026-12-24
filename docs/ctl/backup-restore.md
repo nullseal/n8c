@@ -14,7 +14,7 @@ it is root:root 600.
 | `db.dump` | The n8n database (`pg_dump -Fc` as the n8n role), read back with `pg_restore -l` |
 | `etc-n8n.tar.gz` | `/etc/n8n`: **the encryption key and the database password** |
 | `var-lib-n8n.tar.gz` | `/var/lib/n8n`: n8n's own files, community nodes, binary data |
-| `qdrant.snapshot` | Every qdrant collection and alias: a full snapshot through the qdrant API, checked against qdrant's sha256 |
+| `qdrant.snapshot` | Only with the `qdrant` block in the config. Every qdrant collection and alias: a full snapshot through the qdrant API, checked against qdrant's sha256 |
 | `manifest.json` | Versions, size and sha256 of each file, `complete` or `incomplete` |
 
 The two archives hold the folders' contents, also when a folder is a symbolic link to another disk.
@@ -29,6 +29,8 @@ on the server's own disk: a lost disk loses them too. Copying them off the host 
 How a backup runs:
 
 - n8n, Postgres and qdrant keep running. Nothing is stopped or restarted.
+- Without the `qdrant` block, a backup does not look at qdrant, holds no `qdrant.snapshot` and is
+  complete without it. Its manifest says `"qdrantVersion": "none"`.
 - It checks free disk first: the size of the database, of `/etc/n8n`, `/var/lib/n8n` and qdrant's
   storage, plus 256 MB. When there is not enough, it stops before writing anything and says how
   much it needs. It never deletes an old backup to make room.
@@ -137,7 +139,8 @@ What it does, in order:
    starts n8n and says `nothing was changed; n8n was started again`.
 3. Renames `/etc/n8n` and `/var/lib/n8n` to `<path>.pre-restore-<time>` and unpacks the archives.
 4. Stops qdrant, renames `/var/lib/qdrant/storage` to `storage.pre-restore-<time>`, loads the
-   snapshot into an empty storage, and starts qdrant.
+   snapshot into an empty storage, and starts qdrant. This step needs both the `qdrant` block in
+   the config and a snapshot in the backup (below).
 5. Sets the n8n database role's password to the one in the restored `/etc/n8n/n8n.env`.
 6. Lets n8n start again, starts it and waits until it is ready (up to 15 minutes: an older backup
    means migrations). Then it prints `restore complete from <name>`, the `kept` lines below and the
@@ -147,9 +150,15 @@ What it does, in order:
 So the encryption key stays too: with a backup from a server that had another key (section 5), n8n
 cannot decrypt the credentials in the restored database. Restore such a backup without `--db-only`.
 
+A backup and the config can disagree about qdrant. `restore` then puts back everything else, leaves
+qdrant as it is, says so in one line and exits as it does otherwise:
+
+- `NOTE <name> holds a qdrant snapshot, but the config has no qdrant block; qdrant is left as it is`
+- `NOTE <name> holds no qdrant snapshot; qdrant is left as it is`
+
 It refuses, before it changes anything, a backup that is incomplete, has a file whose size or
 sha256 differs from the manifest, holds another database than `postgres.database`, or was made by a
-newer n8n (or, without `--db-only`, a newer qdrant) than the installed one. It also refuses when a
+newer n8n (or, when it restores qdrant, a newer qdrant) than the installed one. It also refuses when a
 file is missing, `/etc/n8n/n8n.env` holds no database password, Postgres is down, the live database is
 missing (section 8), or there is not enough free disk. A backup of an older n8n is allowed,
 with a `NOTE`: n8n migrates the database when it starts.

@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { stringify } from "yaml";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "./helpers/assert.ts";
 import { N8N_ENV_PATH } from "../../src/ctl/core/db-password.ts";
 import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
@@ -947,4 +948,102 @@ test("the checks of a dry run ask npm for its prefix without npm writing a log f
   await step.check();
   const prefix = r.calls.filter((c) => c.line === "npm prefix -g");
   assertEquals(prefix.map((c) => c.opts.env?.npm_config_logs_max), ["0"]);
+});
+
+const EXTRA_SECRET = 'MARKER-redis "pw" $x';
+const EXTRA_HEADING = "# Extra settings: n8n.env of the config and n8nEnv of " +
+  OPERATOR_SECRETS_PATH + ".";
+
+const withSecrets = (h: Host, n8nEnv: Record<string, string>) =>
+  h.files.set(OPERATOR_SECRETS_PATH, stringify({ smtpPassword: SMTP_PW, n8nEnv }));
+
+test("env template: extra settings of config and secrets come last, sorted, all quoted", () => {
+  const probe = { dbPassword: "d", encryptionKey: "k", smtpPassword: "s" };
+  const plain = n8nEnv(exampleConfig(), probe);
+  // Nothing extra: the file as before.
+  const none = exampleConfig();
+  none.n8n.env = {};
+  assertEquals(n8nEnv(none, { ...probe, extra: {} }), plain);
+
+  const cfg = exampleConfig();
+  cfg.n8n.env = { TZ: "UTC", GENERIC_TIMEZONE: 'a "b" \\ `c` $d' };
+  assertEquals(
+    n8nEnv(cfg, probe),
+    `${plain}\n${EXTRA_HEADING}\nGENERIC_TIMEZONE="a \\"b\\" \\\\ \\\`c\\\` \\$d"\nTZ="UTC"\n`,
+  );
+  assertEquals(
+    n8nEnv(exampleConfig(), { ...probe, extra: { B_KEY: "x" } }),
+    `${plain}\n${EXTRA_HEADING}\nB_KEY="x"\n`,
+  );
+  assertEquals(
+    n8nEnv(cfg, { ...probe, extra: { N8N_A_KEY: "x" } }),
+    `${plain}\n${EXTRA_HEADING}\nGENERIC_TIMEZONE="a \\"b\\" \\\\ \\\`c\\\` \\$d"\n` +
+      `N8N_A_KEY="x"\nTZ="UTC"\n`,
+  );
+});
+
+test("env step: a changed extra setting alone rewrites the file and owes the restart", async () => {
+  const h = await Host.installed();
+  const ctx = ctxFor(h);
+  const content = h.files.get(N8N_ENV_PATH)!;
+  ctx.cfg.n8n.env = { GENERIC_TIMEZONE: "Europe/Berlin" };
+  await n8nInstallSteps(ctx, FAST)[4].apply();
+  assertEquals(
+    h.files.get(N8N_ENV_PATH),
+    `${content}\n${EXTRA_HEADING}\nGENERIC_TIMEZONE="Europe/Berlin"\n`,
+  );
+  const steps = n8nInstallSteps(ctx, FAST);
+  assertEquals(await steps[6].check(), {
+    state: "needed",
+    reason: "restart n8n: its env file or unit changed",
+  });
+  await runSteps(steps, { dryRun: false, log: new MemoryLogger() });
+  assertEquals(h.calls.map((c) => c.line).filter((l) => MUTATING.test(l)), [
+    "systemctl restart n8n.service",
+  ]);
+
+  // A secret one changed alone does the same.
+  withSecrets(h, { QUEUE_BULL_REDIS_PASSWORD: "one" });
+  h.calls = [];
+  await runSteps(n8nInstallSteps(ctx, FAST), { dryRun: false, log: new MemoryLogger() });
+  assertStringIncludes(h.files.get(N8N_ENV_PATH)!, '\nQUEUE_BULL_REDIS_PASSWORD="one"\n');
+  assertEquals(h.calls.map((c) => c.line).filter((l) => MUTATING.test(l)), [
+    "systemctl restart n8n.service",
+  ]);
+});
+
+test("env step: extra secrets reach the env file and no command, log or dry run", async () => {
+  const h = new Host();
+  withSecrets(h, { QUEUE_BULL_REDIS_PASSWORD: EXTRA_SECRET });
+  const sink: string[] = [];
+  const log = new MemoryLogger();
+  const ctx = { ...ctxFor(h, log), runner: new LoggingRunner(h, (l) => sink.push(l)) };
+  await runSteps(n8nInstallSteps(ctx, FAST), { dryRun: true, log });
+  await runSteps(n8nInstallSteps(ctx, FAST), { dryRun: false, log });
+  assertStringIncludes(
+    h.files.get(N8N_ENV_PATH)!,
+    `\nQUEUE_BULL_REDIS_PASSWORD=${envQuote(EXTRA_SECRET)}\n`,
+  );
+  withSecrets(h, { QUEUE_BULL_REDIS_PASSWORD: `${EXTRA_SECRET}2` });
+  await runSteps(n8nInstallSteps(ctx, FAST), { dryRun: true, log });
+  ctx.cfg.n8n.env = { QUEUE_BULL_REDIS_PASSWORD: "x" };
+  await runSteps(n8nInstallSteps(ctx, FAST), { dryRun: true, log });
+  const reasons = (await n8nInstallSteps(ctx, FAST)[4].check()) as { reason: string };
+  await assertRejects(() => n8nInstallSteps(ctx, FAST)[4].apply(), Error, "set in both");
+  const text = [...h.calls.map((c) => c.line), ...sink, ...log.lines, reasons.reason].join("\n");
+  assert(!text.includes("MARKER"), "a secret leaked");
+});
+
+test("env step: a name in both n8n.env and n8nEnv is refused", async () => {
+  const h = await Host.installed();
+  withSecrets(h, { GENERIC_TIMEZONE: "UTC" });
+  const ctx = ctxFor(h);
+  ctx.cfg.n8n.env = { GENERIC_TIMEZONE: "UTC" };
+  const step = n8nInstallSteps(ctx, FAST)[4];
+  const why = `set in both n8n.env of the config and n8nEnv of ${OPERATOR_SECRETS_PATH}: ` +
+    "GENERIC_TIMEZONE; keep each in one of the two";
+  const before = h.files.get(N8N_ENV_PATH);
+  assertEquals(await step.check(), { state: "needed", reason: `write ${N8N_ENV_PATH} (${why})` });
+  await assertRejects(() => step.apply(), Error, why);
+  assertEquals(h.files.get(N8N_ENV_PATH), before);
 });

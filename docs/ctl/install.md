@@ -30,15 +30,16 @@ There are two setups. Pick one.
   - the Ubuntu package mirrors that `apt` already uses;
   - `deb.nodesource.com` (Node.js);
   - `registry.npmjs.org` (n8n and its dependencies);
-  - `github.com` (the qdrant release, and the qdrant Web UI release with the `qdrant.webUi`
-    block). GitHub redirects downloads to its own file hosts, so the firewall must allow those
+  - `github.com` (only with the `qdrant` block: the qdrant release, and the qdrant Web UI release
+    with the `qdrant.webUi` block). GitHub redirects downloads to its own file hosts, so the firewall must allow those
     too.
 - Free disk: about 6 GB, plus the swap file (`system.swapSize`). n8n alone is about 3 GB installed,
   and npm needs about 1.5 GB more in `/var/tmp` while it installs. `install` does not check free
   space.
 - Nothing installed yet: no Postgres, no Node.js of another major, no qdrant or n8n, and nothing
   listening on ports 5432, 5678, 6333 or 6334. Setup B also needs no nginx and nothing on ports 80
-  and 443; setup A does not look at nginx or those ports. If anything is in the way, `install`
+  and 443; setup A does not look at nginx or those ports. Without the `qdrant` block, `install`
+  does not look at a qdrant or ports 6333 and 6334 either. If anything is in the way, `install`
   refuses and changes nothing.
 
 No Node.js is needed on the server: the server binary carries its own runtime.
@@ -149,6 +150,11 @@ is x86_64's (`qdrant-x86_64-unknown-linux-musl.tar.gz` for 1.18.1). On aarch64 u
 (`qdrant-aarch64-unknown-linux-musl.tar.gz`). If you change `qdrant.version`, change the digest
 too, or install stops at the qdrant step. Unknown keys anywhere in the file are refused.
 
+The `qdrant` block is optional. n8n does not need it: leave the whole block out when this server
+should not get a qdrant from `n8c ctl`, or runs one of its own for other uses. Then `install`
+neither installs nor checks a qdrant, `status` has no qdrant lines, and backups hold no qdrant
+snapshot.
+
 The swap size and the memory caps are suggestions, a reasonable start for 6 GB RAM shared with
 Postgres and qdrant. Keep `memoryHigh` below `memoryMax`.
 
@@ -161,8 +167,10 @@ Postgres and qdrant. Keep `memoryHigh` below `memoryMax`.
 | `n8n.memoryHigh` | systemd `MemoryHigh` for n8n | Non-zero number plus `K`, `M` or `G`: `2G` | `0`, `2g`, `2GB` |
 | `n8n.memoryMax` | systemd `MemoryMax` for n8n | Same format: `2500M` | Same |
 | `n8n.smtp` | Optional mail settings (below) | Block | Unknown keys |
+| `n8n.env` | Optional: more settings of n8n (below) | `NAME: 'value'` lines | Numbers and booleans without quotes, names `install` writes itself, secret-looking names |
 | `postgres.database` | Database name for n8n | `[a-z_][a-z0-9_]*` | `postgres`, `template0`, `template1`, `pg_*`, `all`, `replication`, `sameuser`, `samerole`, `samegroup` |
 | `postgres.user` | Role name for n8n | Same | Same |
+| `qdrant` | Optional block: a qdrant that `n8c ctl` installs and backs up | Block | Unknown keys |
 | `qdrant.version` | Exact qdrant version | `X.Y.Z` | |
 | `qdrant.sha256` | sha256 of the release tarball for this CPU | 64 lowercase hex characters | Capitals, wrong length |
 | `qdrant.httpPort` | qdrant HTTP port (127.0.0.1) | 1 to 65535. Default 6333 | |
@@ -190,6 +198,44 @@ Notes:
   does not remove or change that nginx. It prints `note: n8c installed nginx on this host earlier,
   but the config has no nginx block; ...`, and `status` stops checking nginx. Stop or remove it
   yourself if you no longer want it.
+- The same holds for qdrant: if `n8c ctl` installed it earlier and you remove the `qdrant` block
+  later, `install` does not remove or change qdrant, its data or its unit. It prints `note: n8c
+  installed qdrant on this host earlier, but the config has no qdrant block; ...`, and `status` and
+  `backup` no longer cover it. Backups made before still hold their snapshot.
+
+### Extra settings of n8n
+
+`install` writes the whole of `/etc/n8n/n8n.env`, so a line added there by hand is lost. Put any
+other setting of n8n under `n8n:` in the config:
+
+```yaml
+  env:
+    GENERIC_TIMEZONE: 'Europe/Berlin'
+    EXECUTIONS_DATA_PRUNE: 'true'
+```
+
+A setting whose value is a secret goes into `/etc/n8nctl/secrets.yaml` instead (create it as under
+"Optional SMTP" below):
+
+```yaml
+n8nEnv:
+  QUEUE_BULL_REDIS_PASSWORD: '<the password>'
+```
+
+- A name is letters, digits and `_`, not starting with a digit.
+- A value is a string. Put a number or `true` in quotes, or YAML changes how it is written.
+- A name that `install` writes itself is refused, for example `N8N_PORT` (set `n8n.port`), and so is
+  its `_FILE` form.
+- The config refuses a name that looks like a secret: one of its parts between `_` is `PASS`,
+  `PASSPHRASE`, `PWD`, `KEY` or `CREDENTIALS`, or ends in `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN` or
+  `APIKEY` (so also `PGPASSWORD`), in any case. The check reads names only: a password inside a
+  value, such as a proxy address with one, belongs in `n8nEnv` too.
+- A name in both files is refused.
+- n8n gets the value as written, line breaks included. A NUL character and code points that are not
+  characters are refused.
+
+The settings follow `install`'s own lines in the env file, sorted by name. A change rewrites the
+file and restarts n8n.
 
 ### Optional SMTP
 
@@ -220,7 +266,7 @@ sudo install -m 600 -o root -g root /dev/null /etc/n8nctl/secrets.yaml
 sudoedit /etc/n8nctl/secrets.yaml
 ```
 
-Content: one line, the only key allowed.
+Content: one line. The only other key allowed is `n8nEnv` (above).
 
 ```yaml
 smtpPassword: '<the SMTP password>'
@@ -228,7 +274,7 @@ smtpPassword: '<the SMTP password>'
 
 Keep the quotes. Inside single quotes, write a single quote as two (`''`). The password must not
 start or end with a space and must not itself be wrapped in quotes, because n8n would strip them.
-`install` refuses such a password, an empty one, and any other key.
+`install` refuses such a password, an empty one, and any key but `smtpPassword` and `n8nEnv`.
 
 ## 4. Setup A: nginx on another host
 
@@ -372,7 +418,7 @@ sudo n8c ctl install --dry-run
 It prints `preflight passed`, then `would <step>: <reason>` for each step (`skip  <step>` when it
 is done), and ends with `dry run: <N> steps would run, <M> already done`. On a fresh server: setup
 A `29 steps would run, 0 already done`, setup B `32 steps would run, 1 already done`. One step less
-with `swapSize: 0`; two more with the `qdrant.webUi` block. With `listenAddress: 0.0.0.0` a line
+with `swapSize: 0`; two more with the `qdrant.webUi` block; nine less without the `qdrant` block. With `listenAddress: 0.0.0.0` a line
 `WARN n8n listens on all interfaces (n8n.listenAddress is 0.0.0.0): ...` follows
 `preflight passed`. A preflight problem prints `ERROR preflight: ...` and exits 1 (section 8).
 
@@ -417,10 +463,12 @@ passes.
   The n8n port line reads `OK   port 5678 (n8n) ... listening on <private IP>`.
 - Setup B has those lines, and `OK   port 5678 (n8n) ... listening on 127.0.0.1`.
 - With the `qdrant.webUi` block there is one line more: `qdrant web ui`.
+- Without the `qdrant` block there are no `qdrant` lines and no lines for ports 6333 and 6334.
 
 n8n must listen on exactly `n8n.listenAddress`. If it listens anywhere else too, the port line
 fails as `FAIL port 5678 (n8n) ... open on <address>, config says <listenAddress>`. qdrant and
-Postgres must listen on 127.0.0.1 only, in both setups.
+Postgres must listen on 127.0.0.1 only, in both setups. Without the `qdrant` block, `status` does
+not look at qdrant.
 
 ## 6. Re-runs
 
@@ -514,11 +562,13 @@ anything`. Exit 1, nothing changed. Fix every problem listed, then run again.
 | `install must run as root (use sudo)` | Not root. Preflight stops there |
 | `nginx.certificate not found: <path>` / `nginx.certificateKey not found: <path>` | Setup B: the file is missing or not a regular file |
 | `<path> must be owned by root with mode 600 ...` | `secrets.yaml` has another owner or mode; the message gives the `chown` and `chmod` |
-| `n8n.smtp is set but <path> has no smtpPassword ...`, or `/etc/n8nctl/secrets.yaml: ...` (not valid YAML, unknown key, `smtpPassword ...`) | The secrets file is missing or wrong (section 3) |
+| `set in both n8n.env of the config and n8nEnv of <path>: <names>; ...` | Remove each name from one of the two files |
+| `n8n.smtp is set but <path> has no smtpPassword ...`, or `/etc/n8nctl/secrets.yaml: ...` (not valid YAML, unknown key, `smtpPassword ...`, `n8nEnv ...`) | The secrets file is missing or wrong (section 3) |
 | `port <N> (<component>) is in use, but n8c did not install <component>` | Something else listens on that port |
-| `<component> is already on this host (<where>), but n8c did not install it` | Postgres, qdrant, n8n or (setup B) nginx is there already. There is no flag to take it over |
+| `<component> is already on this host (<where>), but n8c did not install it` | Postgres, qdrant, n8n or (setup B) nginx is there already. `install` has no flag to take it over; for n8n and its Postgres, see [adopt.md](adopt.md) |
 | `n8n <version> is installed but the config says ...` (or qdrant) | Another version is installed. `install` never changes it |
 | `Node.js <version> is installed, but n8n <version> needs Node.js <N> ...` | A Node.js of another major. `install` does not replace an existing Node.js |
+| `<file> already has apt get Node.js from deb.nodesource.com ...` | Node.js is missing or too old, and a second NodeSource source would break `apt-get update`. Install or update `nodejs` from the source that is there, or remove that file |
 | `n8n <version> is not in the npm registry` | With a Node.js installed, preflight asks the registry which Node.js the n8n version needs |
 | `/etc/nginx/sites-enabled/n8n exists and is not n8c's link ...` | Setup B: a foreign nginx site |
 | `<dir> exists, is ... and was not created by n8c ...` | The backup folder exists with another owner or mode |

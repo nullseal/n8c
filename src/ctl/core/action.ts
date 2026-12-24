@@ -20,6 +20,11 @@ export interface Action {
    * `undo` then belongs to the report, although the action did not finish.
    */
   leftChanged?: boolean;
+  /**
+   * From this action on no signal stops the run: between it and the end the host is without the thing
+   * the run replaces, so only the end or a failure is a good place to stop.
+   */
+  holds?: boolean;
 }
 
 /**
@@ -57,6 +62,8 @@ export interface ActionWatch {
   starting(name: string): void;
   /** The name of the signal that asked the run to stop, or null. */
   stopRequested(): string | null;
+  /** Called when an action that `holds` begins: a signal no longer stops the run. */
+  hold?(): void;
 }
 
 /**
@@ -70,16 +77,21 @@ export async function runActions(
   opts: { dryRun: boolean; log: Logger; watch?: ActionWatch },
 ): Promise<void> {
   const done: Action[] = [];
+  let held = false;
   for (const a of actions) {
     if (opts.dryRun) {
       opts.log.info(`would ${a.name}`);
       continue;
     }
-    const signal = opts.watch?.stopRequested() ?? null;
+    const signal = held ? null : opts.watch?.stopRequested() ?? null;
     if (signal !== null) {
       throw new ActionError(a.name, `stopped by ${signal} before this action`, done);
     }
     opts.watch?.starting(a.name);
+    if (a.holds && !held) {
+      held = true;
+      opts.watch?.hold?.();
+    }
     opts.log.info(`run   ${a.name}`);
     try {
       await a.run();

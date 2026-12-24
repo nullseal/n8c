@@ -1,8 +1,9 @@
 import { parse } from "yaml";
 import type { FileOptions, Runner } from "./runner.ts";
 import { NotFoundError } from "./errors.ts";
+import { NOT_A_MAPPING, NOT_A_NAME, settingProblem } from "./extra-env.ts";
 
-/** Secrets the operator writes by hand (root 600). Only the SMTP password for now. */
+/** Secrets the operator writes by hand (root 600): the SMTP password and extra n8n settings. */
 export const OPERATOR_SECRETS_PATH = "/etc/n8nctl/secrets.yaml";
 
 /** A random secret as lowercase hex: `bytes` random bytes, so 2 * bytes characters. */
@@ -58,6 +59,42 @@ export async function secretInEnvFile(
 
 export interface OperatorSecrets {
   smtpPassword?: string;
+  /** Extra settings of n8n whose values are secrets. */
+  n8nEnv?: Record<string, string>;
+}
+
+const isMapping = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+function extraSecrets(path: string, raw: unknown): Record<string, string> {
+  if (!isMapping(raw)) throw new Error(`${path}: n8nEnv ${NOT_A_MAPPING}`);
+  Object.entries(raw).forEach(([name, value], i) => {
+    const problem = settingProblem(name, value);
+    if (!problem) return;
+    // What is not a name may be `NAME:value` without the space, so it is not shown.
+    throw new Error(
+      problem === NOT_A_NAME
+        ? `${path}: n8nEnv: entry ${i + 1} ${problem}`
+        : `${path}: n8nEnv.${name}: ${problem}`,
+    );
+  });
+  return raw as Record<string, string>;
+}
+
+/**
+ * The names under `n8nEnv`, also in a file with other faults; null when it cannot be read as
+ * YAML. discover asks, so that it writes no value of a name the operator holds secret.
+ */
+export async function secretSettingNames(
+  runner: Runner,
+  path: string = OPERATOR_SECRETS_PATH,
+): Promise<string[] | null> {
+  try {
+    const raw: unknown = parse(await runner.readFile(path), { logLevel: "error" });
+    return isMapping(raw) && isMapping(raw.n8nEnv) ? Object.keys(raw.n8nEnv) : [];
+  } catch (e) {
+    return e instanceof NotFoundError ? [] : null;
+  }
 }
 
 /**
@@ -89,6 +126,10 @@ export async function readOperatorSecrets(
   }
   const out: OperatorSecrets = {};
   for (const [key, value] of Object.entries(raw)) {
+    if (key === "n8nEnv") {
+      out.n8nEnv = extraSecrets(path, value);
+      continue;
+    }
     if (key !== "smtpPassword") throw new Error(`${path}: unknown key ${key}`);
     if (typeof value !== "string") {
       throw new Error(`${path}: smtpPassword must be a string; put it in quotes`);
@@ -105,4 +146,16 @@ export async function readOperatorSecrets(
     out.smtpPassword = value;
   }
   return out;
+}
+
+/** Why the two files cannot be used together: a setting that is in both; or null. */
+export function inBothFiles(
+  env: Record<string, string> | undefined,
+  secrets: OperatorSecrets,
+  path: string = OPERATOR_SECRETS_PATH,
+): string | null {
+  const both = Object.keys(secrets.n8nEnv ?? {}).filter((n) => Object.hasOwn(env ?? {}, n));
+  if (both.length === 0) return null;
+  return `set in both n8n.env of the config and n8nEnv of ${path}: ${both.join(", ")}; ` +
+    "keep each in one of the two";
 }

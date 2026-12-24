@@ -5,10 +5,12 @@
  * n8n or qdrant.
  *
  * Secrets: n8n's environment holds the database password, the encryption key and the SMTP
- * password. `readEnv` keeps only the KEPT keys and, for the SECRET keys, whether they are set;
- * the rest is dropped where it is parsed.
+ * password. `keep` takes only the KEPT keys and, for the SECRET keys, whether they are set.
+ * `extraSettings` takes the settings the env file template does not write, and keeps only the
+ * names of those that may be secrets; the rest is dropped where it is parsed.
  */
 import { FILL_IN, isIPAddress, valueProblem } from "../core/config.ts";
+import { looksSecret, nameProblem, valueCarryProblem } from "../core/extra-env.ts";
 import {
   type Listener,
   MEMORY_CAP_MIB,
@@ -24,6 +26,7 @@ import {
 } from "../core/host-probe.ts";
 import { type NginxConf, type NginxServer, parseNginxConf } from "../core/nginx-conf.ts";
 import type { FileRead, Runner, RunResult } from "../core/runner.ts";
+import { OPERATOR_SECRETS_PATH, secretSettingNames } from "../core/secrets.ts";
 import { EXACT_VERSION } from "../core/version.ts";
 import {
   QDRANT_DEFAULT_VERSION,
@@ -33,6 +36,7 @@ import {
 } from "../modules/qdrant.ts";
 import { activeSwapKb, parseProperties } from "../modules/system.ts";
 import { configTemplate } from "../templates/config.ts";
+import { templateSetting } from "../templates/n8n.ts";
 import { parseOsRelease, SUPPORTED } from "./install.ts";
 import { AlreadyExistsError } from "../core/errors.ts";
 
@@ -55,6 +59,8 @@ export interface Draft {
     smtp: { host: Field; port: Field; user: Field; sender: Field; ssl: Field } | null;
     /** Why there is no smtp block, when there is none. */
     smtpNote: string;
+    /** The `n8n.env` block: settings the env file template does not write, sorted by name. */
+    env: Record<string, Field>;
   };
   postgres: { database: Field; user: Field };
   qdrant: { version: Field; sha256: Field; httpPort: Field; grpcPort: Field };
@@ -97,7 +103,7 @@ const KEPT = [
 /** Secret keys: discover keeps only whether each is set, directly or as a `_FILE` variable. */
 const SECRET = ["N8N_ENCRYPTION_KEY", "DB_POSTGRESDB_PASSWORD", "N8N_SMTP_PASS"];
 
-interface Env {
+export interface Env {
   /** KEPT keys: the value and where it was read. */
   values: Map<string, { value: string; from: string }>;
   /** SECRET keys that are set. */
@@ -120,6 +126,118 @@ function keep(sources: [Map<string, string>, string][]): Env {
     }
   }
   return env;
+}
+
+/** Variables of a process that n8n reads; a process has many that are no settings of n8n. */
+export const N8N_PREFIX = new RegExp(
+  "^(N8N_|DB_|EXECUTIONS_|GENERIC_|WEBHOOK_|QUEUE_|NODE_FUNCTION_|NODES_|CREDENTIALS_|" +
+    "WORKFLOWS_|EXTERNAL_|CODE_|LANGCHAIN_|VUE_APP_)",
+);
+const N8N_EXACT = [
+  "TZ",
+  "NODE_OPTIONS",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+];
+
+/** Whether the value is an address that carries a user or password; a proxy may omit `://`. */
+export function hasUserInfo(name: string, value: string): boolean {
+  return /:\/\/[^/?#\s]*@/.test(value) || (/^https?_proxy$/i.test(name) && value.includes("@"));
+}
+
+interface Extras {
+  /** The settings to write, with where each was read. */
+  values: Map<string, { value: string; from: string }>;
+  /** Names only, of settings whose values may be secrets. */
+  secretNames: string[];
+  addressNames: string[];
+  /** Settings the config would refuse, with why. */
+  refused: [string, string][];
+}
+
+const noExtras = (): Extras => ({
+  values: new Map(),
+  secretNames: [],
+  addressNames: [],
+  refused: [],
+});
+
+/**
+ * n8n's settings that the env file template does not write: every name of its `.env`, and of
+ * its environment those that n8n reads. The environment wins, as it does for n8n.
+ */
+function extraSettings(
+  environ: [Map<string, string>, string],
+  dotenv: [Map<string, string>, string],
+): Extras {
+  const extras = noExtras();
+  const names = new Set([
+    ...dotenv[0].keys(),
+    ...[...environ[0].keys()].filter((n) => N8N_PREFIX.test(n) || N8N_EXACT.includes(n)),
+  ]);
+  for (const name of [...names].sort()) {
+    if (templateSetting(name)) continue;
+    const [vars, from] = environ[0].has(name) ? environ : dotenv;
+    const value = vars.get(name)!;
+    const refused = nameProblem(name) ?? valueCarryProblem(value);
+    if (refused) extras.refused.push([name, refused]);
+    else if (looksSecret(name)) extras.secretNames.push(name);
+    else if (hasUserInfo(name, value)) extras.addressNames.push(name);
+    else extras.values.set(name, { value, from });
+  }
+  return extras;
+}
+
+/** The `n8n.env` fields and the header lines about what was left out of them. */
+async function extraFields(
+  runner: Runner,
+  extras: Extras,
+  notes: string[],
+): Promise<Record<string, Field>> {
+  const held = extras.values.size + extras.secretNames.length + extras.addressNames.length > 0
+    ? await secretSettingNames(runner)
+    : [];
+  if (held === null) {
+    notes.push(
+      `discover could not read ${OPERATOR_SECRETS_PATH}, so check that n8n.env holds none of ` +
+        "its secrets.",
+    );
+  }
+  const there = new Set(held);
+  const already = [...extras.values.keys(), ...extras.secretNames, ...extras.addressNames]
+    .filter((n) => there.has(n)).sort();
+  const put = `in ${OPERATOR_SECRETS_PATH} (root, mode 600) under \`n8nEnv\``;
+  const secret = extras.secretNames.filter((n) => !there.has(n));
+  if (secret.length > 0) {
+    notes.push(
+      "n8n also has settings whose names look like secrets; discover does not write their " +
+        `values. Put each ${put}: ${secret.join(", ")}.`,
+    );
+  }
+  const address = extras.addressNames.filter((n) => !there.has(n));
+  if (address.length > 0) {
+    notes.push(
+      `${address.join(", ")} ${address.length === 1 ? "holds" : "hold"} an address with a user ` +
+        `or password, which discover does not write. Put each ${put}.`,
+    );
+  }
+  if (already.length > 0) {
+    notes.push(
+      `${already.join(", ")} ${already.length === 1 ? "is" : "are"} in ${OPERATOR_SECRETS_PATH} ` +
+        `under \`n8nEnv\`, so ${already.length === 1 ? "it is" : "they are"} left out of n8n.env.`,
+    );
+  }
+  for (const [name, why] of extras.refused) {
+    notes.push(`${name} is left out of n8n.env: it ${why}.`);
+  }
+  return Object.fromEntries(
+    [...extras.values].filter(([name]) => !there.has(name))
+      .map(([name, v]) => [name, found(v.value, v.from)]),
+  );
 }
 
 /** `name` in folder `dir`, without a double slash when `dir` is `/`. */
@@ -189,7 +307,7 @@ type OwnedRead = FileRead | { kind: "unreadable"; error: string };
  * or device: read only as a regular file of at most 1 MiB. A read that fails gives the error's
  * name.
  */
-async function readOwnedFile(runner: Runner, path: string): Promise<OwnedRead> {
+export async function readOwnedFile(runner: Runner, path: string): Promise<OwnedRead> {
   try {
     return await runner.readRegularFile(path, OWNED_FILE_MAX_BYTES, {
       timeoutMs: COMMAND_TIMEOUT_MS,
@@ -210,7 +328,8 @@ export function n8nRole(args: string): "main" | "queue" | null {
   return null;
 }
 
-const ALL = new Set(["*", "0.0.0.0", "[::]"]);
+/** How `ss` shows a listener on every interface. */
+export const ALL = new Set(["*", "0.0.0.0", "[::]"]);
 const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
 
 /** Where a listener can be reached from this host: its address, or 127.0.0.1 for all. */
@@ -218,14 +337,17 @@ function reachable(address: string): string {
   return ALL.has(address) ? "127.0.0.1" : address;
 }
 
-interface N8nFacts {
+export interface N8nFacts {
   pid: number | null;
   /** How the process runs, for the notes: "the systemd unit n8n.service", "a container", … */
   how: string;
   container: boolean;
   unit: string | null;
   env: Env;
+  extras: Extras;
   version: Field;
+  /** npm's folder of the running n8n, when its package.json was read. */
+  packageDir: string | null;
   port: number;
   portField: Field;
   /** The address n8n listens on as `ss` shows it, or null when not seen. */
@@ -255,7 +377,7 @@ async function placeOf(
   return { unit: container ? null : cgroup.unit, container };
 }
 
-async function readN8n(
+export async function readN8n(
   runner: Runner,
   procs: Proc[] | null,
   listeners: Listener[],
@@ -321,10 +443,12 @@ async function readN8n(
     );
   }
   const dotenv = parseDotenv(dotenvRead.kind === "file" ? dotenvRead.text : "");
-  const env = keep([
+  const sources: [[Map<string, string>, string], [Map<string, string>, string]] = [
     [environ, cgroup.unit ? `the environment of ${cgroup.unit}` : `n8n's environment${where}`],
     [dotenv, `${dotenvPath ?? ".env"}${where}, which n8n reads at start`],
-  ]);
+  ];
+  const env = keep(sources);
+  const extras = extraSettings(...sources);
   queueNote(env);
 
   // The package: npm's global folder next to node (the process is node; `ps` shows its title).
@@ -341,9 +465,11 @@ async function readN8n(
     `n8n runs (pid ${pid}) but discover read no package.json of n8n in ${candidates.join(", ")}; ` +
       "put the exact n8n version here",
   );
+  let packageDir: string | null = null;
   for (const path of candidates) {
     const v = await packageVersion(runner, `/proc/${pid}/root${path}/package.json`);
     if (v) {
+      packageDir = path;
       version = found(v, `${path}/package.json${where}`);
       break;
     }
@@ -368,7 +494,9 @@ async function readN8n(
     how,
     container: cgroup.container,
     unit: cgroup.unit,
+    packageDir,
     env,
+    extras,
     port,
     portField,
     listenAddress: own?.address ?? null,
@@ -383,7 +511,9 @@ async function readN8n(
       container: false,
       unit: null,
       env: none,
+      extras: noExtras(),
       version,
+      packageDir: null,
       port: 5678,
       portField: check(5678, "n8n's default port"),
       listenAddress: null,
@@ -417,7 +547,9 @@ async function unseenN8n(runner: Runner, notes: string[]): Promise<N8nFacts> {
     container: false,
     unit: null,
     env: { values: new Map(), secrets: new Set(), fileKeys: [] },
+    extras: noExtras(),
     version,
+    packageDir: null,
     port: 5678,
     portField: check(5678, "n8n's default port"),
     listenAddress: null,
@@ -1112,6 +1244,7 @@ export async function discover(runner: Runner): Promise<Draft> {
   await encryptionKeyNote(runner, n8n, notes);
   const smtp = smtpFields(n8n, notes);
   const memory = await memoryFields(runner, n8n, notes);
+  const extraEnv = await extraFields(runner, n8n.extras, notes);
   const qdrant = await qdrantFields(runner, procs ?? [], listeners, arch, notes);
   await systemNotes(runner, arch, notes);
 
@@ -1134,6 +1267,7 @@ export async function discover(runner: Runner): Promise<Draft> {
       }),
       smtp: smtp.smtp ? settleAll(["n8n", "smtp"], smtp.smtp) : null,
       smtpNote: smtp.smtpNote,
+      env: extraEnv,
     },
     postgres: settleAll(["postgres"], postgres),
     qdrant: settleAll(["qdrant"], qdrant),

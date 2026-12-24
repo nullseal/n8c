@@ -45,7 +45,8 @@ function entry(indent: string, key: string, field: Field): string[] {
     ? `check: ${field.why}`
     : `FILL IN: ${field.why}`;
   const value = field.state === "open" ? JSON.stringify(FILL_IN) : scalar(field.value);
-  return [...comment(note, indent), `${indent}${key}: ${value}`];
+  // A setting's name such as `true` or `null` needs quotes to stay a name.
+  return [...comment(note, indent), `${indent}${scalar(key)}: ${value}`];
 }
 
 function entries(indent: string, fields: Record<string, Field>): string[] {
@@ -110,10 +111,18 @@ export function configTemplate(draft: Draft, meta: { version: string; now: Date 
         ...entries("    ", draft.n8n.smtp),
       ]
       : comment(draft.n8n.smtpNote, "  ")),
+    ...(Object.keys(draft.n8n.env).length > 0
+      ? ["  env:", ...entries("    ", draft.n8n.env)]
+      : []),
     "",
     "postgres:",
     ...entries("  ", draft.postgres),
     "",
+    ...comment(
+      "Delete the qdrant block to leave qdrant alone: n8c then neither installs, checks nor " +
+        "backs up a qdrant.",
+      "",
+    ),
     "qdrant:",
     ...entries("  ", draft.qdrant),
     ...WEB_UI,

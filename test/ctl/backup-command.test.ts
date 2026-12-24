@@ -6,7 +6,7 @@ import type { RunOptions, RunResult } from "../../src/ctl/core/runner.ts";
 import { STATE_PATH } from "../../src/ctl/core/state.ts";
 import { runBackup } from "../../src/ctl/commands/backup.ts";
 import { QDRANT_KEY_PATH, QDRANT_SNAPSHOTS } from "../../src/ctl/templates/qdrant.ts";
-import { ctxFor } from "./helpers/helpers.ts";
+import { ctxFor, noQdrantConfig } from "./helpers/helpers.ts";
 
 const DIR = "/var/backups/n8n";
 const NAME = "20261213T030000Z_2.49.9";
@@ -402,4 +402,41 @@ test("an error that is not an action failure is not turned into exit 1", async (
     caught = e;
   }
   assertEquals(caught, boom);
+});
+
+test("without the qdrant block a backup holds no snapshot and is complete without it", async () => {
+  const r = host();
+  // Someone else's qdrant that does not answer, on a disk n8c never asks about.
+  r.responses.clear();
+  const log = new MemoryLogger();
+  const code = await runBackup(ctxFor(r, log, noQdrantConfig()), {
+    dryRun: false,
+    version: "0.3.0",
+  });
+  assertEquals(code, 0, log.lines.join("\n"));
+  assertEquals(log.lines, [
+    "preflight passed",
+    `backup: ${F}`,
+    `run   backup folder ${F}`,
+    "run   postgres: db.dump",
+    "run   n8n files: etc-n8n.tar.gz, var-lib-n8n.tar.gz",
+    "run   manifest: sizes, sha256, complete",
+    `backup complete: ${NAME}, 1 MB`,
+  ]);
+  const m = JSON.parse(r.files.get(`${F}/manifest.json`)!);
+  assertEquals(Object.keys(m.files), ["db.dump", "etc-n8n.tar.gz", "var-lib-n8n.tar.gz"]);
+  assertEquals([m.status, m.qdrantVersion, m.qdrantCollections], ["complete", "none", []]);
+  assert(!r.calls.some((c) => c.line.includes("qdrant")), r.calls.map((c) => c.line).join("\n"));
+  assert(!r.fetchLog.some((f) => f.url.includes(":6333")));
+});
+
+test("without the qdrant block the disk estimate leaves qdrant's storage out", async () => {
+  // Room for the database and n8n's files with the spare, not for 1 GB of qdrant storage too.
+  const big = () =>
+    host().on("du -sk /var/lib/qdrant/storage", { stdout: "1000000\tx\n" })
+      .on(/^df -Pk /, { stdout: DF(400_000) });
+  const log = new MemoryLogger();
+  const ctx = ctxFor(big(), log, noQdrantConfig());
+  assertEquals(await runBackup(ctx, { dryRun: true, version: "0.3.0" }), 0, log.lines.join("\n"));
+  assertEquals((await backup(big(), true)).code, 1);
 });

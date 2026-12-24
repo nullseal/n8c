@@ -19,11 +19,18 @@ n8n:
     user: mailer@example.com
     sender: n8n@example.com
     ssl: false
+  # Optional: more settings of n8n, written to its env file. Values are strings, in quotes.
+  # A secret goes into /etc/n8nctl/secrets.yaml under n8nEnv instead.
+  # env:
+  #   GENERIC_TIMEZONE: 'Europe/Berlin'
 
 postgres:
   database: n8n
   user: n8n_user
 
+# Optional. With this block, n8c ctl installs, checks and backs up a qdrant on this server. Leave
+# the whole block out to leave qdrant alone, also one that runs here for other uses: n8c then
+# neither installs, checks nor backs up a qdrant.
 qdrant:
   version: 1.18.1
   # sha256 of the release tarball for the SERVER'S architecture; it must match, or install

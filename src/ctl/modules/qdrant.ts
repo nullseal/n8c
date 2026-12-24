@@ -1,6 +1,6 @@
 import { aptInstall, type AptOptions } from "../core/apt.ts";
 import { type CheckItem, item } from "../core/check.ts";
-import type { Config } from "../core/config.ts";
+import { type Config, qdrantOf } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
 import { runChecked } from "../core/exec.ts";
 import { isOwed, owe, settle } from "../core/pending.ts";
@@ -140,10 +140,11 @@ export function installedQdrantVersion(runner: Runner): Promise<string | null> {
  * it; only then stop a running service and install the binary (root 755).
  */
 async function installBinary(ctx: InstallContext, apt: AptOptions): Promise<void> {
-  const { runner, cfg } = ctx;
+  const { runner } = ctx;
+  const qdrant = qdrantOf(ctx.cfg);
   const have = await installedVersion(runner);
-  if (have !== null && have !== cfg.qdrant.version) {
-    throw new Error(otherQdrantVersionMessage(have, cfg.qdrant.version));
+  if (have !== null && have !== qdrant.version) {
+    throw new Error(otherQdrantVersionMessage(have, qdrant.version));
   }
   const arch = (await runChecked(runner, "uname", ["-m"])).stdout.trim();
   const asset = ASSETS[arch];
@@ -160,7 +161,7 @@ async function installBinary(ctx: InstallContext, apt: AptOptions): Promise<void
   if (!tmp.startsWith("/tmp/n8nctl-qdrant.")) throw new Error(`mktemp gave an odd path: ${tmp}`);
   try {
     const tarball = `${tmp}/qdrant.tar.gz`;
-    const url = qdrantAssetUrl(cfg.qdrant.version, asset);
+    const url = qdrantAssetUrl(qdrant.version, asset);
     await runChecked(
       runner,
       "curl",
@@ -168,9 +169,9 @@ async function installBinary(ctx: InstallContext, apt: AptOptions): Promise<void
       { timeoutMs: 15 * 60 * 1000 },
     );
     const sum = (await runChecked(runner, "sha256sum", [tarball])).stdout.trim().split(/\s+/)[0];
-    if (sum !== cfg.qdrant.sha256) {
+    if (sum !== qdrant.sha256) {
       throw new Error(
-        `sha256 of ${asset} is ${sum}, but qdrant.sha256 in the config is ${cfg.qdrant.sha256}; ` +
+        `sha256 of ${asset} is ${sum}, but qdrant.sha256 in the config is ${qdrant.sha256}; ` +
           `the download was deleted. qdrant.sha256 must be the checksum of ${asset}, ` +
           `the release tarball for this host's architecture (${arch})`,
       );
@@ -233,14 +234,18 @@ async function probeKey(runner: Runner, base: string): Promise<string | null> {
  * QDRANT__SERVICE__API_KEY, which systemd reads from `/etc/qdrant/qdrant.env`
  * (root 600; systemd reads it as root, qdrant itself never needs the file). So
  * the key is never an argument, and `/etc/qdrant/config.yaml` holds no secret.
+ *
+ * Without the `qdrant` block there are no steps: a qdrant on the host is left alone.
  */
 export function qdrantInstallSteps(
   ctx: InstallContext,
   opts: QdrantInstallOptions = {},
 ): Step[] {
   const { runner, cfg } = ctx;
-  const base = `http://127.0.0.1:${cfg.qdrant.httpPort}`;
-  const version = cfg.qdrant.version;
+  const settings = cfg.qdrant;
+  if (!settings) return [];
+  const base = `http://127.0.0.1:${settings.httpPort}`;
+  const version = settings.version;
   /** Before changing a file the running service reads at start: it owes a restart. */
   const changing = async (path: string, want: string) => {
     if (await readOrNull(runner, path) !== want) await owe(runner, "qdrant-restart");
@@ -356,7 +361,7 @@ export function qdrantInstallSteps(
     },
   };
 
-  const configText = qdrantConfig(cfg.qdrant);
+  const configText = qdrantConfig(settings);
   const config: Step = {
     name: "qdrant config",
     async check() {
@@ -435,7 +440,7 @@ export function qdrantInstallSteps(
     },
   };
 
-  const webUi = cfg.qdrant.webUi;
+  const webUi = settings.webUi;
   if (!webUi) return [binary, user, folders, apiKey, envFile, config, unit, service, readiness];
   const ui = webUiSteps(ctx, webUi, {
     servedTimeoutMs: opts.readyTimeoutMs,
@@ -458,7 +463,7 @@ export function qdrantInstallSteps(
 }
 
 export async function qdrantChecks(runner: Runner, cfg: Config): Promise<CheckItem[]> {
-  const res = await runner.fetch(`http://127.0.0.1:${cfg.qdrant.httpPort}/readyz`, {
+  const res = await runner.fetch(`http://127.0.0.1:${qdrantOf(cfg).httpPort}/readyz`, {
     timeoutMs: 5000,
   });
   const detail = res.status === 200

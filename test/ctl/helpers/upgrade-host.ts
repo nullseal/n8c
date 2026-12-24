@@ -25,6 +25,8 @@ export const NPM_CACHE = "/var/tmp/n8nctl-npm.Ab12Cd";
 export const SNAP = "full-snapshot-2026-12-13-03-00-00.snapshot";
 /** The example config without its nginx block, comments and all, as a host of setup A has it. */
 export const YAML = EXAMPLE_YAML.replace(/^nginx:\n(?:(?: .*)?\n)*/m, "");
+/** YAML without its qdrant block too, up to the comment of the next block. */
+export const YAML_NO_QDRANT = YAML.replace(/^qdrant:\n(?:(?: .*)?\n)*/m, "");
 export const DF = (availKb: number) =>
   `Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 25000000 1 ${availKb} 9% /\n`;
 

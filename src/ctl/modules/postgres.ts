@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Action } from "../core/action.ts";
 import { aptInstall, packageInstalled } from "../core/apt.ts";
 import { type CheckItem, item } from "../core/check.ts";
@@ -10,7 +11,7 @@ import {
   readDbPassword,
 } from "../core/db-password.ts";
 import { LONG_TIMEOUT_MS } from "../core/disk.ts";
-import { failure, runChecked } from "../core/exec.ts";
+import { failure, lastLines, runChecked } from "../core/exec.ts";
 import { COMMAND_NOT_FOUND, type Runner, type RunResult } from "../core/runner.ts";
 import type { CheckResult, Step } from "../core/step.ts";
 import { enableAndStart, restart, waitReady } from "../core/systemd.ts";
@@ -272,7 +273,8 @@ function packagesStep(ctx: InstallContext, t: PostgresTimings): Step {
       // may leave one behind that the next run must recognise as its own.
       await ctx.state.record("postgres", ctx.now());
       if (missing.length > 0) {
-        await aptInstall(runner, POSTGRES_PACKAGES, { retryDelayMs: t.aptRetryDelayMs });
+        // Only these: naming one that is there would have apt upgrade it.
+        await aptInstall(runner, missing, { retryDelayMs: t.aptRetryDelayMs });
       }
     },
   };
@@ -393,8 +395,10 @@ function schemaStep(ctx: InstallContext): Step {
       const ok = await adminQuery(
         runner,
         database,
-        `SELECT has_schema_privilege(${sqlLiteral(user)}, 'public', 'CREATE')`,
+        "SELECT has_schema_privilege(oid, 'public', 'CREATE') FROM pg_roles " +
+          `WHERE rolname = ${sqlLiteral(user)}`,
       );
+      if (ok === "") return needed("role missing");
       return ok === "t" ? done : needed(`${user} cannot create tables in schema public`);
     },
     async apply() {
@@ -589,11 +593,15 @@ export async function postgresServerVersion(runner: Runner): Promise<string> {
 }
 
 /** pg_dump and pg_restore connect as the n8n role over TCP; the password travels in PGPASSWORD. */
-async function asRole(cfg: Config, runner: Runner): Promise<{
+async function asRole(
+  cfg: Config,
+  runner: Runner,
+  given: string | null = null,
+): Promise<{
   conn: string[];
   run: (cmd: string, args: string[]) => Promise<void>;
 }> {
-  const password = await readDbPassword(runner);
+  const password = given ?? await readDbPassword(runner);
   if (password === null) {
     throw new Error("no database password in /etc/n8n/n8n.env; run `n8c ctl install` first");
   }
@@ -615,9 +623,15 @@ async function asRole(cfg: Config, runner: Runner): Promise<{
 /**
  * `pg_dump -Fc` of `postgres.database` into `file` (root:root 600), run by root as the n8n
  * role, so it can write into the root-only backup folder; then `pg_restore -l` must read it.
+ * `password`: the role's, for adopt, which dumps before /etc/n8n/n8n.env holds it.
  */
-export async function dumpDatabase(runner: Runner, cfg: Config, file: string): Promise<void> {
-  const role = await asRole(cfg, runner);
+export async function dumpDatabase(
+  runner: Runner,
+  cfg: Config,
+  file: string,
+  password: string | null = null,
+): Promise<void> {
+  const role = await asRole(cfg, runner, password);
   await role.run("pg_dump", [...role.conn, "-d", cfg.postgres.database, "-Fc", "-f", file]);
   await runChecked(runner, "chmod", ["600", file]);
   await runChecked(runner, "chown", ["root:root", file]);
@@ -638,6 +652,267 @@ export async function schemaDumpCheck(runner: Runner, cfg: Config): Promise<void
     "-f",
     "/dev/null",
   ]);
+}
+
+/** What adopt must know of a Postgres, a role and a database that n8c did not make. */
+export interface PostgresFacts {
+  /** One line per reason why install's Postgres steps cannot run over them. */
+  problems: string[];
+  /** The rights the role step takes from the role. */
+  lostRights: string[];
+  /** The role's password is stored as MD5; the role step stores the same one as SCRAM. */
+  md5: boolean;
+  /** The database's owner, when it is not the role yet: the database step changes it. */
+  otherOwner: string | null;
+  /** Packages that the packages step adds. */
+  adds: string[];
+  /** The rules that the pg_hba step adds. */
+  loginRules: string[];
+  sizeKb: number;
+}
+
+/**
+ * Decides, per Postgres step of install, whether it may run over a Postgres that n8c did not
+ * install. Read-only. `password` is the one the running n8n logs in with.
+ *
+ * - packages: `postgresql` must be there. Of a host that has only a versioned package, it would bring
+ *   this Ubuntu release's version and a second cluster. A plain Ubuntu Postgres lacks
+ *   `postgresql-contrib`; the step adds it when apt says that it adds that package and no other.
+ * - running: an enable or start is harmless, but the server must answer now, or nothing below can
+ *   be read. `SHOW port` proves that psql's default cluster is the one on 5432.
+ * - role: must exist with n8n's password (as SCRAM or MD5), so that the step sets that same password
+ *   and nobody else's login breaks. It takes SUPERUSER, CREATEDB, CREATEROLE and REPLICATION, but
+ *   only when it runs at all: for a superuser or an MD5 password. Refused then: a table of the
+ *   database that a superuser reads although another role owns it, a schema of n8n's tables that the
+ *   role may use only as a superuser, and a session of the role in
+ *   another database, which belongs to another program that may need those rights.
+ * - database: must exist. A change of its owner gives the role rights and takes none from its tables.
+ * - schema, pg_hba: they only add a grant and two lines for this role and database.
+ * - login test: runs here first, over TCP as `pg_dump` and ctl's n8n log in.
+ */
+export async function postgresFacts(
+  runner: Runner,
+  cfg: Config,
+  password: string | null,
+  schema: string,
+): Promise<PostgresFacts> {
+  const { database, user } = cfg.postgres;
+  const facts: PostgresFacts = {
+    problems: [],
+    lostRights: [],
+    md5: false,
+    otherOwner: null,
+    adds: [],
+    loginRules: [],
+    sizeKb: 0,
+  };
+  const { problems } = facts;
+  if (!(await packageInstalled(runner, POSTGRES_PACKAGES[0]))) {
+    const dpkg = await runner.run("dpkg-query", ["-W", "-f=${Package} ${Status}\n", "postgresql-[0-9]*"]);
+    const there = [...dpkg.stdout.matchAll(/^(\S+) install ok installed$/gm)].map((m) => m[1]);
+    problems.push(
+      "postgresql is not installed from Ubuntu packages on this host" +
+        (there.length > 0
+          ? `, only ${there.join(", ")}. n8c ctl needs the package postgresql and does not add it here: ` +
+            "it brings this Ubuntu release's version of Postgres, which can be a second cluster beside " +
+            "the one that holds the data. Install it yourself when you know that it is the same version"
+          : "; this version takes over an n8n whose database is in such a Postgres on the same host"),
+    );
+    return facts;
+  }
+  for (const p of POSTGRES_PACKAGES.slice(1)) {
+    if (await packageInstalled(runner, p)) continue;
+    facts.adds.push(p);
+    // -s: apt says what it would do and does nothing.
+    const sim = await runner.run("apt-get", ["install", "-s", p], { env: { LC_ALL: "C" }, timeoutMs: 60_000 });
+    const touched = [...sim.stdout.matchAll(/^(?:Inst|Remv) (\S+)/gm)].map((m) => m[1]);
+    if (sim.code !== 0 || sim.timedOut) {
+      problems.push(
+        `${p} is not installed, and apt cannot say what adding it would change: ${
+          lastLines(sim.stderr) || `apt-get exited ${sim.code}`
+        }; run sudo apt-get update, then adopt again`,
+      );
+    } else if (touched.some((t) => t !== p)) {
+      problems.push(
+        `${p} is not installed, and with it apt would change more on this host (${
+          touched.filter((t) => t !== p).join(", ")
+        }), perhaps another version of Postgres; install the ${p} that fits the running Postgres yourself`,
+      );
+    }
+  }
+  if (!(await ready(runner))) {
+    problems.push("Postgres does not accept connections; start it and run adopt again");
+    return facts;
+  }
+  try {
+    const port = await adminQuery(runner, "postgres", "SHOW port");
+    if (port !== String(POSTGRES_PORT)) {
+      problems.push(
+        `the Postgres that psql reaches on this host listens on port ${port}, not ${POSTGRES_PORT}; ` +
+          "n8c ctl works with the one on 5432 only",
+      );
+      return facts;
+    }
+    await roleAndDatabaseFacts(runner, database, user, password, schema, facts);
+    const hba = await runner.readFile(await hbaFile(runner));
+    facts.loginRules = missingHbaRules(hba, hbaRules(database, user));
+  } catch (e) {
+    problems.push(`cannot ask Postgres about ${database}: ${(e as Error).message}`);
+  }
+  return facts;
+}
+
+/** The rights the role step takes away, and their columns in pg_roles. */
+const RIGHTS = {
+  SUPERUSER: "rolsuper",
+  CREATEDB: "rolcreatedb",
+  CREATEROLE: "rolcreaterole",
+  REPLICATION: "rolreplication",
+};
+
+/** Which of the things that adopt changes in Postgres stand now, whoever changed them. */
+export async function postgresNow(
+  runner: Runner,
+  database: string,
+  user: string,
+): Promise<{ rights: string[]; owner: string; missingRules: string[] }> {
+  const has = await adminQuery(
+    runner,
+    "postgres",
+    `SELECT ${Object.values(RIGHTS).map((r) => `${r}::int`).join(" || ' ' || ")} FROM pg_roles WHERE ` +
+      `rolname = ${sqlLiteral(user)}`,
+  );
+  const owner = await adminQuery(
+    runner,
+    "postgres",
+    `SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = ${sqlLiteral(database)}`,
+  );
+  return {
+    rights: Object.keys(RIGHTS).filter((_, i) => has.split(" ")[i] === "1"),
+    owner,
+    missingRules: missingHbaRules(await runner.readFile(await hbaFile(runner)), hbaRules(database, user)),
+  };
+}
+
+async function roleAndDatabaseFacts(
+  runner: Runner,
+  database: string,
+  user: string,
+  password: string | null,
+  schema: string,
+  facts: PostgresFacts,
+): Promise<void> {
+  const { problems } = facts;
+  const owner = await adminQuery(
+    runner,
+    "postgres",
+    `SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = ${sqlLiteral(database)}`,
+  );
+  if (owner === "") problems.push(`the database ${database} does not exist in this Postgres`);
+  else if (owner !== user) facts.otherOwner = owner;
+  const row = await adminQuery(
+    runner,
+    "postgres",
+    `SELECT ${["rolcanlogin", ...Object.values(RIGHTS)].map((r) => `${r}::int || ' ' || `).join("")}` +
+      `coalesce(rolpassword, '-') FROM pg_authid WHERE rolname = ${sqlLiteral(user)}`,
+  );
+  if (row === "") problems.push(`the role ${user} does not exist in this Postgres`);
+  if (row === "" || owner === "") return;
+  facts.sizeKb = Math.ceil((await databaseSizeBytes(runner, database)) / 1024);
+  if (password === null) return;
+
+  const [, superuser, createdb, createrole, replication, verifier] = row.split(" ");
+  const md5 = `md5${createHash("md5").update(password + user).digest("hex")}`;
+  facts.md5 = verifier === md5;
+  if (!facts.md5 && !(await scramMatches(verifier, password))) {
+    problems.push(
+      `the password of the role ${user} in Postgres is not the one n8n uses (pg_hba.conf lets n8n in ` +
+        "without checking it); install would change it. Set it to n8n's yourself: sudo -u postgres " +
+        `psql, then \\password ${user}`,
+    );
+    return;
+  }
+  if (superuser === "1" || facts.md5) {
+    facts.lostRights = Object.entries({
+      SUPERUSER: superuser,
+      CREATEDB: createdb,
+      CREATEROLE: createrole,
+      REPLICATION: replication,
+    }).filter(([, has]) => has === "1").map(([right]) => right);
+  }
+  if (facts.lostRights.length > 0) await lostRightsProblems(runner, database, user, schema, facts);
+
+  const login = await runner.run("psql", [
+    ...["-X", "-q", "-A", "-t", "-w", "-h", "127.0.0.1", "-p", String(POSTGRES_PORT)],
+    ...["-U", user, "-d", database, "-c", "SELECT 1"],
+  ], { env: { PGPASSWORD: password, PGCONNECT_TIMEOUT: "10" }, timeoutMs: 30_000 });
+  if (login.code !== 0 || login.timedOut) {
+    problems.push(
+      `the role ${user} cannot log in to ${database} over 127.0.0.1 with n8n's password: ${
+        lastLines(redact(login.stderr, [password])) || `psql exited ${login.code}`
+      }; n8c ctl connects that way, so let pg_hba.conf allow it`,
+    );
+  }
+}
+
+async function lostRightsProblems(
+  runner: Runner,
+  database: string,
+  user: string,
+  schema: string,
+  facts: PostgresFacts,
+): Promise<void> {
+  const elsewhere = await adminQuery(
+    runner,
+    "postgres",
+    `SELECT string_agg(DISTINCT datname, ', ') FROM pg_stat_activity WHERE usename = ${
+      sqlLiteral(user)
+    } AND datname <> ${sqlLiteral(database)}`,
+  );
+  if (elsewhere !== "") {
+    facts.problems.push(
+      `the role ${user} is also logged in to ${elsewhere}, and install would take ` +
+        `${facts.lostRights.join(", ")} from it, which another program may need; give n8n a role ` +
+        "of its own first",
+    );
+  }
+  if (!facts.lostRights.includes("SUPERUSER")) return;
+  // On `public` install grants both rights itself. has_schema_privilege answers yes for a superuser, so
+  // this reads who owns the schema and what it grants.
+  if (schema !== "public") {
+    const usable = await adminQuery(
+      runner,
+      database,
+      "SELECT n.nspowner = r.oid OR (SELECT count(DISTINCT x.privilege_type) FROM " +
+        "aclexplode(n.nspacl) x WHERE x.grantee IN (0, r.oid) AND x.privilege_type IN " +
+        `('USAGE', 'CREATE')) = 2 FROM pg_namespace n, pg_roles r WHERE n.nspname = ${
+          sqlLiteral(schema)
+        } AND r.rolname = ${sqlLiteral(user)}`,
+    );
+    if (usable !== "t") {
+      facts.problems.push(
+        `the role ${user} may use the schema ${schema} only because it is a superuser, which install ` +
+          `ends; give it the schema first: ALTER SCHEMA ${sqlIdent(schema)} OWNER TO ${user}`,
+      );
+    }
+  }
+  // Tables, sequences, views and their like; not what an extension brought, which stays as it is.
+  const foreign = await adminQuery(
+    runner,
+    database,
+    "SELECT string_agg(format('%s.%s (%s)', n.nspname, c.relname, pg_get_userbyid(c.relowner)), " +
+      "', ' ORDER BY n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = " +
+      "c.relnamespace WHERE c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f') AND n.nspname !~ '^pg_' " +
+      `AND n.nspname <> 'information_schema' AND pg_get_userbyid(c.relowner) <> ${
+        sqlLiteral(user)
+      } AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e')`,
+  );
+  if (foreign === "") return;
+  facts.problems.push(
+    `the role ${user} is a superuser, which install ends, and ${database} holds tables that ` +
+      `another role owns, which n8n could then not read: ${foreign}; give each to ${user} first ` +
+      `(ALTER TABLE <name> OWNER TO ${user})`,
+  );
 }
 
 /** Postgres cuts identifiers at 63 bytes; a cut name would not be the one printed. */

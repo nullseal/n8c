@@ -7,6 +7,53 @@ export interface N8nEnvSecrets {
   encryptionKey: string;
   /** Only used when `n8n.smtp` is set. */
   smtpPassword?: string;
+  /** `n8nEnv` of the secrets file. */
+  extra?: Record<string, string>;
+}
+
+/**
+ * Every setting the env file below can write itself, with what the operator changes to set it
+ * (null: nothing does). `n8n.env` and `n8nEnv` refuse these names. `n8nEnv()` can only write a name
+ * that is listed here, so the list cannot fall behind it.
+ */
+const TEMPLATE_SETTINGS = {
+  NODE_ENV: null,
+  N8N_USER_FOLDER: null,
+  N8N_ENCRYPTION_KEY: "n8c ctl keeps it in /etc/n8n/encryption-key",
+  DB_TYPE: null,
+  DB_POSTGRESDB_HOST: null,
+  DB_POSTGRESDB_PORT: null,
+  DB_POSTGRESDB_DATABASE: "set postgres.database",
+  DB_POSTGRESDB_USER: "set postgres.user",
+  DB_POSTGRESDB_PASSWORD: null,
+  N8N_HOST: "set n8n.domain",
+  N8N_LISTEN_ADDRESS: "set n8n.listenAddress",
+  N8N_PORT: "set n8n.port",
+  N8N_PROTOCOL: null,
+  N8N_EDITOR_BASE_URL: "set n8n.domain",
+  N8N_WEBHOOK_URL: "set n8n.domain",
+  WEBHOOK_URL: "set n8n.domain",
+  N8N_PROXY_HOPS: null,
+  N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: null,
+  N8N_BLOCK_ENV_ACCESS_IN_NODE: null,
+  N8N_EMAIL_MODE: "set n8n.smtp",
+  N8N_SMTP_HOST: "set n8n.smtp.host",
+  N8N_SMTP_PORT: "set n8n.smtp.port",
+  N8N_SMTP_USER: "set n8n.smtp.user",
+  N8N_SMTP_PASS: "set smtpPassword in /etc/n8nctl/secrets.yaml",
+  N8N_SMTP_SENDER: "set n8n.smtp.sender",
+  N8N_SMTP_SSL: "set n8n.smtp.ssl",
+};
+
+/**
+ * The template's setting that `name` sets, or null. `<name>_FILE` is n8n's other way to give
+ * `<name>`.
+ */
+export function templateSetting(name: string): { name: string; set: string | null } | null {
+  const own = [name, name.replace(/_FILE$/, "")].find((n) =>
+    Object.hasOwn(TEMPLATE_SETTINGS, n)
+  ) as keyof typeof TEMPLATE_SETTINGS | undefined;
+  return own ? { name: own, set: TEMPLATE_SETTINGS[own] } : null;
 }
 
 /**
@@ -44,45 +91,56 @@ export function webhookUrlName(version: string): "WEBHOOK_URL" | "N8N_WEBHOOK_UR
  */
 export function n8nEnv(cfg: Config, s: N8nEnvSecrets): string {
   const url = `https://${cfg.n8n.domain}/`;
+  const set = (name: keyof typeof TEMPLATE_SETTINGS, value: string | number | boolean) =>
+    `${name}=${value}`;
   const lines = [
     "# Managed by n8nctl; changes here are overwritten by `n8nctl install`.",
-    "NODE_ENV=production",
-    "N8N_USER_FOLDER=/var/lib/n8n",
-    `N8N_ENCRYPTION_KEY=${s.encryptionKey}`,
+    set("NODE_ENV", "production"),
+    set("N8N_USER_FOLDER", "/var/lib/n8n"),
+    set("N8N_ENCRYPTION_KEY", s.encryptionKey),
     "",
-    "DB_TYPE=postgresdb",
-    "DB_POSTGRESDB_HOST=127.0.0.1",
-    "DB_POSTGRESDB_PORT=5432",
-    `DB_POSTGRESDB_DATABASE=${cfg.postgres.database}`,
-    `DB_POSTGRESDB_USER=${cfg.postgres.user}`,
-    `DB_POSTGRESDB_PASSWORD=${s.dbPassword}`,
+    set("DB_TYPE", "postgresdb"),
+    set("DB_POSTGRESDB_HOST", "127.0.0.1"),
+    set("DB_POSTGRESDB_PORT", 5432),
+    set("DB_POSTGRESDB_DATABASE", cfg.postgres.database),
+    set("DB_POSTGRESDB_USER", cfg.postgres.user),
+    set("DB_POSTGRESDB_PASSWORD", s.dbPassword),
     "",
-    `N8N_HOST=${cfg.n8n.domain}`,
-    `N8N_LISTEN_ADDRESS=${cfg.n8n.listenAddress}`,
-    `N8N_PORT=${cfg.n8n.port}`,
-    "N8N_PROTOCOL=https",
-    `N8N_EDITOR_BASE_URL=${url}`,
+    set("N8N_HOST", cfg.n8n.domain),
+    set("N8N_LISTEN_ADDRESS", cfg.n8n.listenAddress),
+    set("N8N_PORT", cfg.n8n.port),
+    set("N8N_PROTOCOL", "https"),
+    set("N8N_EDITOR_BASE_URL", url),
     // Task runners are always on in n8n 2.x: N8N_RUNNERS_ENABLED is deprecated, and n8n logs a
     // deprecation at start when it is set.
-    `${webhookUrlName(cfg.n8n.version)}=${url}`,
-    "N8N_PROXY_HOPS=1",
-    "N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true",
+    set(webhookUrlName(cfg.n8n.version), url),
+    set("N8N_PROXY_HOPS", 1),
+    set("N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS", true),
     // Workflows (Code nodes, expressions) cannot read n8n's environment, which holds the
     // database password, the encryption key and the SMTP password.
-    "N8N_BLOCK_ENV_ACCESS_IN_NODE=true",
+    set("N8N_BLOCK_ENV_ACCESS_IN_NODE", true),
   ];
   const smtp = cfg.n8n.smtp;
   if (smtp) {
     if (s.smtpPassword === undefined) throw new Error("n8n.smtp is set but no SMTP password");
     lines.push(
       "",
-      "N8N_EMAIL_MODE=smtp",
-      `N8N_SMTP_HOST=${envQuote(smtp.host)}`,
-      `N8N_SMTP_PORT=${smtp.port}`,
-      `N8N_SMTP_USER=${envQuote(smtp.user)}`,
-      `N8N_SMTP_PASS=${envQuote(s.smtpPassword)}`,
-      `N8N_SMTP_SENDER=${envQuote(smtp.sender)}`,
-      `N8N_SMTP_SSL=${smtp.ssl}`,
+      set("N8N_EMAIL_MODE", "smtp"),
+      set("N8N_SMTP_HOST", envQuote(smtp.host)),
+      set("N8N_SMTP_PORT", smtp.port),
+      set("N8N_SMTP_USER", envQuote(smtp.user)),
+      set("N8N_SMTP_PASS", envQuote(s.smtpPassword)),
+      set("N8N_SMTP_SENDER", envQuote(smtp.sender)),
+      set("N8N_SMTP_SSL", smtp.ssl),
+    );
+  }
+  // The two files hold different names (the env file step refuses one that is in both).
+  const extra = Object.entries({ ...cfg.n8n.env, ...s.extra }).sort(([a], [b]) => a < b ? -1 : 1);
+  if (extra.length > 0) {
+    lines.push(
+      "",
+      "# Extra settings: n8n.env of the config and n8nEnv of /etc/n8nctl/secrets.yaml.",
+      ...extra.map(([name, value]) => `${name}=${envQuote(value)}`),
     );
   }
   return `${lines.join("\n")}\n`;

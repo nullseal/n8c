@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import { parse, stringify } from "yaml";
-import { type Config, DEFAULT_CONFIG_PATH, parseConfig } from "../../../src/ctl/core/config.ts";
+import {
+  type Config,
+  DEFAULT_CONFIG_PATH,
+  parseConfig,
+  type QdrantConfig,
+} from "../../../src/ctl/core/config.ts";
 import type { InstallContext } from "../../../src/ctl/core/context.ts";
 import { FakeRunner } from "../../../src/ctl/core/fake-runner.ts";
 import { MemoryLogger } from "../../../src/ctl/core/log.ts";
@@ -13,8 +18,9 @@ export const EXAMPLE_YAML = readFileSync(
   "utf8",
 );
 
-export function exampleConfig(): Config {
-  return parseConfig(EXAMPLE_YAML);
+export function exampleConfig(): Config & { qdrant: QdrantConfig } {
+  const cfg = parseConfig(EXAMPLE_YAML);
+  return { ...cfg, qdrant: cfg.qdrant! };
 }
 
 type RawConfig = Record<string, Record<string, unknown>>;
@@ -37,6 +43,13 @@ export function noNginxConfig(listenAddress = PRIVATE_IP): Config {
   return parseConfig(exampleYamlWith((raw) => {
     delete raw.nginx;
     raw.n8n.listenAddress = listenAddress;
+  }));
+}
+
+/** The example config without its `qdrant` block: n8c leaves any qdrant on the host alone. */
+export function noQdrantConfig(): Config {
+  return parseConfig(exampleYamlWith((raw) => {
+    delete raw.qdrant;
   }));
 }
 
@@ -83,7 +96,7 @@ export function freshHost(): FakeRunner {
 export function ctxFor(
   r: FakeRunner,
   log = new MemoryLogger(),
-  cfg = exampleConfig(),
+  cfg: Config = exampleConfig(),
 ): InstallContext {
   return {
     runner: r,

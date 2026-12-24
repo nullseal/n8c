@@ -1,5 +1,6 @@
 import { type CheckItem, item } from "../core/check.ts";
 import { ALL_INTERFACES, type Config } from "../core/config.ts";
+import { adoptionLines } from "../core/adoption.ts";
 import type { Runner } from "../core/runner.ts";
 import { hasUnfinished } from "../core/unfinished.ts";
 import { backupChecks } from "../modules/backup.ts";
@@ -21,12 +22,17 @@ async function group(name: string, checks: () => Promise<CheckItem[]>): Promise<
 /**
  * Every check of the host, in report order. Read-only. Without the `nginx` block there are
  * no nginx checks and no checks of ports 80 and 443: an nginx on another host is in front.
+ * Without the `qdrant` block there are no qdrant checks and no checks of its ports.
  */
 export async function collectStatus(runner: Runner, cfg: Config, now: Date): Promise<CheckItem[]> {
   const ports: PortSpec[] = [
     { port: cfg.n8n.port, label: "n8n", loopbackOnly: true, address: cfg.n8n.listenAddress },
-    { port: cfg.qdrant.httpPort, label: "qdrant http", loopbackOnly: true },
-    { port: cfg.qdrant.grpcPort, label: "qdrant grpc", loopbackOnly: true },
+    ...(cfg.qdrant
+      ? [
+        { port: cfg.qdrant.httpPort, label: "qdrant http", loopbackOnly: true },
+        { port: cfg.qdrant.grpcPort, label: "qdrant grpc", loopbackOnly: true },
+      ]
+      : []),
     { port: 5432, label: "postgres", loopbackOnly: true },
   ];
   if (cfg.nginx) {
@@ -45,9 +51,14 @@ export async function collectStatus(runner: Runner, cfg: Config, now: Date): Pro
           "n8n is kept from starting; `sudo n8c ctl install --dry-run` says what to do",
         )]
         : []),
+    ...await group("unfinished adopt", async () => {
+      // The words of the commands that refuse over it.
+      const lines = await adoptionLines(runner, cfg.backup.directory);
+      return lines === null ? [] : [item("unfinished adopt", false, lines[0])];
+    }),
     ...await group("n8n", () => n8nChecks(runner, cfg)),
     ...await group("postgres", () => postgresChecks(runner)),
-    ...await group("qdrant", () => qdrantChecks(runner, cfg)),
+    ...(cfg.qdrant ? await group("qdrant", () => qdrantChecks(runner, cfg)) : []),
     ...(cfg.nginx ? await group("nginx", () => nginxChecks(runner)) : []),
     ...await group("ports", () => portChecks(runner, ports)),
     ...await group("resources", () => resourceChecks(runner, cfg.system.swapSize !== 0)),

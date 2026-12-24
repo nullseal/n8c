@@ -1,4 +1,5 @@
 import { packageVersion } from "../package-version.ts";
+import { runAdopt, runAdoptUndo } from "./commands/adopt.ts";
 import { runBackup } from "./commands/backup.ts";
 import { runDiscover } from "./commands/discover.ts";
 import { runInstall } from "./commands/install.ts";
@@ -7,6 +8,7 @@ import { runRollback } from "./commands/rollback.ts";
 import { runStatus } from "./commands/status.ts";
 import { runUpgrade } from "./commands/upgrade.ts";
 import type { ActionWatch } from "./core/action.ts";
+import { adoptionLines } from "./core/adoption.ts";
 import { type Config, ConfigError, DEFAULT_CONFIG_PATH, loadConfig } from "./core/config.ts";
 import type { InstallContext } from "./core/context.ts";
 import { acquireLock, type Lock, LOCK_PATH, LockError } from "./core/lock.ts";
@@ -42,6 +44,10 @@ Usage:
                                                     backup (default: the last upgrade's)
   n8c ctl discover [--output PATH]                  write a config template from the n8n stack
                                                     already on this host; changes nothing
+  n8c ctl adopt [--undo] [--dry-run] [-y] [--config PATH]
+                                                    take over an n8n that a systemd unit runs
+                                                    and its Postgres on this host, both set up
+                                                    by hand; --undo goes back to the old n8n
 
 Options:
   --config PATH   host config (default ${DEFAULT_CONFIG_PATH})
@@ -49,7 +55,8 @@ Options:
                   it)
   --dry-run       show what the command would change, change nothing
   -y, --yes       do not ask before changing the host (install, restore, upgrade,
-                  rollback)
+                  rollback, adopt)
+  --undo          put back the n8n that adopt took over
   --db-only       restore only the database; files and qdrant stay as they are
   --allow-major   let upgrade move to another major version of n8n
   --json          print the status report as JSON
@@ -67,8 +74,9 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   upgrade: ["dry-run", "yes", "allow-major"],
   rollback: ["dry-run", "yes"],
   discover: [],
+  adopt: ["dry-run", "yes", "undo"],
 };
-const BOOLEAN_FLAGS = ["json", "dry-run", "yes", "db-only", "allow-major"] as const;
+const BOOLEAN_FLAGS = ["json", "dry-run", "yes", "db-only", "allow-major", "undo"] as const;
 const STRING_OPTIONS = ["config", "output"] as const;
 const SHORT: Record<string, string> = { h: "help", y: "yes" };
 
@@ -107,6 +115,7 @@ interface Args {
   yes: boolean;
   "db-only": boolean;
   "allow-major": boolean;
+  undo: boolean;
   config?: string;
   output?: string;
 }
@@ -215,6 +224,7 @@ export function parseCommandLine(argv: string[]): { args: Args; unknown: string 
       yes: booleans.yes ?? false,
       "db-only": booleans["db-only"] ?? false,
       "allow-major": booleans["allow-major"] ?? false,
+      undo: booleans.undo ?? false,
       config: strings.config,
       output: strings.output,
     },
@@ -233,14 +243,14 @@ const POSITIONAL: Record<string, { name: string; optional?: boolean }[]> = {
  * The long runs that stop n8n: they survive a dropped SSH session and stop only between two
  * actions on Ctrl-C (`src/ctl/core/interrupt.ts`).
  */
-const GUARDED = ["restore", "upgrade", "rollback"];
+const GUARDED = ["restore", "upgrade", "rollback", "adopt"];
 
 /**
  * Commands that change n8n or the Node.js it runs on. They run only from the n8c server binary,
  * which carries its own runtime: `install` and `upgrade` manage the host's Node.js, and n8c must
  * not replace the runtime it runs on. A dry run changes nothing and runs anywhere.
  */
-const SERVER_BINARY_ONLY = ["install", "restore", "upgrade", "rollback"];
+const SERVER_BINARY_ONLY = ["install", "restore", "upgrade", "rollback", "adopt"];
 
 /** The log of one mutating run. */
 export interface RunLog extends Logger {
@@ -463,6 +473,16 @@ async function run(
         full.command ? full.command(ctx, dryRun, watch) : runRollback(ctx, name, { dryRun, watch }),
     );
   }
+  if (command === "adopt") {
+    const run = args.undo ? runAdoptUndo : runAdopt;
+    return await mutating(
+      "adopt",
+      cfg,
+      { ...opts, ask: true },
+      full,
+      (ctx, dryRun, watch) => run(ctx, { dryRun, watch }),
+    );
+  }
   const name = String(args._[1]);
   const dbOnly = args["db-only"];
   return await mutating(
@@ -489,6 +509,7 @@ function absolute(path: string): string {
  * plan and asks once (no terminal: exit 2); then it opens the run log and runs. A real run of a
  * GUARDED command also holds a signal guard from the lock to the end. Over an unfinished restore
  * or rollback (`src/ctl/core/unfinished.ts`) no command runs, a dry run included: it says what to do.
+ * Over an unfinished adoption (`src/ctl/core/adoption.ts`) only `adopt` runs, to finish or undo it.
  */
 async function mutating(
   command: string,
@@ -508,7 +529,8 @@ async function mutating(
   });
   const screen = new ConsoleLogger(out);
   const run: typeof runCommand = async (ctx, dryRun, watch) => {
-    const unfinished = await unfinishedLines(ctx.runner);
+    const unfinished = await unfinishedLines(ctx.runner) ??
+      (command === "adopt" ? null : await adoptionLines(ctx.runner, cfg.backup.directory));
     if (unfinished === null) return await runCommand(ctx, dryRun, watch);
     for (const line of unfinished) ctx.log.error(line);
     ctx.log.error(`${command} stopped before changing anything`);

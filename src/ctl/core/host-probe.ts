@@ -73,16 +73,28 @@ export function parseEnviron(text: string): Map<string, string> {
 }
 
 /**
- * A `.env` file as n8n's dotenv reads it, for one-line values: `KEY=value`, an optional `export`,
- * single or double quotes, `#` comments (inside quotes a `#` is kept). Other lines are skipped.
+ * A `.env` file as n8n's dotenv reads it: `KEY=value`, an optional `export`, single, double or
+ * back quotes, `#` comments (inside quotes a `#` is kept). A quoted value may run over lines; its
+ * lines are then no settings of their own. Other lines are skipped.
  */
 export function parseDotenv(text: string): Map<string, string> {
   const env = new Map<string, string>();
-  for (const raw of text.split("\n")) {
-    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(.*?)\s*$/.exec(raw);
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(.*)$/.exec(lines[i]);
     if (!m) continue;
-    let value = m[2];
-    const quoted = /^(["'])(.*)\1/.exec(value);
+    let value = m[2].trim();
+    const quote = /^["'`]/.exec(value)?.[0];
+    if (quote && value.indexOf(quote, 1) < 0) {
+      // The line that closes the quote ends with it, or has only a comment after it.
+      const closes = new RegExp(`${quote}\\s*(#.*)?$`);
+      const end = lines.findIndex((l, at) => at > i && l.includes(quote));
+      if (end >= 0 && closes.test(lines[end])) {
+        value = [m[2], ...lines.slice(i + 1, end + 1)].join("\n").trim();
+        i = end;
+      }
+    }
+    const quoted = /^(["'`])([\s\S]*)\1/.exec(value);
     if (quoted) {
       value = quoted[1] === '"' ? quoted[2].replace(/\\n/g, "\n") : quoted[2];
     } else {

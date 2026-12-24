@@ -1,7 +1,7 @@
 import { ALL_INTERFACES } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
 import { failure } from "../core/exec.ts";
-import { OPERATOR_SECRETS_PATH, readOperatorSecrets } from "../core/secrets.ts";
+import { inBothFiles, OPERATOR_SECRETS_PATH, readOperatorSecrets } from "../core/secrets.ts";
 import type { Component } from "../core/state.ts";
 import { runSteps, type Step, StepError } from "../core/step.ts";
 import { backupDirectoryCheck, backupTimerInstallSteps } from "../modules/backup.ts";
@@ -30,8 +30,8 @@ import { runStatus } from "./status.ts";
 export const SUPPORTED = ["22.04", "24.04"];
 
 /**
- * Every install step in spec order: system (swap, Node.js), postgres, n8n, qdrant, nginx
- * (only with the `nginx` block), backup timer.
+ * Every install step in spec order: system (swap, Node.js), postgres, n8n, qdrant (only with
+ * the `qdrant` block), nginx (only with the `nginx` block), backup timer.
  */
 export function installSteps(ctx: InstallContext): Step[] {
   return [
@@ -85,22 +85,25 @@ async function certificateProblems(ctx: InstallContext): Promise<string[]> {
   return problems;
 }
 
-async function smtpProblems(ctx: InstallContext): Promise<string[]> {
-  if (!ctx.cfg.n8n.smtp) return [];
+async function secretsProblems(ctx: InstallContext): Promise<string[]> {
   const path = OPERATOR_SECRETS_PATH;
+  const smtp = ctx.cfg.n8n.smtp !== undefined;
   const st = await ctx.runner.stat(path);
-  if (st && (st.owner !== "root" || (st.mode & 0o077) !== 0)) {
-    return [
-      `${path} must be owned by root with mode 600 (chown root:root ${path}; chmod 600 ${path})`,
-    ];
-  }
+  const exposed = st && (st.owner !== "root" || (st.mode & 0o077) !== 0)
+    ? `${path} must be owned by root with mode 600 (chown root:root ${path}; chmod 600 ${path})`
+    : null;
+  if (smtp && exposed) return [exposed];
   let secrets;
   try {
     secrets = await readOperatorSecrets(ctx.runner, path);
   } catch (e) {
     return [e instanceof Error ? e.message : String(e)];
   }
-  if (secrets.smtpPassword) return [];
+  // Without smtp the file matters only for what it holds under n8nEnv.
+  if (exposed && secrets.n8nEnv) return [exposed];
+  const both = inBothFiles(ctx.cfg.n8n.env, secrets, path);
+  if (both) return [both];
+  if (!smtp || secrets.smtpPassword) return [];
   return [
     `n8n.smtp is set but ${path} has no smtpPassword; create it as root with mode 600 ` +
     `(sudo install -m 600 /dev/null ${path}; sudoedit ${path}) holding the line: ` +
@@ -142,10 +145,12 @@ async function foundAt(ctx: InstallContext, p: Presence): Promise<string | null>
 
 /**
  * Decision 1: never take over ports or software that n8c did not install. Without the
- * `nginx` block, ports 80 and 443 and an nginx on the host are none of install's business.
+ * `nginx` block, ports 80 and 443 and an nginx on the host are none of install's business;
+ * without the `qdrant` block, neither are a qdrant and its ports.
  */
 async function foreignStateProblems(ctx: InstallContext): Promise<string[]> {
   const withNginx = ctx.cfg.nginx !== undefined;
+  const qdrant = ctx.cfg.qdrant;
   const owned = new Map<Component, boolean>();
   try {
     for (const c of ["postgres", "n8n", "qdrant", "nginx"] as const) {
@@ -158,8 +163,10 @@ async function foreignStateProblems(ctx: InstallContext): Promise<string[]> {
 
   const ports: [number, Component][] = [
     [ctx.cfg.n8n.port, "n8n"],
-    [ctx.cfg.qdrant.httpPort, "qdrant"],
-    [ctx.cfg.qdrant.grpcPort, "qdrant"],
+    ...(qdrant ? [[qdrant.httpPort, "qdrant"], [qdrant.grpcPort, "qdrant"]] : []) as [
+      number,
+      Component,
+    ][],
     [5432, "postgres"],
     ...(withNginx ? [[80, "nginx"], [443, "nginx"]] as [number, Component][] : []),
   ];
@@ -178,6 +185,7 @@ async function foreignStateProblems(ctx: InstallContext): Promise<string[]> {
   for (const p of PRESENCE) {
     if (owned.get(p.component)) continue;
     if (p.component === "nginx" && !withNginx) continue;
+    if (p.component === "qdrant" && !qdrant) continue;
     const at = await foundAt(ctx, p);
     if (at === null) continue;
     if (p.component === "n8n") {
@@ -199,10 +207,10 @@ async function foreignStateProblems(ctx: InstallContext): Promise<string[]> {
       problems.push(otherVersionMessage(v, ctx.cfg.n8n.version));
     }
   }
-  if (owned.get("qdrant")) {
+  if (qdrant && owned.get("qdrant")) {
     const v = await installedQdrantVersion(ctx.runner);
-    if (v !== null && v !== ctx.cfg.qdrant.version) {
-      problems.push(otherQdrantVersionMessage(v, ctx.cfg.qdrant.version));
+    if (v !== null && v !== qdrant.version) {
+      problems.push(otherQdrantVersionMessage(v, qdrant.version));
     }
   }
   try {
@@ -232,7 +240,7 @@ export async function preflight(ctx: InstallContext): Promise<string[]> {
   if (os) problems.push(os);
   if (!(await isRoot(ctx))) return [...problems, "install must run as root (use sudo)"];
   problems.push(...await certificateProblems(ctx));
-  problems.push(...await smtpProblems(ctx));
+  problems.push(...await secretsProblems(ctx));
   const key = await encryptionKeyTrouble(ctx.runner);
   if (key && "problem" in key) problems.push(key.problem);
   problems.push(...await foreignStateProblems(ctx));
@@ -266,6 +274,13 @@ export async function runInstall(
     );
   }
   // Preflight read the state file already, so this cannot fail here.
+  if (!ctx.cfg.qdrant && await ctx.state.has("qdrant")) {
+    log.info(
+      "note: n8c installed qdrant on this host earlier, but the config has no qdrant block; " +
+        "install leaves qdrant, its data and its unit as they are (it never removes them) and " +
+        "status and backup no longer cover it",
+    );
+  }
   if (!ctx.cfg.nginx && await ctx.state.has("nginx")) {
     log.info(
       "note: n8c installed nginx on this host earlier, but the config has no nginx block; " +

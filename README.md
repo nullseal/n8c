@@ -1179,14 +1179,19 @@ type stripping:
 ## Server: `n8c ctl`
 
 `n8c ctl` installs and operates the server n8n runs on: one Ubuntu 22.04 or 24.04 host, with n8n from
-npm under systemd, Postgres, qdrant, optionally nginx, and nightly backups. Its commands are `install`,
-`status`, `backup`, `restore`, `upgrade`, `rollback` and `discover`. It runs as root on that host and
-never takes over software it did not install. It is n8nctl 0.5.1, moved into n8c. `ctl` has its own
-options and exit codes (0, 1, 2), and `n8c mcp` does not expose it.
+npm under systemd, Postgres, optionally qdrant and nginx, and nightly backups. Its commands are
+`install`, `status`, `backup`, `restore`, `upgrade`, `rollback`, `discover` and `adopt`. It runs as root
+on that host. It is n8nctl 0.5.1, moved into n8c. `ctl` has its own options and exit codes (0, 1, 2),
+and `n8c mcp` does not expose it.
+
+It never takes over software it did not install, with one exception that you start yourself:
+`n8c ctl adopt` takes over an n8n that was installed by hand, and its Postgres on the same host
+([docs/ctl/adopt.md](docs/ctl/adopt.md)). The data stays where it is, everything else on the host is
+left alone, and `adopt --undo` goes back to the old n8n.
 
 On the host, use the server binary. You build it from a checkout with `npm run build:server` (needs
-Deno 2); the npm package does not hold it. `install`, `restore`, `upgrade` and `rollback` run only from
-that binary: on Node.js they refuse, except with `--dry-run`.
+Deno 2); the npm package does not hold it. `install`, `adopt`, `restore`, `upgrade` and `rollback` run
+only from that binary: on Node.js they refuse, except with `--dry-run`.
 
 ```bash
 npm run build:server                                                    # in a checkout of n8c
@@ -1196,14 +1201,14 @@ sudo n8c ctl install
 ```
 
 [docs/ctl/README.md](docs/ctl/README.md) is its guide, with install, backup and restore, upgrade and
-rollback, discover, and switching a host from n8nctl.
+rollback, discover, taking over a host that was installed by hand, and switching a host from n8nctl.
 
 ## Architecture
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) maps n8c's logic as mermaid diagrams: plan/apply,
 destroy, the drift gate, credentials, storage, layouts, versions, prompts, pull and the MCP server,
 and for several environments how a file becomes what n8n receives, the order of work in apply and how
-an apply is resumed, and `n8c ctl`'s install, backup, upgrade and rollback.
+an apply is resumed, and `n8c ctl`'s install, backup, upgrade, rollback and adopt.
 The diagrams are maintained with the code: a change to a flow shown there updates its diagram in the
 same PR (the same rule as the coverage gate).
 

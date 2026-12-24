@@ -1,0 +1,442 @@
+# Take over an n8n that was installed by hand
+
+For a host where n8n was installed from npm and a systemd unit runs it, with its database in a
+Postgres from Ubuntu packages on the same host, port 5432. `n8c ctl adopt` keeps the data where it is
+and replaces how n8n is run. Afterwards `install`, `status`, `backup`, `restore`, `upgrade` and
+`rollback` work on the host as on one that `install` set up. You run these commands by hand over SSH.
+[README.md](README.md) is the reference for every command.
+
+`adopt` is the only command that takes over software n8c did not install, and only n8n and its
+Postgres. Every other command still refuses it.
+
+What it does:
+
+- The database stays in the same Postgres, under the same name, with the same role and password.
+- The encryption key, the database password and n8n's files are copied to where `n8c ctl` keeps them.
+- The old unit is stopped and disabled. Its file, the old `.n8n` folder and the old n8n package stay:
+  they are the way back. A unit named `n8n.service` is replaced by `n8c ctl`'s; its file and drop-ins
+  are in the safety copy, and so are the files the unit reads settings from (`EnvironmentFile=`).
+- The normal `install` steps run: login rules in `pg_hba.conf`, n8n's settings, the unit, the backup
+  timer, and whatever else the config asks for.
+
+What it leaves alone: other databases and roles in the same Postgres, and every other program on the
+host, such as MongoDB, qdrant or nginx. It never changes n8n's version. One package may be added to
+Postgres: a plain `apt-get install postgresql` leaves out `postgresql-contrib`, which `n8c ctl` wants. It
+is added while the old n8n still runs, and only when apt says that it changes no other package.
+
+## 1. Before you start
+
+1. Put the server binary on the host ([install.md](install.md), section 2).
+2. Write the config from what runs there. `discover` fills in most of it:
+
+```bash
+sudo install -d -m 700 /etc/n8nctl
+```
+
+```bash
+sudo n8c ctl discover --output /etc/n8nctl/config.yaml
+```
+
+3. Complete it ([discover.md](discover.md), section 3):
+   - Replace every `"FILL IN"` and look at every `check` comment.
+   - **Delete the `qdrant` block and the `nginx` block** to leave a qdrant and an nginx on this host
+     alone. With a block, `install`'s normal rule holds for that program: one that n8c did not install
+     is refused.
+   - Put the settings that the header lists as secrets into `/etc/n8nctl/secrets.yaml` under `n8nEnv`
+     (root:root 600; [install.md](install.md), section 3).
+   - A setting that points into the old `.n8n` folder must point at the same place under
+     `/var/lib/n8n/.n8n`, or go when it is n8n's default.
+   - Keep `n8n.version`, `n8n.port`, `n8n.listenAddress` and `n8n.domain` as n8n has them now.
+4. Look at the plan. It changes nothing:
+
+```bash
+sudo n8c ctl adopt --dry-run
+```
+
+It prints either every problem it found, as `ERROR preflight: …` with exit 1 (section 6), or the plan:
+
+```text
+preflight passed
+found n8n 2.49.9, run by the systemd unit n8n-hand.service as the user node, from /usr/lib/node_modules/n8n
+found n8n's files in /home/node/.n8n (12 MB)
+found the database n8n (80 MB) and its role n8n_user in the Postgres on this host
+Node.js v24.1.0 is used as it is, unless n8n 2.49.9 needs a newer release of the same major: then install updates it, which every program that uses it gets
+n8n package: the one in /usr/lib/node_modules/n8n is used as it is
+n8n is down from the stop of the old unit until the new one is ready, with the copy of 12 MB in between
+database role n8n_user: loses no rights
+memory limits: none now -> high 4G, max 5G
+settings that change (now -> after):
+  DB_POSTGRESDB_HOST: "localhost" -> "127.0.0.1"
+  …
+  N8N_USER_FOLDER: "/home/node" -> "/var/lib/n8n"
+settings carried by the config and the secrets file: GENERIC_TIMEZONE, N8N_LICENSE_ACTIVATION_KEY
+settings that n8n has now and loses: MY_SERVICE_TOKEN, N8N_METRICS
+  to keep one, stop here and put it in n8n.env of the config, or in n8nEnv of /etc/n8nctl/secrets.yaml when its value is a secret
+left as they are: /home/node/.n8n, the unit file of n8n-hand.service (disabled), /etc/default/n8n, every other database and program on this host
+would safety copy in /var/backups/n8n/adopt-20261213T030000Z: db.dump, the unit's files, /etc/default/n8n
+would mark the run as unfinished
+would encryption key: /etc/n8n/encryption-key
+would database password: /etc/n8n/n8n.env
+would n8n package, Node.js and swap: what install needs
+would stop and disable n8n-hand.service
+would n8n user and folders: /etc/n8n, /var/lib/n8n
+would copy /home/node/.n8n to /var/lib/n8n/.n8n, owned by n8n
+would record n8n and postgres in the state file
+would install: every step that is not done yet
+would check that n8n.service runs n8n and finish
+dry run: nothing changed
+```
+
+Read these lines before you go on:
+
+- **`settings that n8n has now and loses`**: the new n8n does not get them. Add each one you need to
+  the config or the secrets file, and run the dry run again.
+- **`settings that change`**: `n8c ctl` always writes these itself. A secret shows as `set`. Most say the
+  same thing in another form: the address of Postgres, n8n's folder, its public address,
+  `NODE_ENV=production`, `N8N_PROXY_HOPS` for the proxy in front. One can change what workflows do: with
+  `N8N_BLOCK_ENV_ACCESS_IN_NODE` set to `true`, expressions and Code nodes cannot read `$env`. That is the
+  default of n8n 2 and later; on an older n8n it is a change, so look for `$env` in your workflows first.
+- **`… holds a path …`**: a setting you carry points at a place outside n8n's old folder. The new n8n runs
+  as the user `n8n`, which must be able to read it there, and write it where n8n does.
+- **`memory limits: …`**: what `n8c ctl`'s unit allows n8n, from `n8n.memory…` in the config. At `max` the
+  system ends n8n and starts it again.
+- **`Postgres: apt adds the package …`**: see above.
+- **`n8n is down …`**: how much is copied while n8n is down.
+- **`the home of the user n8n becomes /var/lib/n8n`**, when the user `n8n` exists with another home: a
+  login with SSH keys or a cron job of that user no longer finds what is in the old home.
+- **`database role … loses …`**: `n8c ctl` takes `SUPERUSER`, `CREATEDB`, `CREATEROLE` and
+  `REPLICATION` from a role that is a superuser or whose password is stored as MD5. n8n does not need
+  them. The line has the SQL that gives them back.
+
+The dry run also works with an n8c from npm. The run itself needs the server binary.
+
+## 2. When n8n logs in as `postgres`
+
+`n8c ctl` never uses Postgres's own superuser, so `adopt` refuses that n8n. `postgres` is also the user
+n8n uses when `DB_POSTGRESDB_USER` is not set. Give n8n a role of its own first. The commands below use
+the database `n8n`, the schema `public` and the role `n8n_user`; change them to yours. Make a dump
+first:
+
+```bash
+sudo sh -c 'umask 077 && cd / && sudo -u postgres pg_dump -Fc -d n8n >/root/n8n-before-role.dump'
+```
+
+Stop n8n (`sudo systemctl stop <unit>`), then open the database with `sudo -u postgres psql -d n8n` and
+paste:
+
+```sql
+CREATE ROLE n8n_user LOGIN;
+ALTER DATABASE n8n OWNER TO n8n_user;
+GRANT ALL ON SCHEMA public TO n8n_user;
+DO $$
+DECLARE r record;
+BEGIN
+  FOR r IN SELECT c.oid::regclass AS name FROM pg_class c
+    WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f')
+      AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.objid = c.oid
+        AND d.deptype IN ('a', 'e', 'i') AND d.classid = 'pg_class'::regclass)
+  LOOP
+    EXECUTE format('ALTER TABLE %s OWNER TO n8n_user', r.name);
+  END LOOP;
+END $$;
+```
+
+Give the role a password of letters and digits. In the same `psql`, this asks for it and shows nothing:
+
+```text
+\password n8n_user
+```
+
+Put the role and its password into n8n's settings (`DB_POSTGRESDB_USER`, `DB_POSTGRESDB_PASSWORD`),
+start n8n, check that it works, and set `postgres.user` in the config to the role.
+
+## 3. Run it
+
+Pick a time when nobody uses n8n: executions that run at that moment are cut off, and webhooks get no
+answer. n8n is down while its files are copied and the new n8n starts. A folder with gigabytes of
+binary data takes minutes. The dump, Node.js and the n8n package come first, while the old n8n still
+runs.
+
+```bash
+sudo n8c ctl adopt
+```
+
+It prints the plan and asks `Proceed? [y/N]`; `--yes` skips the question. The last lines, after the
+status report:
+
+```text
+adopt complete: n8n 2.49.9 runs from n8c ctl's n8n.service, on the same database
+safety copy: /var/backups/n8n/adopt-20261213T030000Z (n8c never deletes it; it holds a dump of the database and the old n8n's settings files)
+no longer used; remove them once you are sure, after which there is no way back: the old unit file /etc/systemd/system/n8n-hand.service, /etc/default/n8n (it still holds the old n8n's settings, maybe its database password and key), the old folder /home/node/.n8n
+to go back to the old n8n: sudo n8c ctl adopt --undo
+next: sudo n8c ctl backup, then sudo n8c ctl status
+```
+
+The safety copy (root only) holds a dump of the database (`db.dump`), the old unit file and its
+drop-ins (`unit/…`), the files the unit reads settings from (`env/…`), n8n's `.env` if it had one
+(`dotenv`), and a record of what adopt found (`adopt.json`; no secrets). `backup` never deletes it. The
+settings files can hold the database password and the encryption key. A key that is only in n8n's own
+folder is not in the copy: it is in `/etc/n8n/encryption-key` and in the old place.
+
+The run goes on when the SSH session drops. Follow it with `sudo tail -f` on the log it names, in
+`/var/log/n8nctl`. Ctrl-C before the old n8n is stopped ends the run between two actions, and n8n was
+never down. From the stop on, Ctrl-C only prints a line: the run goes on until an n8n runs again. The same
+holds for `adopt --undo`.
+
+## 4. Check the result
+
+Log in to n8n, open a credential (which proves the encryption key), run a workflow, and call a webhook
+from outside. Then make the first backup and look at the report:
+
+```bash
+sudo n8c ctl backup
+```
+
+```bash
+sudo n8c ctl status
+```
+
+Before the first backup, `status` ends with `FAIL newest backup` and exit 1. A second program on n8n's
+port number at another address, such as a proxy on the public one, is a `FAIL` of `status` too: let the
+proxy listen on another port.
+
+`sudo n8c ctl install --dry-run` must end with `dry run: 0 steps would run, <N> already done`.
+
+When everything has worked for a while, remove what the closing lines name as no longer used. Do not
+forget the old unit's settings file, such as `/etc/default/n8n`: it still holds the database password, and
+the encryption key if you set it there. Without the old folder, the old unit file or the old package,
+`--undo` cannot work. A removed settings file is no obstacle: `--undo` puts it back from the safety copy.
+When the old n8n package is under `/usr/local`, remove it early, or the command `n8n` in a shell is still
+the old one: `/usr/local/bin` comes first in the PATH.
+
+## 5. Going back
+
+```bash
+sudo n8c ctl adopt --undo
+```
+
+It asks first, and takes `--dry-run`. Before it stops anything it checks that the old n8n has what it
+needs, and records that an undo has begun. When it cannot write that record, for example on a full disk,
+it stops there: `the undo could not be recorded …`, and `n8c ctl`'s n8n runs on. A settings file of the
+old unit that was removed comes back from the safety copy, with a line that says so. When its folder is
+gone too, the folder is made anew with mode 700 for root, since the file may hold secrets: give it the
+owner and mode it had if something else reads it. Then it stops `n8c ctl`'s n8n, puts the old unit and the
+home of the user `n8n` back, starts the old n8n and waits until it listens on its port. After that it
+disables the backup timer and clears the record.
+
+When the old n8n does not come up, what happens depends on whether the take-over had finished:
+
+- **It had**: `--undo` puts `n8c ctl`'s n8n back and starts it, `adopt --undo failed; n8n runs from n8c
+  ctl's n8n.service as before`, exit 1. Fix what the lines above it say and run it again, or stay. When
+  the old unit is `n8n.service` too, its file is not in its place now: the last line names the file that
+  the next `--undo` takes it from, which is where a change to the old unit goes.
+- **It had not** (a run that was cut off): there is no finished n8n of `n8c ctl`'s to put back. n8n may be
+  down, and `--undo` prints the lines that start the old one by hand (section 6).
+
+An `--undo` that was cut off can be finished in either direction. `sudo n8c ctl adopt --undo` tries the
+old n8n again. After a finished take-over, `sudo n8c ctl adopt` stays with `n8c ctl`'s n8n: it stops and
+disables the old unit and starts `n8c ctl`'s again. It copies nothing: n8n goes on with
+`/var/lib/n8n/.n8n` as it is, and what the old n8n wrote into its own folder in between stays there and is
+not carried. The config may have changed since the take-over. When this fails, it never starts the old
+n8n, and both commands can be run again.
+
+- The database is the same one all along. Workflows, credentials and executions that n8n stored since
+  the take-over are there.
+- Files that n8n wrote into `/var/lib/n8n/.n8n` since the take-over are not copied back: binary data on
+  disk and community nodes installed since then.
+- `--undo` never changes n8n's version. After an `n8c ctl upgrade` it depends on where the old n8n was:
+  - **In `/usr/lib/node_modules/n8n`**, the package that the upgrade replaced: the old unit runs the new
+    version from then on, on the same database. `--undo` goes back and says so in a `WARN` line.
+  - **In another folder**: that package is still the old version, which cannot run on the database of a
+    newer one, so `--undo` refuses. Install the new version there too, with the npm of that folder, and
+    run `--undo` again. Or go back to the old version first with `sudo n8c ctl rollback`, which loses
+    what n8n stored since the backup of that upgrade.
+
+It leaves these on the host and prints how to remove each: `/etc/n8n`, `/var/lib/n8n`, `n8c ctl`'s n8n
+package, `postgresql-contrib` when adopt added it, the units of the backup timer, the login rules that
+adopt added to `pg_hba.conf`, and the safety copy. It names only what is there. The rights that the
+database role lost and the database's old owner stay changed too; the lines have the SQL that sets them
+back. Remove `/etc/n8n` and `/var/lib/n8n` only when the old n8n does not use them.
+
+`sudo n8c ctl adopt` works again afterwards. It makes a new safety copy, copies n8n's files again and
+keeps the earlier copy as `/var/lib/n8n-before-adopt/<time>`, which `backup` does not archive. When
+`/var/lib/n8n` is a file system of its own, or the disk is full, the copy stays inside it as
+`.n8n.before-adopt-<time>` and is in every backup until you remove it. The closing lines name it. **It can
+hold the only copy** of the binary data and community nodes that n8n wrote during the first period under
+`n8c ctl`: look into it before you remove it.
+
+## 6. If something fails
+
+Exit codes: 0 done, planned, or nothing to adopt. 1 refused, failed or declined, or taken over with a
+failure in the status report. 2 usage, config or unexpected error.
+
+### Refusals
+
+`ERROR preflight: <problem>`, then `ERROR adopt stopped before changing anything`. Exit 1, nothing
+changed. Every problem is printed at once. Problems that `install` would have too are printed as
+`install` prints them ([install.md](install.md), section 8).
+
+| Message | What to do |
+| --- | --- |
+| `nothing to adopt: this host is already managed by n8c ctl …` (exit 0) | Nothing. Use `install`, `status` and the other commands |
+| `adopt must run as root (use sudo)` | Run it with `sudo` |
+| `no running n8n was found; …` | Start n8n: its settings are read from the running process |
+| `could not see whether n8n runs …`, `the environment of n8n … could not be read …`, `the user that n8n runs as could not be read …`, `adopt could not see the address …` | n8n was starting or stopping, or the host is too busy. Run adopt again |
+| `<N> n8n processes run here …` | Stop and disable the ones that are not the one to take over |
+| `n8n (pid N) runs in a container …` | Not supported. Move the data ([discover.md](discover.md), section 4) |
+| `… is not run by a systemd unit …`, `… of a user's own systemd …`, `… which is not a unit with a file on this host …` | Give n8n a unit in `/etc/systemd/system` first |
+| `<unit> starts another program … such as pm2 …` | Give n8n a unit of its own that starts it directly |
+| `… has a unit name with other characters …` | Rename the unit |
+| `the unit file of <unit> is /run/…, which systemd made itself and deletes …` | The unit was started with `systemd-run` or lives under `/run`, and is gone once it stops. Put a unit file in `/etc/systemd/system` |
+| `<units> would start <unit> again after adopt disabled it …` | Another unit, timer, path or socket starts the old n8n, so two would run on one database. Take the old unit out of it |
+| `cannot ask systemd what would start <unit> again …` | systemd gave no answer. Run adopt again |
+| `<unit> is enabled-runtime, only until the next reboot …`, `<unit> is linked-runtime …` | `systemctl disable` does not undo that. Run `sudo systemctl disable --runtime <unit>`, then `sudo systemctl enable <unit>`. For `linked-runtime`, put the unit file itself in `/etc/systemd/system` in between |
+| `<unit> may take for ever to stop: its TimeoutStopSec= is infinity …` | Set `TimeoutStopSec=` in the unit to a time, run `systemctl daemon-reload` |
+| `<path>, from which <unit> reads n8n's settings, is gone …` | The old n8n runs, but could not start again. Put the file back |
+| `<unit file> is a symbolic link …` | Put the file itself in its place, run `systemctl daemon-reload` |
+| `<drop-in> would also change n8c ctl's n8n.service …` | Remove that drop-in |
+| `n8n is run by <unit>, but … is there already …` | An unused `n8n.service` or its drop-ins are in the way. Remove them |
+| `n8n runs in queue mode here …`, `EXECUTIONS_MODE is queue in …` | `n8c ctl` runs n8n as one process. Let the queue finish, then change to the regular mode, in n8n and in the config |
+| `n8n reads settings from the files of N8N_CONFIG_FILES …`, `n8n reads <names> from files …` | Set those values in n8n's environment and restart n8n |
+| `<path>/.env, which n8n reads at start, could not be read …` | Make it a regular file of at most 1 MiB |
+| `n8n's database is sqlite …` | Not supported. Move the data ([discover.md](discover.md), section 4) |
+| `n8n's Postgres is on …`, `… listens on port …` | Only a Postgres on this host, port 5432, can be taken over |
+| `n8n's database is …`, `n8n's database user is …` | Set the config to it. For `postgres`: section 2 |
+| `… n8c ctl manages only names of lower-case letters, digits and _ …` | Such as `n8n-prod`. Stop n8n, rename with the SQL line it prints (a role with an MD5 password then needs its password set again), set the name in n8n's settings and in the config, start n8n |
+| `<name> in … points into n8n's old folder …` | Point the setting at the same place under `/var/lib/n8n/.n8n`, or take it out when it is n8n's default |
+| `DB_POSTGRESDB_SCHEMA is …`, `DB_TABLE_PREFIX is …` | Put the old value into `n8n.env`. n8n would otherwise start on empty tables |
+| `n8n's database password … is not set`, `n8n's database password has a character …` | Give the role a password of letters and digits, put it in n8n's settings, restart n8n |
+| `postgresql is not installed from Ubuntu packages …` | Not supported: Postgres in a container or from another source. With only a versioned package such as `postgresql-16`, adopt does not add `postgresql`: it brings this Ubuntu release's version, which can be a second cluster beside the one with your data |
+| `postgresql-contrib is not installed, and apt cannot say …` | Run `sudo apt-get update`, then adopt again |
+| `postgresql-contrib is not installed, and with it apt would change more …` | Install the one that fits the running Postgres yourself |
+| `Postgres does not accept connections …`, `cannot ask Postgres about …` | Look at `sudo -u postgres psql` and Postgres's log |
+| `the Postgres that psql reaches on this host listens on port …` | Several Postgres clusters run here, and the default one is not on 5432 |
+| `the database … does not exist …`, `the role … does not exist …` | Check `postgres.database` and `postgres.user` |
+| `the password of the role … is not the one n8n uses …` | `pg_hba.conf` lets n8n in without a password check. Set the role's password to n8n's |
+| `the role … cannot log in to … over 127.0.0.1 …` | Allow it in `pg_hba.conf` and reload Postgres |
+| `the role … is also logged in to …` | Another program uses the role and may need the rights it would lose. Give n8n its own role, as in section 2 |
+| `the role … is a superuser, which install ends, and … holds tables that another role owns …` | Give those tables to the role (the `DO` block in section 2) |
+| `the role … may use the schema … only because it is a superuser …` | Run the SQL line it prints, or the role loses n8n's tables with that right |
+| `n8n <a> runs here, and n8n.version in the config is <b> …` | Set `n8n.version` to the running version. Upgrade later |
+| `the version of the running n8n … could not be read …` | n8n was not installed from npm in the usual way. Not supported |
+| `n8n listens on port …`, `n8n listens on <address> …` | Make the config equal to what n8n does now |
+| `n8n's webhook address is …`, `n8n's editor address is …` | The address n8n gives out would change. Correct `n8n.domain`, or n8n's own setting |
+| `n8n is served under the path …`, `N8N_PATH is …` | A path prefix is not supported |
+| `n8n serves TLS itself …` | Put a proxy that ends TLS in front of n8n first |
+| `n8n's encryption key was not found …` | Look for `N8N_ENCRYPTION_KEY` and `.n8n/config` of n8n's user |
+| `… config with its encryption key, could not be read …` | Make `.n8n/config` a regular file with valid JSON |
+| `N8N_ENCRYPTION_KEY and the encryptionKey in … differ …` | Find out which one the credentials were saved with; remove the other |
+| `n8n's encryption key holds …, which systemd would change …` | [discover.md](discover.md), section 4, step 1 |
+| `/etc/n8n/encryption-key holds another key than n8n uses …` | Move that file away if no other n8n needs it |
+| `/etc/n8n/n8n.env exists …` | Move it, and change the unit that reads it |
+| `/var/lib/n8n, where n8c ctl keeps n8n's files, exists …`, `… is not a folder …` | Move what is there |
+| `n8n's files are in /var/lib/n8n already, but n8n runs as the user …` | Run the old n8n as the user `n8n` first |
+| `n8n's user folder is …`, `n8n's folder … does not exist …` | Check `N8N_USER_FOLDER` and the home of n8n's user |
+| `… here it is <home>; the user is not in /etc/passwd …` | Change the home of the user `n8n` yourself, or run n8n as another user |
+| `… here it is <home>; adopt cannot change the home while …` | End the user's other processes, such as a login |
+| `n8n <version> is installed in /usr/lib/node_modules/n8n …` | An unused n8n of another version is in `n8c ctl`'s place. Remove it |
+| `… but /usr/bin/n8n is missing …` | Install that version again with npm |
+| `<file> already has apt get Node.js from deb.nodesource.com …` | The Node.js for n8n is missing or too old, and a second NodeSource source would break `apt-get update`. Install or update `nodejs` from the source that is there, or remove that file |
+| `npm not found, but Node.js is installed …` | Install npm for that Node.js |
+| `not enough free disk on … for adopt …` | Free the space it names |
+
+### A failed run
+
+```text
+ERROR adopt failed at "<action>": <detail>
+```
+
+- **Before the old n8n was stopped**, it ran the whole time:
+  `nothing that n8n uses was changed; the old n8n runs as before`, or `the old n8n runs as before` with
+  what is left on the host.
+- **After that**, a take-over that has not finished puts the old n8n back by itself: `the old n8n runs
+  again from <unit>`. Fix what failed and run adopt again. It copies n8n's files again; the copy that the
+  failed run made is set aside (section 5).
+- **An `adopt` that was to stay with `n8c ctl`'s n8n** (section 5) never starts the old one. `nothing was
+  changed, and what ran before still runs` means just that. Otherwise n8n may be down, and it prints the
+  lines that start `n8c ctl`'s n8n by hand. Run them as root, in their order, then
+  `sudo n8c ctl adopt` again. When `n8c ctl`'s unit file is missing and could not be written, its n8n cannot
+  start: the lines then start the **old** n8n, and say so.
+- **`not done: <action>: <detail>`**: an n8n runs, but not everything is back, for example because the disk
+  is full. For the old n8n this can be its start at boot, the home of the user `n8n` (after a reboot it
+  would then use `/var/lib/n8n/.n8n`, `n8c ctl`'s copy), or the owner of a folder. Fix the cause and run
+  the command that the last line names, `sudo n8c ctl adopt --undo` or `sudo n8c ctl adopt`. Do not run
+  `install` and do not reboot before that has finished.
+- **`putting the old n8n back failed at "<action>": <detail>`**: n8n may be down. Run the printed lines
+  as root, in their order, then the command below them. A line whose work is done already can print
+  an error, which is expected.
+- **`n8n is taken over, but the status report has failures`**: the take-over is done and stays. Look at
+  the `FAIL` lines above.
+
+### An unfinished run
+
+When a run is killed or the host restarts in the middle, the old n8n may be stopped and disabled. The
+other commands that change the host then refuse, and `status` shows `FAIL unfinished adopt`:
+
+```text
+ERROR an adopt has not finished; run `sudo n8c ctl adopt` again to finish it, or `sudo n8c ctl adopt --undo` to go back
+```
+
+Run one of the two, but wait first until the program that the killed run had started, such as npm or `cp`,
+has ended; the lines have the command that shows it. Do not start the old unit by hand instead: depending on
+where the run was cut off, that starts it on `n8c ctl`'s copy of the files, or starts `n8c ctl`'s n8n, when
+both units are named `n8n.service`. The two commands find out how far the run came.
+
+| Message | What to do |
+| --- | --- |
+| `` an `adopt --undo` has not finished … `` | Run `sudo n8c ctl adopt --undo` again to go back. `sudo n8c ctl adopt` stays with `n8c ctl`'s n8n after a finished take-over and copies nothing (section 5); after one that had not finished, it takes the host over with a new copy of the old folder, unless `n8c ctl`'s n8n was the last one set up to run |
+| `/usr/bin/n8n is missing, which n8c ctl's n8n needs` (or another path) | `adopt` cannot stay with `n8c ctl`'s n8n without it. Put it back, or go back with `--undo` |
+| `<key> was … when the adopt began, and is … now …` | The config changed since the first run. Put the value back, or undo |
+| `/etc/n8n/… is missing, which the first run had written …` | Undo, then adopt again |
+| `n8n's unit has changed since the adopt that began at …` | Undo, then adopt again |
+| `/etc/systemd/system/n8n.service is neither n8c ctl's unit nor the old one in the safety copy …` | Somebody edited it since the take-over began. Both commands refuse, as a wrong guess could leave the host without n8n. When it is the old n8n's unit, run the two lines that it prints: the first keeps the original in the safety copy, as `n8n.service.original`, and with the second `--undo` goes back to the edited file |
+| `cannot check what n8c installed: … whether the adoption of … had finished is recorded there …` | Repair `/var/lib/n8nctl/state.json`, then run the command again |
+| `… its record /var/lib/n8nctl/pending/adopt cannot be read` | The next lines say how to restore it from the safety copy |
+
+### Refusals of `--undo`
+
+They end with `ERROR adopt --undo stopped before changing anything`.
+
+| Message | What to do |
+| --- | --- |
+| `the undo could not be recorded in …` | Free disk space, or fix what the line names, and run it again. `n8c ctl`'s n8n runs as before |
+| `there is nothing to undo …` | No adoption is recorded on this host |
+| `<path> is missing, which the old n8n needs` | The old unit file or folder was removed, or a settings file both in its place and in the safety copy. Put it back, or stay |
+| `the old n8n in <path> is missing …` | Install that version there again |
+| `n8n was upgraded to … since the take-over, and the old n8n in <path> is …` | The old package is older than the database now. Install the new version in `<path>` too, or run `sudo n8c ctl rollback` first |
+
+## 7. Known limits
+
+- Only n8n from npm under a unit of the system's systemd, with a Postgres from Ubuntu packages on this
+  host. Containers, pm2, SQLite, queue mode and a Postgres elsewhere are refused.
+- `N8N_PROXY_HOPS` becomes 1. With more than one proxy in front, n8n then sees the wrong client address.
+- A setting that holds a path, such as custom extensions or a binary data folder outside `.n8n`, keeps
+  pointing at the old place. The user `n8n` must be able to read it, and write it where n8n does. That
+  folder is not in `n8c ctl`'s backups.
+- What the old unit sets apart from the environment does not carry over: its memory limits,
+  `ExecStartPre=` and the like.
+- Settings files that the old unit names with a pattern (`EnvironmentFile=/etc/n8n.d/*.env`) are not in
+  the safety copy, and `--undo` does not look for them.
+- When adopt cannot set the home of the user `n8n` back, for example on a full disk, a drop-in under
+  `/run` gives it to the old unit until the next reboot. After a reboot the old n8n would use
+  `/var/lib/n8n/.n8n`, `n8c ctl`'s copy. Run `sudo n8c ctl adopt --undo` again before that.
+- The old unit gets twice its own `TimeoutStopSec=` plus a minute to stop (4 minutes with systemd's
+  default), and that time plus twice its `TimeoutStartSec=` to start (7 minutes). A unit without a start
+  limit counts as 15 minutes. One that takes longer counts as failed, although systemd may still finish it
+  later.
+- An old n8n that somebody starts by hand after a run was cut off, once `n8c ctl`'s unit is enabled, and
+  that has stopped again when `adopt` runs, is not noticed: what it wrote stays in its own folder. The
+  same holds after a way back that could record nothing, on a full disk, once the host was rebooted.
+- A `kill -9` in the very instant of a write can leave that write's temporary file beside the file, named
+  `<file>.tmp-<id>`, for example in `/var/lib/n8nctl/pending/`. Nothing reads it, and it can be removed.
+- A run that was cut off after it copied n8n's files, and before `n8c ctl`'s n8n was enabled, copies
+  them again when `adopt` goes on. The disk then needs room for a second copy. The first one is set aside
+  under `/var/lib/n8n-before-adopt/<time>`, and the closing lines name it.
+- Other databases in the same Postgres are not in `n8c ctl`'s backups.
+- With a `qdrant` or `nginx` block in the config, `install`'s normal rules apply to them: one that n8c
+  did not install is refused.
+- A host that loses power between the stop of the old n8n and the start of the new one comes up without
+  n8n, until you run `adopt` or `adopt --undo`.
+- `adopt --undo` needs the old unit file, the old `.n8n` folder and the old package. It does not use the
+  dump in the safety copy.
+- It was tried on a test host with Ubuntu 24.04 and an n8n installed by hand, not yet on other hosts.

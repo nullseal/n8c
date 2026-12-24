@@ -8,7 +8,7 @@ import { newerVersion, restoreStamp, runRestore } from "../../src/ctl/commands/r
 import { scramVerifier } from "../../src/ctl/modules/postgres.ts";
 import { QDRANT_KEY_PATH, QDRANT_STORAGE } from "../../src/ctl/templates/qdrant.ts";
 import { HOLD_PATH, UNFINISHED_PATH, unfinishedLines } from "../../src/ctl/core/unfinished.ts";
-import { ctxFor, exampleConfig } from "./helpers/helpers.ts";
+import { ctxFor, exampleConfig, noQdrantConfig } from "./helpers/helpers.ts";
 
 const DIR = "/var/backups/n8n";
 const NAME = "20261212T023000Z_2.49.9";
@@ -83,10 +83,11 @@ async function host(): Promise<FakeRunner> {
 
 async function restore(
   r: FakeRunner,
-  opts: { dbOnly?: boolean; dryRun?: boolean; name?: string } = {},
+  opts: { dbOnly?: boolean; dryRun?: boolean; name?: string; noQdrant?: boolean } = {},
 ) {
   const log = new MemoryLogger();
-  const code = await runRestore(ctxFor(r, log), opts.name ?? NAME, {
+  const cfg = opts.noQdrant ? noQdrantConfig() : exampleConfig();
+  const code = await runRestore(ctxFor(r, log, cfg), opts.name ?? NAME, {
     dbOnly: opts.dbOnly ?? false,
     dryRun: opts.dryRun ?? false,
     n8nReadyTimeoutMs: 50,
@@ -644,4 +645,91 @@ test("an operator's own drop-in folder of n8n.service keeps its mode", async () 
   await restore(r);
   assertEquals(r.dirs.get(dir), { mode: 0o700, owner: "root:root" });
   assertEquals(await r.listDir(dir), ["override.conf"]);
+});
+
+/** What a restore that leaves qdrant alone may run: nothing that names it. */
+function leftQdrantAlone(r: FakeRunner, lines: string[]) {
+  assert(!r.calls.some((c) => /qdrant(?!\.snapshot)|systemd-run/.test(c.line)));
+  assert(!r.fetchLog.some((f) => f.url.includes(":6333")));
+  assertEquals(lines.filter((l) => l.startsWith("run") && l.includes("qdrant")), []);
+  assertEquals(lines.filter((l) => l.startsWith("kept") && l.includes("qdrant")), []);
+}
+
+const WITHOUT_QDRANT_RUNS = [
+  "run   n8n: stop",
+  `run   postgres: keep n8n as n8n_pre_restore_${TS}, restore db.dump into a new n8n`,
+  `run   n8n files: keep /etc/n8n as /etc/n8n.pre-restore-${TS}, unpack etc-n8n.tar.gz`,
+  `run   n8n files: keep /var/lib/n8n as /var/lib/n8n.pre-restore-${TS}, unpack var-lib-n8n.tar.gz`,
+  "run   postgres: password of n8n_user from the restored /etc/n8n/n8n.env",
+  "run   n8n: start and wait until ready",
+];
+
+test("a backup with a qdrant snapshot and no qdrant block restores all but qdrant", async () => {
+  const r = await host();
+  // The snapshot is not read: a damaged one, of a newer qdrant, stands in nobody's way.
+  r.files.set(`${F}/qdrant.snapshot`, "damaged, longer than the manifest says");
+  r.files.set(`${F}/manifest.json`, manifest({ qdrantVersion: "1.19.0" }));
+  const res = await restore(r, { noQdrant: true });
+  assertEquals(upToStatus(res.lines), [
+    `NOTE ${NAME} holds a qdrant snapshot, but the config has no qdrant block; qdrant is left as it is`,
+    "preflight passed",
+    `restore from ${F}`,
+    ...WITHOUT_QDRANT_RUNS,
+    `restore complete from ${NAME}`,
+    `kept  the old database as n8n_pre_restore_${TS}: remove with: runuser -u postgres -- psql -c "DROP DATABASE n8n_pre_restore_${TS}"`,
+    `kept  /etc/n8n.pre-restore-${TS}: remove with: rm -rf /etc/n8n.pre-restore-${TS}`,
+    `kept  /var/lib/n8n.pre-restore-${TS}: remove with: rm -rf /var/lib/n8n.pre-restore-${TS}`,
+  ]);
+  leftQdrantAlone(r, res.lines);
+});
+
+test("a backup without a qdrant snapshot restores all but qdrant, with exit 0", async () => {
+  const r = await host();
+  const three = FILES.filter((f) => f !== "qdrant.snapshot");
+  r.files.delete(`${F}/qdrant.snapshot`);
+  r.files.set(
+    `${F}/manifest.json`,
+    manifest({
+      qdrantVersion: "none",
+      qdrantCollections: [],
+      files: Object.fromEntries(three.map((f) => [f, { size: f.length, sha256: SUM }])),
+    }),
+  );
+  // With the block the restore leaves qdrant alone; status then checks it as always.
+  r.on(/^systemctl show (n8n|qdrant) /, { stdout: "LoadState=loaded\nActiveState=active\n" });
+  const res = await restore(r);
+  assertEquals(upToStatus(res.lines).slice(0, 10), [
+    `NOTE ${NAME} holds no qdrant snapshot; qdrant is left as it is`,
+    "preflight passed",
+    `restore from ${F}`,
+    ...WITHOUT_QDRANT_RUNS,
+    `restore complete from ${NAME}`,
+  ]);
+  assertEquals(res.lines.filter((l) => l.startsWith("kept") && l.includes("qdrant")), []);
+  assert(!r.calls.some((c) => /^(systemctl (stop|start) qdrant|systemd-run )/.test(c.line)));
+  assert(!r.calls.some((c) => c.line.includes("/var/lib/qdrant/snapshots")));
+
+  // Without the block neither side has a qdrant, and there is nothing to say about one.
+  const both = await host();
+  both.files.set(`${F}/manifest.json`, r.files.get(`${F}/manifest.json`)!);
+  const quiet = await restore(both, { noQdrant: true, dryRun: true });
+  assertEquals(quiet.code, 0, quiet.lines.join("\n"));
+  assert(!quiet.lines.some((l) => l.includes("qdrant")), quiet.lines.join("\n"));
+});
+
+test("the record of a killed restore names no qdrant folder it did not put aside", async () => {
+  const r = await host();
+  r.on(/^pg_restore /, { code: 1, stderr: "broken" });
+  let kept: string[] = [];
+  const write = r.writeFile.bind(r);
+  r.writeFile = (path, content, opts) => {
+    if (path === UNFINISHED_PATH) kept = JSON.parse(content).kept;
+    return write(path, content, opts);
+  };
+  assertEquals((await restore(r, { noQdrant: true })).code, 1);
+  assertEquals(kept, [
+    `the database n8n_pre_restore_${TS}`,
+    `/etc/n8n.pre-restore-${TS}`,
+    `/var/lib/n8n.pre-restore-${TS}`,
+  ]);
 });

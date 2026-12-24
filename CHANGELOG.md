@@ -1,5 +1,83 @@
 # Changelog
 
+## 0.9.0
+
+### Upgrading from 0.8.2: what you will notice
+
+- **Nothing changes for n8c's own commands, and nothing on a host that `n8c ctl install` set up.** With
+  the new binary on a host that 0.8.2 installed, `install --dry-run` shows `0 steps would run`, and an
+  `install` changes no file.
+- **Put the new binary on the host before you use the new config keys.** 0.8.x refuses a config without
+  the `qdrant` block (`config: qdrant: Required`) and one with `n8n.env`
+  (`config: n8n: Unrecognized key(s) in object: 'env'`).
+- **`install` now reads `/etc/n8nctl/secrets.yaml` whenever the file is there.** 0.8.x read it only with
+  an `n8n.smtp` block. A file with an unknown key or invalid YAML is refused now, also without that
+  block.
+- **`install` refuses one host that it used to break:** Node.js is missing or too old, and another apt
+  source file already names NodeSource (see Fixed).
+- `status` gets a line `unfinished adopt` only while an `adopt` or an `adopt --undo` has not finished.
+- The state file gets new entries only on a host that `adopt` took over. A 0.8.x binary still reads
+  such a file and keeps them.
+- No change to n8c's database schema, and no new dependency.
+
+### Added
+
+- **`n8c ctl adopt` takes over an n8n that was installed by hand, and its Postgres.** It is for a host
+  where n8n is from npm, a systemd unit runs it, and its database is in a Postgres from Ubuntu packages
+  on the same host, port 5432. The data stays where it is: the same database, role and password, the
+  same encryption key, a copy of n8n's files. Afterwards `install`, `status`, `backup`, `restore`,
+  `upgrade` and `rollback` work on the host as on one that `install` set up. Guide:
+  [docs/ctl/adopt.md](docs/ctl/adopt.md).
+  - `adopt --dry-run` changes nothing and prints the plan: what it found, the settings that change,
+    are carried or are lost, the rights the database role loses, and what is left alone.
+  - Before any change it writes a safety copy into the backup folder: a dump of the database, the old
+    unit file with its drop-ins, and the files the unit reads settings from.
+  - `adopt --undo` goes back to the old n8n. A run that fails after the old n8n stopped goes back by
+    itself. A run that was cut off is finished by `adopt` or taken back by `adopt --undo`; until then
+    the other commands refuse. `--undo` never changes n8n's version: after an `upgrade`, an old unit
+    that ran the package in `/usr` runs the new version, and `--undo` says so.
+  - It leaves alone: other databases and roles in the same Postgres, and every other program on the
+    host, such as MongoDB, qdrant or nginx. It never changes n8n's version.
+  - It refuses before any change, each with a reason and what to do: SQLite, n8n in a container or
+    under pm2, queue mode, a Postgres on another host, n8n logging in as `postgres`, another n8n
+    version in the config than the running one, and an encryption key that systemd would change.
+  - It runs only from the server binary; `--dry-run` works on Node.js too. `n8c mcp` does not expose it.
+- **`n8n.env` in the config carries more settings of n8n** into `/etc/n8n/n8n.env`, which `install`
+  writes whole. A setting whose value is a secret goes into `/etc/n8nctl/secrets.yaml` under `n8nEnv`
+  instead. The config refuses a name that `install` writes itself, a name that looks like a secret
+  (such as `X_API_KEY` or `PGPASSWORD`), and a name that is in both files.
+- **The `qdrant` block of the config is optional.** Without it, `install` neither installs nor checks a
+  qdrant, `status` has no qdrant lines and does not look at ports 6333 and 6334, and a backup holds no
+  qdrant snapshot (its manifest says `"qdrantVersion": "none"`). A qdrant that runs on the host for
+  other uses is left alone. `restore` and `rollback` leave qdrant as it is, with a `NOTE`, when the
+  config has no block or the backup no snapshot.
+- `n8c ctl discover` writes an `n8n.env` block with the settings of the running n8n that `n8c ctl` does
+  not write itself. It writes no value of a setting that looks like a secret, and none of an address
+  with a user or password in it: the header names each, for `n8nEnv`.
+- `npm run e2e:ctl:adopt`: a host installed by hand with real data, in Docker, then the take-over, the
+  way back, failures and kills.
+
+### Changed
+
+- `n8c ctl install` installs only the Postgres packages that are missing. Naming one that is there
+  would have apt upgrade it.
+- `n8c ctl discover` reads a quoted value over several lines in n8n's `.env`.
+
+### Fixed
+
+- `n8c ctl install` broke `apt-get update` on a host where NodeSource's own setup script had run: it
+  wrote a second apt source for NodeSource with another key (`Conflicting values set for option
+  Signed-By`). When Node.js is missing or too old there, `install` now refuses before any change and
+  says what to do. A file at n8c's own path, `/etc/apt/sources.list.d/nodesource.list`, is written as
+  before.
+
+### Known limits
+
+- `adopt` was tried on a test host with Ubuntu 24.04 and an n8n installed by hand, in Docker, not yet
+  on other hosts and not on Ubuntu 22.04. Try `adopt --dry-run` first; it changes nothing.
+- `adopt` takes over only n8n and its Postgres on the same host. Its other limits are in
+  [docs/ctl/adopt.md](docs/ctl/adopt.md#7-known-limits).
+
 ## 0.8.2
 
 ### Upgrading from 0.8.1: what you will notice
