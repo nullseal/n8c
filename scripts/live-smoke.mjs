@@ -12,7 +12,7 @@
 // context); the first run of a version pulls its n8nio/n8n image (about 2 GB).
 // Checks for features an n8n version lacks are adjusted by version: no workflow
 // description before 2.16, no archive endpoint before 2.15, no settings.timeSavedMode
-// before 2.33. The check of a trigger that cannot start goes by what this n8n does:
+// before 2.33, no endpoint for the columns of a data table before 2.19. The check of a trigger that cannot start goes by what this n8n does:
 // it reports the start (3.7+), refuses the publish at once, or does neither. Exits 1
 // when any check fails. The full log (every n8c command and its output) goes to a
 // temp folder.
@@ -34,6 +34,7 @@ const atLeast = (maj, min) => MAJ > maj || (MAJ === maj && MIN >= min);
 // creating and take it when updating, which is how n8c sends it.
 const HAS_DESCRIPTION = atLeast(2, 16);
 const HAS_ARCHIVE = atLeast(2, 15);     // POST /workflows/{id}/archive arrived in 2.15
+const HAS_TABLE_COLUMNS = atLeast(2, 19); // POST /data-tables/{id}/columns
 const HAS_TIME_SAVED_MODE = atLeast(2, 33); // settings.timeSavedMode: older n8n refuses the key
 const CLI = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 if (!existsSync(CLI)) { console.error(`${CLI} not found: run \`npm run build\` first`); process.exit(2); }
@@ -163,7 +164,7 @@ let ALL_SCOPES = [];
 await step(`start n8n ${TAG} in Docker and bootstrap it`, async () => {
   try { docker(['rm', '-f', CONTAINER]); } catch {}
   docker(['run', '-d', '--name', CONTAINER, '-p', `127.0.0.1:${PORT}:5678`,
-    ...['N8N_DIAGNOSTICS_ENABLED=false', 'N8N_VERSION_NOTIFICATIONS_ENABLED=false', 'N8N_TEMPLATES_ENABLED=false',
+    ...['N8N_LISTEN_ADDRESS=0.0.0.0', 'N8N_DIAGNOSTICS_ENABLED=false', 'N8N_VERSION_NOTIFICATIONS_ENABLED=false', 'N8N_TEMPLATES_ENABLED=false',
       'N8N_PERSONALIZATION_ENABLED=false', 'N8N_DYNAMIC_BANNERS_ENABLED=false', 'N8N_SECURE_COOKIE=false',
       'GENERIC_TIMEZONE=UTC', 'TZ=UTC'].flatMap((e) => ['-e', e]),
     `n8nio/n8n:${TAG}`]);
@@ -706,6 +707,160 @@ await step('a published workflow whose trigger cannot start: apply reports what 
   for (let i = 0; ; i++) { try { await api('DELETE', `/workflows/${w.id}`); break; } catch (e) { if (e.status !== 409 || i >= 90) throw e; await sleep(1000); } }
   for (const c of (await credentials()).filter((x) => x.name === 'Smoke Bot')) await api('DELETE', `/credentials/${c.id}`);
   check('the workflow and its credential are off n8n again', !(await workflows()).some((x) => x.id === w.id) && !(await credentials()).some((x) => x.name === 'Smoke Bot'));
+});
+
+// ---------- a project of its own ----------
+async function freshProject(name, extra = {}) {
+  const dir = join(RUN_DIR, name); mkdirSync(dir);
+  await n8c(dir, ['init']);
+  editJson(join(dir, 'n8c.config.json'), (c) => ({ ...c, n8nVersion: API, ...extra }));
+  return dir;
+}
+function flatWorkflow(dir, localId, metadata, nodes, active = true) {
+  const d = join(dir, 'n8c', 'workflows', localId); mkdirSync(d, { recursive: true });
+  writeFileSync(join(d, 'metadata.json'), JSON.stringify(metadata, null, 2) + '\n');
+  writeFileSync(join(d, 'apply.ts'), `export default ${JSON.stringify({ name: metadata.name, active, nodes, connections: {}, settings: { executionOrder: 'v1' } }, null, 2)};\n`);
+  return join(d, 'metadata.json');
+}
+const HOURLY = { id: 'hourly', name: 'Every Hour', type: 'n8n-nodes-base.scheduleTrigger', typeVersion: 1.2, position: [0, 0], parameters: { rule: { interval: [{ field: 'hours', hoursInterval: 1 }] } } };
+const releaseHash = async (dir, message) => new RegExp(`^[* ] ([0-9a-f]{8}): ${message}$`, 'm').exec((await n8c(dir, ['list', '--pipe'])).out)?.[1];
+const byName = async (name) => { const w = (await workflows()).find((x) => x.name === name); return w && getWf(w.id); };
+// An API key without the scopes that match, or undefined where this n8n does not hold keys to their scopes.
+async function keyWithout(scopes, path) {
+  const k = (await rest('POST', '/rest/api-keys', { label: `n8c-smoke-${randomBytes(3).toString('hex')}`, expiresAt: null, scopes: ALL_SCOPES.filter((s) => !scopes.test(s)) }))?.data;
+  const key = k?.rawApiKey ?? k?.apiKey;
+  const { status } = await fetch(`${BASE}/api/v1${path}`, { headers: { 'X-N8N-API-KEY': key } });
+  return status === 403 ? key : undefined;
+}
+
+await step('workflow tags: created, compared, changed alone, pulled, restored, and never deleted', async () => {
+  const T = await freshProject('tags');
+  const names = (w) => (w?.tags ?? []).map((t) => t.name).sort().join();
+  const tagNames = async () => (await all('/tags')).map((t) => t.name).filter((n) => n.startsWith('smoke-')).sort().join();
+  const meta = flatWorkflow(T, 'tagged', { name: 'Smoke Tagged', tags: ['smoke-b', 'smoke-a'] }, [HOURLY]);
+  flatWorkflow(T, 'plain', { name: 'Smoke Untagged' }, [HOURLY]);
+  const p = await plan(T);
+  check('plan lists the tags of a new workflow', p.changes.length === 2 && /tags: \+ smoke-a, \+ smoke-b/.test(p.r.out), p.r.out);
+  const a = await n8c(T, ['apply', '-m', 'tags-1']);
+  const w1 = await byName('Smoke Tagged');
+  check('apply creates both tags and sets them; the workflow is published', a.code === 0 && names(w1) === 'smoke-a,smoke-b' && await tagNames() === 'smoke-a,smoke-b' && published(w1), `${names(w1)} ${a.out}`);
+  const p2 = await plan(T);
+  check('plan afterwards is clean', p2.changes.length === 0, p2.changes.join('; '));
+
+  editJson(meta, (m) => ({ ...m, tags: ['smoke-b', 'smoke-c'] }));
+  const p3 = await plan(T);
+  check('a change of tags plans as (tags), with the names', p3.changes.join() === 'update workflows Smoke Tagged (tags)' && /tags: \+ smoke-c, - smoke-a/.test(p3.r.out), p3.r.out);
+  const a3 = await n8c(T, ['apply', '-m', 'tags-2', '--debug']);
+  const w3 = await byName('Smoke Tagged');
+  check('apply sends the tags alone', a3.code === 0 && a3.calls.filter((c) => !c.startsWith('GET')).join() === `POST /api/v1/tags,PUT /api/v1/workflows/${w1.id}/tags`, a3.calls.join(' | '));
+  check('n8n has them, on the same version of the workflow; the tag no workflow has any more is still there', names(w3) === 'smoke-b,smoke-c' && w3.versionId === w1.versionId && w3.updatedAt === w1.updatedAt && await tagNames() === 'smoke-a,smoke-b,smoke-c', `${names(w3)} | ${await tagNames()}`);
+
+  const clone = await freshProject('tags-clone');
+  const pl = await n8c(clone, ['pull', '-y']);
+  const metas = tree(join(clone, 'n8c', 'workflows')).filter((f) => f.endsWith('metadata.json')).map((f) => JSON.parse(readFileSync(join(clone, 'n8c', 'workflows', f), 'utf8')));
+  check('pull writes the names, sorted, and no key for a workflow without tags', pl.code === 0 && JSON.stringify(metas.find((m) => m.name === 'Smoke Tagged')) === '{"name":"Smoke Tagged","tags":["smoke-b","smoke-c"]}' && !('tags' in metas.find((m) => m.name === 'Smoke Untagged')), JSON.stringify(metas));
+  const p4 = await plan(clone);
+  check('plan right after the pull has no workflow changes', p4.changes.filter((c) => c.includes(' workflows ')).length === 0, p4.changes.join('; '));
+
+  editJson(meta, ({ tags: _, ...m }) => m);
+  const p5 = await plan(T);
+  check('files that name no tags leave them alone: plan is clean', p5.changes.length === 0, p5.changes.join('; '));
+  const r = await n8c(T, ['restore', await releaseHash(T, 'tags-1'), '--apply']);
+  check('restore --apply puts the tags back as the release had them', r.code === 0 && names(await byName('Smoke Tagged')) === 'smoke-a,smoke-b', `${names(await byName('Smoke Tagged'))} ${r.out}`);
+
+  const narrow = await keyWithout(/^(tag|workflowTags):/, '/tags');
+  if (!narrow) info('skipped: this n8n does not hold an API key to its scopes');
+  else {
+    editJson(meta, (m) => ({ ...m, tags: ['smoke-d'] }));
+    editJson(join(T, 'n8c', 'workflows', 'plain', 'metadata.json'), (m) => ({ ...m, description: 'changed' }));
+    await plan(T);
+    const n = await n8c(T, ['apply'], { N8N_API_KEY: narrow });
+    check('a key without the tag scopes: the row fails with the scopes named, and the other workflow deploys', n.code === 1 && /Smoke Tagged — .*its tags were not set: n8n refuses the API key \(403\) — it needs the scopes tag:list, tag:create and workflowTags:update/.test(n.out) && /1 applied, 1 failed/.test(n.out), n.out);
+  }
+  for (const name of ['Smoke Tagged', 'Smoke Untagged']) { const w = await byName(name); await api('POST', `/workflows/${w.id}/${API === '3' ? 'unpublish' : 'deactivate'}`); }
+});
+
+await step('data tables: created, extended, renamed, used by a workflow, pulled and restored; rows and columns are never lost', async () => {
+  const D = await freshProject('tables');
+  const define = (dir, id, name, columns) => {
+    const d = join(dir, 'n8c', 'data-tables', id); mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, 'metadata.json'), JSON.stringify({ name }) + '\n');
+    writeFileSync(join(d, 'apply.ts'), `export default ${JSON.stringify({ name, columns: columns.map((c) => { const [n, type = 'string'] = c.split(':'); return { name: n, type }; }) })};\n`);
+  };
+  const tables = async () => (await all('/data-tables')).filter((t) => t.name.startsWith('Smoke '));
+  const tableOf = async (name) => (await tables()).find((t) => t.name === name);
+  const shape = (t) => [...(t?.columns ?? [])].sort((x, y) => x.index - y.index).map((c) => `${c.name}:${c.type}`).join();
+  const rows = async (id) => (await all(`/data-tables/${id}/rows`)).map((r) => [r.sku, r.qty].join()).sort().join(' ');
+  const noTableWrites = (r) => !r.calls.some((c) => /\/rows/.test(c) || /^DELETE \S*data-tables/.test(c));
+  const token = '{{n8c:dataTable:orders}}';
+  const READ = { id: 'read', name: 'Read Orders', type: 'n8n-nodes-base.dataTable', typeVersion: 1, position: [220, 0], parameters: { operation: 'get', dataTableId: { __rl: true, mode: 'list', value: token }, returnAll: true } };
+
+  define(D, 'orders', 'Smoke Orders', ['sku', 'qty:number', 'due:date', 'open:boolean']);
+  flatWorkflow(D, 'reader', { name: 'Smoke Reader' }, [HOURLY, READ]);
+  const p = await plan(D);
+  check('plan: create the table and the workflow that uses it', p.changes.length === 2 && p.changes.includes('create dataTables Smoke Orders'), p.changes.join('; ') || p.r.out);
+  const a = await n8c(D, ['apply', '-m', 'tables-1', '--debug']);
+  const t1 = await tableOf('Smoke Orders');
+  check('apply creates it with its columns in order', a.code === 0 && shape(t1) === 'sku:string,qty:number,due:date,open:boolean', `${shape(t1)} ${a.out}`);
+  check('the workflow has the ID of the table made in the same apply', (await byName('Smoke Reader'))?.nodes.find((n) => n.name === 'Read Orders')?.parameters?.dataTableId?.value === t1?.id);
+  const p2 = await plan(D);
+  check('plan afterwards is clean', p2.changes.length === 0, p2.changes.join('; '));
+
+  await api('POST', `/data-tables/${t1.id}/rows`, { data: [{ sku: 'one', qty: 1 }, { sku: 'two', qty: 2 }] });
+  if (!HAS_TABLE_COLUMNS) {
+    define(D, 'orders', 'Smoke Orders', ['sku', 'note', 'qty:number', 'due:date', 'open:boolean']);
+    await plan(D);
+    const no = await n8c(D, ['apply']);
+    check('n8n before 2.19: a new column fails the row, which says to add it in n8n', no.code === 1 && /this n8n cannot add a column to a data table through its API \(n8n can from 2\.19 on\) — add the column "note" \(string\) in n8n/.test(no.out), no.out);
+  }
+  const note = HAS_TABLE_COLUMNS ? ['note'] : [];
+  define(D, 'orders', 'Smoke Sales', ['sku', ...note, 'qty:number', 'due:date', 'open:boolean']);
+  const p3 = await plan(D);
+  check(`plan: the new name${HAS_TABLE_COLUMNS ? ' and the new column' : ''}`, p3.changes.join() === `update dataTables Smoke Sales (name${HAS_TABLE_COLUMNS ? ',column note' : ''})`, p3.changes.join('; ') || p3.r.out);
+  const a3 = await n8c(D, ['apply', '-m', 'tables-2', '--debug']);
+  const t3 = await tableOf('Smoke Sales');
+  check(`apply renames the same table${HAS_TABLE_COLUMNS ? ' and adds the column in its place' : ''}`, a3.code === 0 && t3?.id === t1.id && shape(t3) === ['sku:string', ...note.map((n) => `${n}:string`), 'qty:number', 'due:date', 'open:boolean'].join(), `${shape(t3)} ${a3.out}`);
+  check('the rows are as they were', await rows(t1.id) === 'one,1 two,2', await rows(t1.id));
+
+  define(D, 'orders', 'Smoke Sales', ['sku', ...note, 'due:date', 'open:boolean']);
+  const p4 = await plan(D);
+  check('a column taken out of the files stays: no change, and plan says so', p4.changes.length === 0 && /column "qty" is on n8n and not in the files\. n8c leaves it there/.test(p4.r.out), p4.r.out);
+  define(D, 'orders', 'Smoke Sales', ['sku', ...note, 'qty', 'due:date', 'open:boolean']);
+  const p5 = await n8c(D, ['plan']);
+  check('another type for a column stops the plan', p5.code !== 0 && /column "qty" is number on n8n and string in the files/.test(p5.out), p5.out);
+  rmSync(join(D, 'n8c', 'data-tables', 'orders'), { recursive: true });
+  flatWorkflow(D, 'reader', { name: 'Smoke Reader' }, [HOURLY]);
+  const p6 = await plan(D, ['--destroy']);
+  check('without a folder the table stays, also with --destroy', !p6.changes.some((c) => c.includes('dataTables')) && /has no folder any more, and stays on n8n/.test(p6.r.out), p6.changes.join('; '));
+
+  const clone = await freshProject('tables-clone');
+  const pl = await n8c(clone, ['pull', '-y', '--debug']);
+  const files = Object.fromEntries(tree(join(clone, 'n8c')).map((f) => [f, readFileSync(join(clone, 'n8c', f), 'utf8')]));
+  const own = Object.entries(files).find(([f, text]) => f.startsWith('data-tables/') && f.endsWith('apply.ts') && text.includes('Smoke Sales'));
+  const localId = own?.[0].split('/')[1];
+  check('pull writes the definition, and no row or ID', pl.code === 0 && /"qty"/.test(own?.[1] ?? '') && !Object.values(files).some((text) => text.includes(t1.id)), own?.[1] ?? pl.out);
+  check('pulled workflows name the table by its folder', Object.values(files).some((text) => text.includes(`{{n8c:dataTable:${localId}}}`)));
+  const p7 = await plan(clone);
+  check('plan right after the pull has no change of a table or workflow', p7.changes.filter((c) => / (workflows|dataTables) /.test(c)).length === 0, p7.changes.join('; '));
+
+  const r = await n8c(D, ['restore', await releaseHash(D, 'tables-1'), '--apply', '--debug']);
+  const t4 = await tableOf('Smoke Orders');
+  check('restore --apply brings the name back, and keeps the column added since and every row', r.code === 0 && t4?.id === t1.id && shape(t4) === shape(t3) && await rows(t1.id) === 'one,1 two,2', `${shape(t4)} ${r.out}`);
+  await api('DELETE', `/data-tables/${t1.id}`);
+  const p8 = await plan(D);
+  const a8 = await n8c(D, ['apply', '--debug']);
+  const t5 = await tableOf('Smoke Orders');
+  check('a table deleted on n8n is made again, and the workflow gets its new ID in the same apply', p8.changes.length === 2 && a8.code === 0 && !!t5 && t5.id !== t1.id && (await byName('Smoke Reader')).nodes.find((n) => n.name === 'Read Orders')?.parameters.dataTableId.value === t5.id, `${p8.changes.join('; ')} ${a8.out}`);
+  check('n8c asked for no rows and deleted nothing of a table', [a, a3, pl, r, a8].every(noTableWrites));
+
+  const narrow = await keyWithout(/^dataTable/, '/data-tables');
+  if (!narrow) info('skipped: this n8n does not hold an API key to its scopes');
+  else {
+    const n = await n8c(D, ['plan'], { N8N_API_KEY: narrow });
+    check('a key without the data table scopes: plan goes on, and names them', n.code === 0 && /the data tables in the files are not deployed: the API key may not list them \(403\) — it needs the scopes dataTable:list/.test(n.out), n.out);
+  }
+  const reader = await byName('Smoke Reader');
+  await api('POST', `/workflows/${reader.id}/${API === '3' ? 'unpublish' : 'deactivate'}`);
 });
 
 await step('a wrong API key fails loudly', async () => {

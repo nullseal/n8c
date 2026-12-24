@@ -152,6 +152,27 @@ const extraSettings = z.record(z.string(), z.unknown(), {
   }
 }).transform((settings) => settings as Record<string, string>);
 
+/** Which folder of `backup.qdrant` cannot be where it is, and why. One that is not known is left out. */
+export function handFolderProblems(
+  hand: { storagePath?: string; snapshotsPath?: string },
+  backupDirectory: string,
+): ["storagePath" | "snapshotsPath", string][] {
+  const out: ["storagePath" | "snapshotsPath", string][] = [];
+  const { storagePath, snapshotsPath } = hand;
+  if (storagePath !== undefined && snapshotsPath !== undefined && isIn(snapshotsPath, storagePath)) {
+    out.push(["snapshotsPath", "must not be in storagePath, which a restore replaces"]);
+  }
+  // A restore renames n8n's folders aside, and `backup` deletes old backups.
+  const trees = ["/etc/n8n", "/var/lib/n8n", backupDirectory];
+  for (const key of ["storagePath", "snapshotsPath"] as const) {
+    const path = hand[key];
+    if (path === undefined) continue;
+    const tree = trees.find((t) => isIn(path, t) || isIn(t, path));
+    if (tree) out.push([key, `must not be, hold or be in ${tree}`]);
+  }
+  return out;
+}
+
 /** What `backup.qdrant` cannot be together with the rest of the config: the key in it, and why. */
 function handQdrantProblems(cfg: Config): [string[], string][] {
   const hand = cfg.backup.qdrant;
@@ -159,17 +180,10 @@ function handQdrantProblems(cfg: Config): [string[], string][] {
   const out: [string[], string][] = [];
   if (cfg.qdrant) {
     out.push([[], "cannot stand beside the qdrant block, which means that n8c installs qdrant and " +
-      "backs it up; keep the one that is true for this host"]);
+      "backs it up; keep the one that is true for this host: to have adopt take that qdrant over, keep " +
+      "the qdrant block and delete backup.qdrant"]);
   }
-  if (isIn(hand.snapshotsPath, hand.storagePath)) {
-    out.push([["snapshotsPath"], "must not be in storagePath, which a restore replaces"]);
-  }
-  // A restore renames n8n's folders aside, and `backup` deletes old backups.
-  const trees = ["/etc/n8n", "/var/lib/n8n", cfg.backup.directory];
-  for (const key of ["storagePath", "snapshotsPath"] as const) {
-    const tree = trees.find((t) => isIn(hand[key], t) || isIn(t, hand[key]));
-    if (tree) out.push([[key], `must not be, hold or be in ${tree}`]);
-  }
+  for (const [key, why] of handFolderProblems(hand, cfg.backup.directory)) out.push([[key], why]);
   return out;
 }
 
@@ -216,8 +230,9 @@ const ConfigSchema = z.object({
       const problem = ABS_PATH.test(dir) ? backupDirectoryProblem(dir) : ABS_PATH_MESSAGE;
       if (problem) c.addIssue({ code: z.ZodIssueCode.custom, message: problem });
     }),
-    keep: z.number().int().min(1),
-    schedule: line,
+    // Both optional, with no default: n8c takes and deletes backups by itself only when told to.
+    keep: z.number().int().min(1).optional(),
+    schedule: line.optional(),
     // Optional: a qdrant that n8c did not install, for backup, restore and rollback only.
     qdrant: z.object({
       unit: serviceName,

@@ -208,6 +208,29 @@ export abstract class N8nClientBase {
   async deleteWorkflow(id: string): Promise<any> { return this.req('DELETE', `/api/v1/workflows/${id}`); }
   async archiveWorkflow(id: string): Promise<any> { return this.req('POST', `/api/v1/workflows/${id}/archive`); }
 
+  async listTags(): Promise<any[]> { return this.reqAll('/api/v1/tags'); }
+  async createTag(name: string): Promise<any> { return this.req('POST', '/api/v1/tags', { name }); }
+  // Replaces a workflow's tags. n8n leaves its updatedAt and its version as they are.
+  async setWorkflowTags(id: string, tagIds: string[]): Promise<any> { return this.req('PUT', `/api/v1/workflows/${id}/tags`, tagIds.map((t) => ({ id: t }))); }
+
+  // Data tables: definitions only. n8c calls no endpoint that reads or writes rows, and
+  // none that deletes a table or a column. n8n 2.7 to 2.10 list the key's personal
+  // project alone; no version needs telling which project is meant, as each table says it.
+  async listDataTables(): Promise<any[]> {
+    const all = await this.reqAll('/api/v1/data-tables?sortBy=name%3Aasc');
+    return this.projectId ? all.filter((t) => t.projectId === this.projectId) : all;
+  }
+  async createDataTable(table: { name: string; columns: { name: string; type: string }[] }): Promise<any> {
+    const made = await this.req('POST', '/api/v1/data-tables', this.projectId ? { ...table, projectId: this.projectId } : table);
+    if (this.projectId && made?.id && made.projectId !== this.projectId) {
+      // status: an answer that says what n8n did, so no lost one (see noClearAnswer).
+      throw Object.assign(new Error(`n8n made this data table (ID ${made.id}) in the API key's personal project, not in n8nProjectId ${this.projectId}: n8n before 2.18 takes no project for one. n8c deletes no data table — move it in n8n, or delete it there`), { status: 201 });
+    }
+    return made;
+  }
+  async renameDataTable(id: string, name: string): Promise<any> { return this.req('PATCH', `/api/v1/data-tables/${id}`, { name }); }
+  async addDataTableColumn(id: string, column: { name: string; type: string; index: number }): Promise<any> { return this.req('POST', `/api/v1/data-tables/${id}/columns`, column); }
+
   async listCredentials(): Promise<any[]> { return this.reqAll('/api/v1/credentials'); }
   // The JSON Schema for a credential type's `data` fields — the only way to learn
   // the field names, since n8n never returns credential data itself.

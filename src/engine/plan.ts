@@ -5,6 +5,7 @@ import type { RefUse } from './refs.ts';
 import { checksum, canonicalize } from '../checksum.ts';
 import { stripManagedMarker, WRITABLE, WRITABLE_SETTINGS, WRITABLE_NODE } from '../layout.ts';
 import { prepareWorkflow, removedFromFiles, UNSTARTED } from '../entities/workflow.ts';
+import { sameTags, tagChange, tagsOf } from '../entities/workflow-tags.ts';
 
 export type PlanStatus = 'new' | 'changed' | 'identical' | 'removed';
 export type NodeRow = { id: string; name: string; status: PlanStatus };
@@ -22,11 +23,14 @@ export type Refs = { uses: string[]; blocksPublish: string[]; errorWorkflow?: st
 // pullFromServer invents a localId for it and the n8n id is the ONLY handle apply
 // can delete by. (Rows that DO have a file resolve their id through the mapping.)
 // kept: what the files no longer name that n8n keeps on update (see removedFromFiles).
+// tags: those an apply adds and removes. tagsUnknown: the files name tags, and n8n does
+// not say which the workflow has.
 // inactive: workflows it calls that the files do not deploy here (excluded, or the
 // folder is gone) and that n8n shows as not active.
 export type PlanRow = {
   localId: string; name: string; status: PlanStatus; checksum: string; nodes?: NodeRow[]; fields?: string[];
   setActive?: boolean; archived?: boolean; serverId?: string; split?: Split; kept?: string[]; refs?: Refs; inactive?: string[];
+  tags?: { add: string[]; remove: string[] }; tagsUnknown?: boolean;
 };
 
 // Put both sides of the diff in ONE credential-id namespace. Files store
@@ -133,6 +137,7 @@ const settingOf = (b: any, k: string): unknown => {
 // [n8c-managed] marker is n8c's own text, so it is left out of both sides.
 function fieldDiffers(k: string, a: any, b: any): boolean {
   if (k === 'description') return stripManagedMarker(a?.description) !== stripManagedMarker(b?.description);
+  if (k === 'tags') return !sameTags(tagsOf(a), tagsOf(b));
   if (k === 'nodeGroups') return !same(groupsOf(a), groupsOf(b));
   if (k.startsWith('settings.')) return !same(settingOf(a, k.slice(9)), settingOf(b, k.slice(9)));
   return !same(a?.[k], b?.[k]);
@@ -176,6 +181,7 @@ export function planDiff(
   const nodes = pairNodes(nodesOf(desired), nodesOf(server)).map(([d, s]) =>
     row(d ?? s, !s ? 'new' : !d ? 'removed' : sameNode(d, s, d) ? 'identical' : 'changed'));
   const fields = diffPushedFields(desiredBody, serverBody);
+  if (tagChange(tagsOf(desiredBody), tagsOf(serverBody))) fields.push('tags');
   const activeChanged = wantActive !== !!serverBody?.active;
   const status: PlanStatus = nodes.some((n) => n.status !== 'identical') || fields.length > 0 || activeChanged ? 'changed' : 'identical';
   return { status, nodes, fields: fields.length ? fields : undefined, setActive: activeChanged ? wantActive : undefined };
@@ -189,7 +195,8 @@ export function splitChanges(sent: any, server: any, last: any, diff: ReturnType
   const v = normalizeCredentials(server, {});
   const parts: { name: string; files: boolean; n8n: boolean }[] = [];
   const l = last === undefined ? undefined : normalizeCredentials(last, {});
-  for (const f of diff.fields ?? []) parts.push({ name: f, files: !!l && fieldDiffers(f, s, l), n8n: !!l && fieldDiffers(f, l, v) });
+  // A version applied by an older n8c says nothing about tags, so nothing about who changed them.
+  for (const f of diff.fields ?? []) parts.push({ name: f, files: !!l && fieldDiffers(f, s, l), n8n: !!l && fieldDiffers(f, l, v) && !(f === 'tags' && !tagsOf(l)) });
   // The same pairs, in the same order, as planDiff's node rows.
   const pairs = pairNodes(nodesOf(s), nodesOf(v));
   diff.nodes.forEach((n, i) => {
@@ -239,21 +246,25 @@ export async function planAgainstServer(store: Store, desc: EntityDescriptor, ro
     const theirs = serverByLocal.get(e.localId);
     const last: any = lastById.get(e.localId);
     const p = await prepareWorkflow(ctx, e.localId, e.body, credDefs, { plan: true, previous: last, server: theirs });
-    const sent = { ...p.body, active: (e.body as any)?.active };
+    const sent = { ...p.body, active: (e.body as any)?.active, tags: p.tags };
     const { status, nodes, fields, setActive } = planDiff(sent, theirs);
     const row: PlanRow = { localId: e.localId, name: e.name, status, checksum: checksum(e.body), nodes: status === 'identical' ? undefined : nodes, fields, setActive, archived: archivedByLocal.get(e.localId) ?? false };
     if (status === 'changed') {
-      const before = last === undefined ? undefined : { ...(await prepareWorkflow(ctx, e.localId, last, credDefs, { plan: true })).body, active: last?.active };
+      const before = last === undefined ? undefined : { ...(await prepareWorkflow(ctx, e.localId, last, credDefs, { plan: true })).body, active: last?.active, tags: tagsOf(last) };
       row.split = splitChanges(sent, theirs, before, { status, nodes, fields, setActive });
     }
     // n8n lists a workflow as published also when its triggers did not start, so there
     // is nothing to compare: what apply remembers decides. An update with the same
     // content makes n8n start them again.
     const start = unstarted[e.localId];
-    if (status === 'identical' && sent.active && start !== undefined) {
+    const tagsOnly = !setActive && fields?.length === 1 && fields[0] === 'tags' && nodes.every((n) => n.status === 'identical');
+    if ((status === 'identical' || tagsOnly) && sent.active && start !== undefined) {
       row.status = 'changed';
-      row.fields = [start === 'unclear' ? 'start of triggers not confirmed' : 'triggers not started'];
+      row.fields = [...(fields ?? []), start === 'unclear' ? 'start of triggers not confirmed' : 'triggers not started'];
     }
+    const tags = tagChange(p.tags, theirs ? tagsOf(theirs) : []);
+    if (tags) row.tags = tags;
+    if (theirs && p.tags?.length && !tagsOf(theirs)) row.tagsUnknown = true;
     const { kept } = removedFromFiles(last, p.body, theirs);
     if (kept.length) row.kept = kept;
     const refs = refsOf(p.uses);

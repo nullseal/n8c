@@ -1,7 +1,7 @@
 import { type CheckItem, item } from "../core/check.ts";
 import { backsUpQdrant, type Config } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
-import { lastLines } from "../core/exec.ts";
+import { lastLines, runChecked } from "../core/exec.ts";
 import type { Runner } from "../core/runner.ts";
 import type { CheckResult, Step } from "../core/step.ts";
 import {
@@ -154,14 +154,16 @@ export async function listBackups(runner: Runner, dir: string): Promise<BackupEn
 /**
  * The backups to delete after a complete one: every complete backup beyond the newest `keep`,
  * and every incomplete or unreadable one. Never `justWritten`, which counts as one of the kept,
- * and never a name in `protect` (the backup of the last upgrade), which does not.
+ * and never a name in `protect` (the backup of the last upgrade), which does not. Without `keep`
+ * none at all: n8c deletes a backup only when the config says how many to keep.
  */
 export function pruneList(
   backups: BackupEntry[],
-  keep: number,
+  keep: number | undefined,
   justWritten: string,
   protect: string[] = [],
 ): string[] {
+  if (keep === undefined) return [];
   const complete = backups.filter((b) =>
     b.manifest?.status === "complete" && b.name !== justWritten
   )
@@ -176,8 +178,12 @@ const UNIT_SAFE_PATH = /^\/[A-Za-z0-9._/-]+$/;
 /** A scheduled backup runs daily; older than this means it is not running. */
 const MAX_AGE_HOURS = 48;
 
+/** Without a schedule no backup is ever late: the line says why it passes. */
+const NO_SCHEDULE = "; backup.schedule is not set";
+
 async function newestBackupCheck(runner: Runner, cfg: Config, now: Date): Promise<CheckItem> {
   const name = "newest backup";
+  const byHand = cfg.backup.schedule === undefined;
   let names: string[];
   try {
     names = await runner.listDir(cfg.backup.directory);
@@ -191,7 +197,7 @@ async function newestBackupCheck(runner: Runner, cfg: Config, now: Date): Promis
     if ((await runner.stat(`${cfg.backup.directory}/${n}`))?.isDirectory) folders.push(n);
   }
   const newest = folders.at(-1);
-  if (newest === undefined) return item(name, false, "no backups");
+  if (newest === undefined) return item(name, byHand, `no backups${byHand ? NO_SCHEDULE : ""}`);
   let manifest: { status?: unknown; createdAt?: unknown };
   try {
     manifest = JSON.parse(
@@ -204,10 +210,13 @@ async function newestBackupCheck(runner: Runner, cfg: Config, now: Date): Promis
   const created = Date.parse(String(manifest.createdAt));
   if (Number.isNaN(created)) return item(name, false, `${newest} has no readable manifest`);
   const hours = Math.floor((now.getTime() - created) / 3_600_000);
-  return item(name, hours < MAX_AGE_HOURS, `${newest}, ${hours} hours old`);
+  const age = `${newest}, ${hours} hours old`;
+  return byHand ? item(name, true, age + NO_SCHEDULE) : item(name, hours < MAX_AGE_HOURS, age);
 }
 
+/** The newest backup, and with `backup.schedule` the timer that takes them. */
 export async function backupChecks(runner: Runner, cfg: Config, now: Date): Promise<CheckItem[]> {
+  if (cfg.backup.schedule === undefined) return [await newestBackupCheck(runner, cfg, now)];
   const timer = await runner.run("systemctl", ["is-enabled", BACKUP_TIMER]);
   // is-enabled exits 0 for static and alias too, which never start on a schedule.
   const enabled = timer.code === 0 && timer.stdout.trim() === "enabled";
@@ -218,7 +227,8 @@ export async function backupChecks(runner: Runner, cfg: Config, now: Date): Prom
 }
 
 /**
- * Install steps for the scheduled backup, in order:
+ * Install steps for the backups. Without `backup.schedule`: the step that takes away the timer of an
+ * earlier config (see `timerOffStep`), then the backup folder (2). With it, in order:
  *
  * 1. `n8nctl-backup.service` (oneshot, runs `/usr/local/bin/n8c ctl backup
  *    --config /etc/n8nctl/config.yaml`) and `n8nctl-backup.timer` (`OnCalendar=`
@@ -243,11 +253,27 @@ export async function backupChecks(runner: Runner, cfg: Config, now: Date): Prom
  */
 export function backupTimerInstallSteps(ctx: InstallContext): Step[] {
   const { runner, cfg } = ctx;
+  const { directory: dir, schedule } = cfg.backup;
+  const folder: Step = {
+    name: "backup directory",
+    async check() {
+      return await backupDirectoryCheck(ctx);
+    },
+    async apply() {
+      if ((await backupDirectoryCheck(ctx)).state === "done") return;
+      if ((await runner.stat(dir)) === null) {
+        // Recorded first, so a run that dies right after the mkdir still knows it is ours.
+        await ctx.state.recordFolder(dir, ctx.now());
+      }
+      // Only a folder n8c creates now or created before gets here (see the check).
+      await runner.mkdir(dir, { mode: 0o700, owner: "root:root" });
+    },
+  };
+  if (schedule === undefined) return [timerOffStep(ctx), folder];
   const units = (): [string, string][] => [
     [BACKUP_SERVICE, backupService({ configPath: ctx.configPath })],
-    [BACKUP_TIMER, backupTimer({ schedule: cfg.backup.schedule })],
+    [BACKUP_TIMER, backupTimer({ schedule })],
   ];
-  const dir = cfg.backup.directory;
 
   return [
     {
@@ -278,21 +304,7 @@ export function backupTimerInstallSteps(ctx: InstallContext): Step[] {
         }
       },
     },
-    {
-      name: "backup directory",
-      async check() {
-        return await backupDirectoryCheck(ctx);
-      },
-      async apply() {
-        if ((await backupDirectoryCheck(ctx)).state === "done") return;
-        if ((await runner.stat(dir)) === null) {
-          // Recorded first, so a run that dies right after the mkdir still knows it is ours.
-          await ctx.state.recordFolder(dir, ctx.now());
-        }
-        // Only a folder n8c creates now or created before gets here (see the check).
-        await runner.mkdir(dir, { mode: 0o700, owner: "root:root" });
-      },
-    },
+    folder,
     {
       name: "backup timer enabled",
       async check() {
@@ -310,13 +322,51 @@ export function backupTimerInstallSteps(ctx: InstallContext): Step[] {
   ];
 }
 
-/** Why the units of the backup timer cannot be written, or null. adopt asks before it starts. */
+/**
+ * Without `backup.schedule`: disables the timer that an earlier config asked for and removes its
+ * units. The service goes with the timer, which alone starts it. The record goes last, so a run that
+ * dies in between, even before systemd has read the change, is finished by the next one.
+ */
+function timerOffStep(ctx: InstallContext): Step {
+  const { runner, state } = ctx;
+  const timer = `${UNIT_DIR}/${BACKUP_TIMER}`;
+  const service = `${UNIT_DIR}/${BACKUP_SERVICE}`;
+  const why = "but the config has no backup.schedule";
+  return {
+    name: "backup timer off",
+    async check() {
+      for (const path of [timer, service]) {
+        if (await runner.exists(path)) return needed(`${path} is there, ${why}`);
+      }
+      return await state.has("backupTimer")
+        ? needed(`the state file still names the backup timer, ${why}`)
+        : DONE;
+    },
+    async apply() {
+      if (await runner.exists(timer)) {
+        // systemctl finds a unit by its file, so this comes before the file goes.
+        await runChecked(runner, "systemctl", ["disable", "--now", BACKUP_TIMER]);
+        await runner.remove(timer);
+      }
+      if (await runner.exists(service)) await runner.remove(service);
+      await runChecked(runner, "systemctl", ["daemon-reload"]);
+      await state.forget("backupTimer");
+    },
+  };
+}
+
+/**
+ * Why the units of the backup timer cannot be written, or null, also when the config asks for none.
+ * adopt asks before it starts.
+ */
 export async function backupUnitsProblem(ctx: InstallContext): Promise<string | null> {
+  const { schedule } = ctx.cfg.backup;
+  if (schedule === undefined) return null;
   if (!UNIT_SAFE_PATH.test(ctx.configPath)) {
     return `the config path ${JSON.stringify(ctx.configPath)} cannot be named in a systemd ` +
       `unit; use an absolute path of letters, digits, . _ - /`;
   }
-  const cal = await ctx.runner.run("systemd-analyze", ["calendar", ctx.cfg.backup.schedule]);
+  const cal = await ctx.runner.run("systemd-analyze", ["calendar", schedule]);
   if (cal.code === 0 && !cal.timedOut) return null;
   return `backup.schedule is not a valid systemd OnCalendar value: ${
     lastLines(cal.stderr) || `systemd-analyze exited ${cal.code}`

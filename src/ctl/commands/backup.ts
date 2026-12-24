@@ -3,6 +3,7 @@ import type { InstallContext } from "../core/context.ts";
 import { flush, freeKb, sha256File, usedKb } from "../core/disk.ts";
 import type { Runner } from "../core/runner.ts";
 import {
+  type BackupFile,
   backupFiles,
   backupFolderName,
   listBackups,
@@ -14,7 +15,12 @@ import { installedN8nVersion, N8N_CONFIG_DIR, N8N_HOME } from "../modules/n8n.ts
 import { archiveN8nFiles } from "../modules/n8n-backup.ts";
 import { databaseSizeBytes, dumpDatabase, postgresServerVersion } from "../modules/postgres.ts";
 import { snapshotQdrant } from "../modules/qdrant-backup.ts";
-import { qdrantBackupProblems, type QdrantTarget, qdrantTarget } from "../modules/qdrant-target.ts";
+import {
+  qdrantBackupProblems,
+  qdrantRestoreWarnings,
+  type QdrantTarget,
+  qdrantTarget,
+} from "../modules/qdrant-target.ts";
 
 /** Room left over on top of the estimate. */
 export const SPARE_KB = 256 * 1024;
@@ -88,7 +94,7 @@ export async function backupReadiness(ctx: InstallContext): Promise<string[]> {
   if ((await runner.run("pg_isready", ["-q"])).code !== 0) {
     problems.push("postgres does not accept connections");
   }
-  problems.push(...await qdrantBackupProblems(ctx));
+  problems.push(...await qdrantBackupProblems(ctx, qdrantTarget(ctx.cfg)));
   return problems;
 }
 
@@ -130,6 +136,54 @@ export interface BackupPlan {
 }
 
 /**
+ * The first and the last action of a backup: the new folder `name` in `dir` with an incomplete
+ * manifest, and the manifest with the size and sha256 of each of `files`, complete.
+ */
+export function backupFrame(
+  runner: Runner,
+  dir: string,
+  name: string,
+  manifest: Manifest,
+  files: BackupFile[],
+  now: () => Date,
+): { begin: Action; finish: Action } {
+  const folder = `${dir}/${name}`;
+  const writeManifest = () =>
+    runner.writeFile(
+      `${folder}/${MANIFEST}`,
+      `${JSON.stringify(manifest, null, 2)}\n`,
+      MANIFEST_FILE,
+    );
+  return {
+    begin: {
+      name: `backup folder ${folder}`,
+      async run() {
+        if (await runner.exists(folder)) throw new Error(`${folder} exists already`);
+        await runner.mkdir(folder, { mode: 0o700, owner: "root:root" });
+        await writeManifest();
+      },
+    },
+    finish: {
+      name: "manifest: sizes, sha256, complete",
+      async run() {
+        for (const f of files) {
+          const st = await runner.stat(`${folder}/${f}`);
+          if (!st?.isFile) throw new Error(`${folder}/${f} is missing`);
+          manifest.files[f] = { size: st.size, sha256: await sha256File(runner, `${folder}/${f}`) };
+        }
+        // On disk before the manifest says so, and that before retention deletes an older backup: a
+        // power cut must not cost both.
+        await flush(runner, [...files.map((f) => `${folder}/${f}`), folder, dir]);
+        manifest.status = "complete";
+        manifest.finishedAt = now().toISOString();
+        await writeManifest();
+        await flush(runner, [folder]);
+      },
+    },
+  };
+}
+
+/**
  * The actions of a backup: a new folder with an incomplete manifest, the database dump, the
  * n8n archives, the qdrant snapshot (when the config has a qdrant), then the complete manifest.
  * `n8nRunning` says whether n8n runs while they do (`upgrade` stops it first). `version` is
@@ -158,13 +212,7 @@ export async function backupActions(
     qdrantCollections: [],
     warnings: [],
   };
-  const writeManifest = () =>
-    runner.writeFile(
-      `${folder}/${MANIFEST}`,
-      `${JSON.stringify(manifest, null, 2)}\n`,
-      MANIFEST_FILE,
-    );
-
+  const frame = backupFrame(runner, cfg.backup.directory, name, manifest, files, ctx.now);
   const snapshot = (target: QdrantTarget): Action => ({
     name: `${target.label}: qdrant.snapshot`,
     async run() {
@@ -175,14 +223,7 @@ export async function backupActions(
   });
 
   const actions: Action[] = [
-    {
-      name: `backup folder ${folder}`,
-      async run() {
-        if (await runner.exists(folder)) throw new Error(`${folder} exists already`);
-        await runner.mkdir(folder, { mode: 0o700, owner: "root:root" });
-        await writeManifest();
-      },
-    },
+    frame.begin,
     {
       name: "postgres: db.dump",
       run: () => dumpDatabase(runner, cfg, `${folder}/db.dump`),
@@ -194,33 +235,14 @@ export async function backupActions(
       },
     },
     ...(q ? [snapshot(q)] : []),
-    {
-      name: "manifest: sizes, sha256, complete",
-      async run() {
-        for (const f of files) {
-          const st = await runner.stat(`${folder}/${f}`);
-          if (!st?.isFile) throw new Error(`${folder}/${f} is missing`);
-          manifest.files[f] = { size: st.size, sha256: await sha256File(runner, `${folder}/${f}`) };
-        }
-        // On disk before the manifest says so, and that before retention deletes an older backup: a
-        // power cut must not cost both.
-        await flush(runner, [
-          ...files.map((f) => `${folder}/${f}`),
-          folder,
-          cfg.backup.directory,
-        ]);
-        manifest.status = "complete";
-        manifest.finishedAt = ctx.now().toISOString();
-        await writeManifest();
-        await flush(runner, [folder]);
-      },
-    },
+    frame.finish,
   ];
   return { name, folder, actions, manifest };
 }
 
 /**
- * `n8c ctl backup`: preflight, then the actions of `backupActions`, then retention. Exit 0 when
+ * `n8c ctl backup`: preflight, then the actions of `backupActions`, then retention, which does
+ * nothing without `backup.keep`. Exit 0 when
  * the backup is complete and pruning worked, 1 otherwise. A dry run writes nothing.
  */
 export async function runBackup(
@@ -235,6 +257,7 @@ export async function runBackup(
     return 1;
   }
   log.info("preflight passed");
+  for (const w of await qdrantRestoreWarnings(ctx)) log.info(`WARN ${w}`);
 
   const { name, folder, actions, manifest } = await backupActions(ctx, {
     version: opts.version,

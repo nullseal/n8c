@@ -11,7 +11,7 @@
  * needs is written then: a unit file changes place by a rename beside itself (`OLD`, `CTL`), and the
  * home of the user n8n changes only after the big copy is whole.
  */
-import { type Action, ActionError, type ActionWatch, runActions } from "../core/action.ts";
+import { type Action, ActionError, runActions } from "../core/action.ts";
 import {
   ADOPT_MARK,
   clearAdoptionMark,
@@ -24,13 +24,12 @@ import { packageInstalled } from "../core/apt.ts";
 import type { InstallContext } from "../core/context.ts";
 import { DB_PASSWORD_KEY, N8N_ENV_PATH } from "../core/db-password.ts";
 import { flush, LONG_TIMEOUT_MS } from "../core/disk.ts";
-import { nameProblem, withoutAdvice } from "../core/extra-env.ts";
 import { runChecked } from "../core/exec.ts";
 import { settle } from "../core/pending.ts";
 import type { Runner } from "../core/runner.ts";
-import type { Adoption, AdoptionLeft } from "../core/state.ts";
-import { runSteps, type Step } from "../core/step.ts";
-import { parseSsProcesses, unitOfCgroup } from "../core/host-probe.ts";
+import type { Adoption, AdoptionLeft, StateStore } from "../core/state.ts";
+import type { Step } from "../core/step.ts";
+import { parseSsProcesses } from "../core/host-probe.ts";
 import { ALL_INTERFACES } from "../core/config.ts";
 import { UNIT_DIR, waitReady } from "../core/systemd.ts";
 import { BACKUP_SERVICE, BACKUP_TIMER, backupTimerInstallSteps } from "../modules/backup.ts";
@@ -52,7 +51,28 @@ import {
   postgresNow,
   sqlIdent,
 } from "../modules/postgres.ts";
-import { FSTAB_PATH, parseProperties, SWAP_FILE, systemInstallSteps } from "../modules/system.ts";
+import { FSTAB_PATH, SWAP_FILE, systemInstallSteps } from "../modules/system.ts";
+import {
+  type AdoptOptions,
+  apply,
+  type BackAction,
+  BY_HAND,
+  forgetFailures,
+  isDown,
+  isEnabled,
+  limited,
+  mb,
+  message,
+  named,
+  NotDone,
+  ofUnit,
+  props,
+  propsOnTheWay,
+  runNeeded,
+  startLimit,
+  stopLimit,
+  unitListens,
+} from "./adopt-common.ts";
 import {
   type AdoptPlan,
   adoptPreflight,
@@ -60,6 +80,7 @@ import {
   CTL_UNIT_PATH,
   installProblems,
   namesUnder,
+  notKept,
   optionsOf,
   parseEnvFile,
   pathSettings,
@@ -67,8 +88,10 @@ import {
 } from "./adopt-preflight.ts";
 import { isRoot } from "./backup.ts";
 import { ALL } from "./discover.ts";
-import { n8nUnit, templateSetting } from "../templates/n8n.ts";
+import { n8nUnit } from "../templates/n8n.ts";
 import { installSteps } from "./install.ts";
+import { type HandQdrant, handQdrant, qdrantPreflight, stoppedQdrant } from "./adopt-qdrant-preflight.ts";
+import { oldQdrantGone, qdrantMarkOf, refuseUnreadable, runQdrantAdopt, runQdrantUndo } from "./adopt-qdrant.ts";
 import { newerVersion } from "./restore.ts";
 import { runStatus } from "./status.ts";
 
@@ -90,71 +113,11 @@ const ADOPT = "sudo n8c ctl adopt";
 const UNDO = `${ADOPT} --undo`;
 const MARK_UNDO = "mark the way back as unfinished";
 
-const message = (e: unknown) => e instanceof Error ? e.message : String(e);
-const mb = (kb: number) => `${Math.ceil(kb / 1024)} MB`;
 /** One word for a shell. */
 const quoted = (word: string) =>
   /^[A-Za-z0-9@%+=:,./_-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`;
 
-export interface AdoptOptions {
-  dryRun: boolean;
-  watch?: ActionWatch;
-  /** How long an n8n that the way back starts has to come up. Default 5 minutes. */
-  listenTimeoutMs?: number;
-}
-
-/** What these get. systemd gives a unit 90 s to start or stop unless its file says something else. */
-const CALL_TIMEOUT_MS = 3 * 60_000;
-const QUICK = /^(systemctl|usermod|ss|ps|psql|pg_isready|getent)$/;
-
-/**
- * The same host, where no program can run for ever: from the stop of n8n on, a signal does not end the
- * run, so a unit that never stops or a statement that waits for a lock would hold it for good. A program
- * that runs into its limit counts as failed.
- */
-function limited(ctx: InstallContext): InstallContext {
-  const runner = new Proxy(ctx.runner, {
-    get(target, name) {
-      if (name === "run") {
-        return ((cmd, args, opts = {}) => {
-          // Any other may be a download, an unpack or file work, and cutting off apt breaks its database.
-          const limit = QUICK.test(cmd) ? CALL_TIMEOUT_MS : LONG_TIMEOUT_MS;
-          return target.run(cmd, args, { ...opts, timeoutMs: opts.timeoutMs ?? limit });
-        }) satisfies Runner["run"];
-      }
-      const value = Reflect.get(target, name);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
-  return { ...ctx, runner };
-}
-
 // ------------------------------------------------------------------ what is there
-
-/** Rejects when systemd gives no answer: that must never pass for "not running" or "not enabled". */
-async function props(runner: Runner, unit: string): Promise<Record<string, string>> {
-  return parseProperties(
-    (await runChecked(runner, "systemctl", ["show", unit, "--property=ActiveState,UnitFileState"])).stdout,
-  );
-}
-
-/**
- * The same in the middle of a way back, when n8n may be down: one question without an answer must not leave
- * the host without n8n, so it is asked again for a few seconds.
- */
-async function propsOnTheWay(runner: Runner, unit: string): Promise<Record<string, string>> {
-  let found: Record<string, string> | undefined;
-  let why: unknown;
-  await waitReady(async () => {
-    found = await props(runner, unit).catch((e) => void (why = e));
-    return found !== undefined;
-  }, { timeoutMs: 10_000, intervalMs: 1000 });
-  if (found === undefined) throw why;
-  return found;
-}
-
-/** Nothing of a unit runs: one that failed stays `failed` after a stop and a disable. */
-const isDown = (activeState: string | undefined) => activeState === "inactive" || activeState === "failed";
 
 /** A file's content; null when it is not there. */
 const contentOf = async (runner: Runner, path: string) =>
@@ -197,8 +160,6 @@ async function unknownUnit(ctx: InstallContext, a: Adoption): Promise<string[]> 
   ];
 }
 
-const isEnabled = (state: string | undefined) => state?.startsWith("enabled") ?? false;
-
 /**
  * Whether ctl's n8n was the last one set up to run: its unit is in place and enabled, and the old one is
  * not. Only then does `/var/lib/n8n/.n8n` hold the newest files. A mark cannot say so: a way back on a full
@@ -225,20 +186,6 @@ async function oldCameBack(ctx: InstallContext, a: Adoption): Promise<boolean> {
   return !isDown(old.ActiveState) || isEnabled(old.UnitFileState);
 }
 
-/**
- * The time that the old unit gets to stop and to start. systemd counts its limit for each step of a stop
- * or a start on its own, hence twice; and a start first waits for a stop that has not ended.
- */
-const stopLimit = (a: Adoption) => 2 * (a.stopMs ?? 90_000) + 60_000;
-const startLimit = (a: Adoption) => stopLimit(a) + 2 * (a.startMs ?? 90_000);
-
-/**
- * Before every start: systemd refuses one of a unit that restarted itself too often a moment ago, and the
- * old unit may share its name with ctl's. A unit that is not loaded has nothing to reset, which is an error.
- */
-const forgetFailures = async (runner: Runner, unit: string) =>
-  void await runner.run("systemctl", ["reset-failed", unit]);
-
 const stopOld = (runner: Runner, a: Adoption) =>
   runChecked(runner, "systemctl", ["stop", a.unit], { timeoutMs: stopLimit(a) });
 
@@ -253,27 +200,6 @@ const swapped = (a: Adoption) =>
     : [];
 
 const folderOf = (path: string) => path.slice(0, path.lastIndexOf("/"));
-
-/**
- * Whether n8n listens on `port`: a process of `unit`. Another program may hold the same port on
- * another address, such as a proxy on the public one.
- */
-async function unitListens(runner: Runner, unit: string, port: number): Promise<boolean> {
-  const ss = await runChecked(runner, "ss", ["-Htlnp"]);
-  for (const l of parseSsProcesses(ss.stdout)) {
-    if (l.port === port && await ofUnit(runner, l.pids, unit)) return true;
-  }
-  return false;
-}
-
-/** The pids of a listener that belong to `unit`. */
-const ofUnit = async (runner: Runner, pids: number[], unit: string) => {
-  for (const pid of pids) {
-    const cgroup = await runner.readFile(`/proc/${pid}/cgroup`).catch(() => "");
-    if (unitOfCgroup(cgroup).unit === unit) return true;
-  }
-  return false;
-};
 
 /** Whether something but ctl's own n8n holds the very address that n8n needs. */
 async function addressTaken(runner: Runner, a: Adoption): Promise<boolean> {
@@ -340,15 +266,6 @@ const foldersUndo = (a: Adoption) =>
   ]);
 
 // ------------------------------------------------------------------ the actions
-
-/** Runs install's own steps, with their normal lines. */
-async function apply(ctx: InstallContext, steps: Step[]): Promise<{ applied: number; done: number }> {
-  const reports = await runSteps(steps, { dryRun: false, log: ctx.log });
-  const applied = reports.filter((r) => r.outcome === "applied").length;
-  return { applied, done: reports.length - applied };
-}
-
-const named = (steps: Step[], ...names: string[]) => steps.filter((s) => names.includes(s.name));
 
 /**
  * The actions of a run, in order. `a` is the record that the mark and the state file hold; the actions
@@ -695,39 +612,22 @@ async function finish(ctx: InstallContext, a: Adoption): Promise<void> {
  */
 type Outcome = "old" | "old, not done" | "ctl" | "ctl, not done" | "none" | "untouched";
 
-interface BackAction extends Action {
-  /** The old n8n cannot run without it. A failure of any other is reported, and the rest goes on. */
-  needed?: boolean;
-}
-
-/** Counts and prints what a way back could not do although the old n8n can run without it. */
-class NotDone {
-  count = 0;
-  /** Something that ran may be stopped. */
-  touched = false;
-  private readonly ctx: InstallContext;
-  constructor(ctx: InstallContext) {
-    this.ctx = ctx;
-  }
-  add(line: string): void {
-    this.count++;
-    this.ctx.log.error(`not done: ${line}`);
-  }
-}
-
 /**
  * The way back, for `--undo` and for a run that failed. It asks what is there before each change, so it
  * may start from any point of a run and run again after a kill. What the old n8n needs comes first:
  * ctl's n8n stopped, the unit file, the home, the start. The home comes before the start, or the old
  * n8n would silently run on ctl's copy. The rest waits until n8n runs.
  */
-function backActions(
+async function backActions(
   ctx: InstallContext,
   a: Adoption,
   listenTimeoutMs: number,
   notDone: NotDone,
-): BackAction[] {
+): Promise<BackAction[]> {
   const { runner, state } = ctx;
+  // The config may have lost its schedule since the take-over, and the timer still runs then.
+  const timer = ctx.cfg.backup.schedule !== undefined ||
+    await runner.exists(TIMER_PATH).catch(() => true);
   const mark: BackAction = {
     name: MARK_UNDO,
     // Without it, a finished adoption that is half undone would look finished: `install` would start
@@ -854,14 +754,16 @@ function backActions(
       needed: true,
       run: () => startOldUnit(ctx, a, listenTimeoutMs),
     },
-    {
-      name: `disable ${BACKUP_TIMER}`,
-      async run() {
-        if (await runner.exists(TIMER_PATH)) {
-          await runChecked(runner, "systemctl", ["disable", "--now", BACKUP_TIMER]);
-        }
-      },
-    },
+    ...(timer
+      ? [{
+        name: `disable ${BACKUP_TIMER}`,
+        async run() {
+          if (await runner.exists(TIMER_PATH)) {
+            await runChecked(runner, "systemctl", ["disable", "--now", BACKUP_TIMER]);
+          }
+        },
+      }]
+      : []),
     ...(a.folders.length === 0 ? [] : [{
       name: `put the owner and mode of ${a.folders.map((f) => f.path).join(" and ")} back`,
       async run() {
@@ -943,6 +845,7 @@ function ctlActions(
   notDone: NotDone,
 ): BackAction[] {
   const { runner, cfg, state } = ctx;
+  const timer = cfg.backup.schedule !== undefined;
   return [
     {
       // Before anything stops: it may need disk space.
@@ -1005,10 +908,10 @@ function ctlActions(
       run: () => startCtlUnit(ctx, timeoutMs),
     },
     {
-      name: `enable ${CTL_UNIT} and ${BACKUP_TIMER}`,
+      name: `enable ${CTL_UNIT}${timer ? ` and ${BACKUP_TIMER}` : ""}`,
       async run() {
         await runChecked(runner, "systemctl", ["enable", CTL_UNIT]);
-        if (await runner.exists(TIMER_PATH)) {
+        if (timer && await runner.exists(TIMER_PATH)) {
           await runChecked(runner, "systemctl", ["enable", "--now", BACKUP_TIMER]);
         }
       },
@@ -1092,22 +995,6 @@ async function sayByHand(ctx: InstallContext, a: Adoption): Promise<void> {
   log.error(`then run \`${ADOPT}\` to stay with n8c ctl's n8n, or \`${UNDO}\` to go back to the old one`);
 }
 
-const BY_HAND = "by hand, run as root, in this order; none does harm when it is done already, but it can " +
-  "then print an error, which is expected:";
-
-/** Runs the actions of a way back or to ctl's n8n: only one that is needed stops the rest. */
-async function runNeeded(
-  ctx: InstallContext,
-  actions: BackAction[],
-  notDone: NotDone,
-  watch?: ActionWatch,
-): Promise<void> {
-  const each = actions.map((x): Action =>
-    x.needed ? x : { ...x, run: () => x.run().catch((e) => notDone.add(`${x.name}: ${message(e)}`)) }
-  );
-  await runActions(each, { dryRun: false, log: ctx.log, watch });
-}
-
 /**
  * Runs the way back and says what it could not do. When the old n8n does not run at the end, prints
  * what is left to do by hand; the mark stays in every case but a complete way back and `"ctl"`.
@@ -1118,7 +1005,7 @@ async function goBack(plain: InstallContext, a: Adoption, opts: AdoptOptions): P
   const timeoutMs = opts.listenTimeoutMs ?? 5 * 60_000;
   const notDone = new NotDone(ctx);
   try {
-    await runNeeded(ctx, backActions(ctx, a, timeoutMs, notDone), notDone, opts.watch);
+    await runNeeded(ctx, await backActions(ctx, a, timeoutMs, notDone), notDone, opts.watch);
     return notDone.count > 0 ? "old, not done" : "old";
   } catch (e) {
     if (!(e instanceof ActionError)) throw e;
@@ -1280,7 +1167,13 @@ const safetyCopyLeft = (a: Adoption) => `  the safety copy: rm -rf ${a.copy}`;
 const rightsLine = (user: string, rights: string[]) =>
   `ALTER ROLE ${sqlIdent(user)} ${rights.join(" ")};`;
 
-function planLines(ctx: InstallContext, a: Adoption, plan: AdoptPlan, resumed: boolean): string[] {
+function planLines(
+  ctx: InstallContext,
+  a: Adoption,
+  plan: AdoptPlan,
+  resumed: boolean,
+  withQdrant: boolean,
+): string[] {
   const { fresh } = plan;
   const { database, user } = ctx.cfg.postgres;
   if (!fresh) {
@@ -1292,14 +1185,7 @@ function planLines(ctx: InstallContext, a: Adoption, plan: AdoptPlan, resumed: b
     ];
   }
   const { settings, postgres, node } = fresh;
-  // The lost settings that the config refuses under n8n.env: the advice to put one there does not fit.
-  const refused = settings.dropped.flatMap((n) => {
-    const own = templateSetting(n);
-    // One that n8c ctl writes itself, from a key of the config that is not set, such as n8n.smtp.
-    if (own) return [`  ${n}: ${own.set ? `to keep it, ${own.set}` : `n8c ctl writes ${own.name} itself`}`];
-    const why = nameProblem(n);
-    return why === null ? [] : [`  ${n} cannot be kept: the config refuses it (${withoutAdvice(why)})`];
-  });
+  const refused = notKept(settings.dropped);
   const files = a.inPlace ? "which stay in place" : mb(fresh.filesKb);
   const needsPackage = a.packageDir !== N8N_PACKAGE_DIR;
   const list = (names: string[]) => names.join(", ");
@@ -1357,7 +1243,7 @@ function planLines(ctx: InstallContext, a: Adoption, plan: AdoptPlan, resumed: b
     ...refused,
     `left as they are: ${a.userFolder}/.n8n, the unit file ${
       a.unit === CTL_UNIT ? "(in the safety copy)" : `of ${a.unit} (disabled)`
-    }, ${a.envFiles.filter((f) => f.kept !== null).map((f) => `${f.path}, `).join("")}every other database and program on this host`,
+    }, ${a.envFiles.filter((f) => f.kept !== null).map((f) => `${f.path}, `).join("")}every other database and program on this host${withQdrant ? " but qdrant" : ""}`,
   ];
 }
 
@@ -1404,38 +1290,85 @@ async function closingLines(ctx: InstallContext, a: Adoption, wasPackage: boolea
 }
 
 /** `n8c ctl adopt`. Exit 0 done, planned or nothing to do; 1 refused or failed. */
-export async function runAdopt(ctx: InstallContext, opts: AdoptOptions): Promise<number> {
-  const { runner, cfg, log, state } = ctx;
+export async function runAdopt(given: InstallContext, opts: AdoptOptions): Promise<number> {
+  const { runner, log, state } = given;
+  let ctx = given;
   const refuse = (problems: string[]) => {
     for (const p of problems) log.error(`preflight: ${p}`);
     log.error("adopt stopped before changing anything");
     return 1;
   };
   const mark = await isRoot(runner) ? await markOf(ctx) : null;
-  if (mark === "unreadable") return stopped(ctx, "adopt", unreadableAdoptionLines(cfg.backup.directory));
+  if (mark === "unreadable") return stopped(ctx, "adopt", unreadableAdoptionLines(ctx.cfg.backup.directory));
   if (isProblem(mark)) return refuse([mark.problem]);
   const unknown = mark ? await unknownUnit(ctx, mark) : [];
   if (unknown.length > 0) return refuse(unknown);
   if (mark?.finishedAt) return await stayWithCtl(ctx, mark, opts);
+  let hand: HandQdrant | null;
+  try {
+    if (mark === null) {
+      const begun = await isRoot(runner) ? await qdrantMarkOf(ctx) : null;
+      if (begun === "unreadable") return refuseUnreadable(ctx, "adopt");
+      if (begun) return await runQdrantAdopt(ctx, await handQdrant(ctx, begun), begun, opts);
+    }
+    hand = await handQdrant(ctx, null);
+  } catch (e) {
+    return refuse([`cannot check what n8c installed: ${message(e)}`]);
+  }
   if (mark === null) {
     try {
       const has = [];
       for (const c of ["n8n", "postgres"] as const) if (await state.has(c)) has.push(c);
+      if (has.length > 0 && hand) return await runQdrantAdopt(ctx, hand, null, opts);
       if (has.length > 0) {
         log.info(
           `nothing to adopt: this host is already managed by n8c ctl (the state file records ${
             has.join(" and ")
           })`,
         );
+        if (ctx.cfg.qdrant && !(await state.has("qdrant"))) {
+          log.info(
+            "no qdrant runs here, so there is none to take over: start it and run adopt again, or run " +
+              "`sudo n8c ctl install` for a new one",
+          );
+        }
         return 0;
       }
     } catch (e) {
       return refuse([`cannot check what n8c installed: ${message(e)}`]);
     }
   }
+  // n8n is down until this run ends, so nothing about qdrant may stop it.
+  const down = mark?.stage === "switch";
+  const wanted = given.cfg.qdrant !== undefined && !(await state.has("qdrant").catch(() => true));
+  // Its own part comes after n8n's: until then n8n is taken over as on a host whose qdrant stays alone.
+  if (hand || (wanted && down)) ctx = { ...given, cfg: { ...given.cfg, qdrant: undefined } };
+  const { cfg } = ctx;
   const plan = await adoptPreflight(ctx, mark);
+  let trouble: string[] = [];
+  if (hand) {
+    // Now, so that a qdrant that cannot be taken over stops the run before n8n is touched.
+    trouble = (await qdrantPreflight(given, hand, null, { alone: false })).problems;
+  } else if (wanted && down) trouble = ["no qdrant runs here"];
+  else if (wanted) {
+    const unit = await stoppedQdrant(runner);
+    if (unit) {
+      trouble = [
+        `${unit} runs a qdrant that is stopped, and adopt takes over a running one; start it, or take the ` +
+        "qdrant block out of the config to leave it alone, and run adopt again",
+      ];
+    }
+  }
+  if (trouble.length > 0 && !down) return refuse([...new Set([...plan.problems, ...trouble])]);
   if (!plan.adoption) return refuse(plan.problems);
   log.info("preflight passed");
+  if (trouble.length > 0) hand = null;
+  else if (wanted && !hand) {
+    log.info(
+      "WARN no qdrant runs here, so the qdrant block has a new, empty one installed; to take over one that is " +
+        "stopped, stop here and start it first",
+    );
+  }
   const a = plan.adoption;
   if (plan.fresh && a.oldOwner !== null) {
     const { otherOwner, databaseRights } = plan.fresh.postgres;
@@ -1444,12 +1377,16 @@ export async function runAdopt(ctx: InstallContext, opts: AdoptOptions): Promise
       ? (await state.adoptionLeft())?.databaseRights
       : databaseRights;
   }
-  for (const line of planLines(ctx, a, plan, mark !== null)) log.info(line);
+  for (const line of planLines(ctx, a, plan, mark !== null, hand !== null)) log.info(line);
   // What install will use, before it puts its own package there.
   const wasPackage = a.packageDir === N8N_PACKAGE_DIR;
   const actions = adoptActions(ctx, a, plan.fresh ?? null, mark !== null);
   if (opts.dryRun) {
     await runActions(actions, { dryRun: true, log });
+    if (hand) {
+      log.info("then qdrant, in a run of its own:");
+      return await runQdrantAdopt(asManaged(given), hand, null, opts);
+    }
     log.info("dry run: nothing changed");
     return 0;
   }
@@ -1495,7 +1432,38 @@ export async function runAdopt(ctx: InstallContext, opts: AdoptOptions): Promise
   );
   for (const l of await closingLines(limited(ctx), a, wasPackage)) log.info(l);
   if (code !== 0) log.error("n8n is taken over, but the status report has failures");
-  return code;
+  if (trouble.length > 0) {
+    for (const t of trouble) log.error(`qdrant was not taken over: ${t}`);
+    log.info(`n8n is done; once that is solved, \`${ADOPT}\` takes over qdrant alone`);
+    return 1;
+  }
+  if (hand === null) return code;
+  log.info("n8n is done; now qdrant, in a run of its own:");
+  // n8n runs again, so a signal may stop what comes until qdrant is down.
+  opts.watch?.release?.();
+  let qdrant = 1;
+  try {
+    // Asked again: minutes have passed, and it may have been restarted.
+    const now = await handQdrant(given, null);
+    if (now === null) {
+      log.error(`qdrant no longer runs, so it was not taken over; start it and run \`${ADOPT}\` again`);
+    } else qdrant = await runQdrantAdopt(given, now, null, opts);
+  } catch (e) {
+    log.error(`qdrant's part failed: ${message(e)}`);
+  }
+  log.info(
+    qdrant === 0
+      ? `\`${UNDO}\` goes back one take-over at a time: qdrant's first, n8n's when you run it again`
+      : `n8n is taken over and stays so; only qdrant's part failed or has a problem, see above. \`${ADOPT}\` ` +
+        "takes over qdrant alone from now on",
+  );
+  return code || qdrant;
+}
+
+/** The state as it will be once n8n's part is done, for the plan of qdrant's. */
+function asManaged(ctx: InstallContext): InstallContext {
+  const has: StateStore["has"] = async (c) => c === "n8n" || c === "postgres" || await ctx.state.has(c);
+  return { ...ctx, state: Object.assign(Object.create(ctx.state) as StateStore, { has }) };
 }
 
 interface Problem {
@@ -1655,8 +1623,17 @@ export async function runAdoptUndo(ctx: InstallContext, opts: AdoptOptions): Pro
   const mark = await markOf(ctx);
   if (mark === "unreadable") return stopped(ctx, what, unreadableAdoptionLines(cfg.backup.directory));
   if (isProblem(mark)) return stopped(ctx, what, [`preflight: ${mark.problem}`]);
+  // The last take-over goes back first: qdrant's came after n8n's, or alone.
   let a: Adoption | null;
   try {
+    if (mark === null) {
+      const begun = await qdrantMarkOf(ctx);
+      if (begun === "unreadable") return refuseUnreadable(ctx, what);
+      const qdrant = begun ?? await state.qdrantAdoption();
+      if (qdrant && !begun && await state.adoption() && await oldQdrantGone(runner, qdrant)) {
+        log.info("the old qdrant was removed, so qdrant stays with n8c ctl, and n8n's take-over is the last one");
+      } else if (qdrant) return await runQdrantUndo(ctx, qdrant, opts);
+    }
     a = mark ?? await state.adoption();
   } catch (e) {
     return stopped(ctx, what, [`preflight: cannot check what n8c installed: ${message(e)}`]);
@@ -1696,7 +1673,7 @@ export async function runAdoptUndo(ctx: InstallContext, opts: AdoptOptions): Pro
       if (f.kept === null || await runner.exists(f.path) || !(await runner.exists(f.kept))) continue;
       log.info(`${f.path} is missing and would come back from ${f.kept}`);
     }
-    await runActions(backActions(ctx, a, 0, new NotDone(ctx)), { dryRun: true, log });
+    await runActions(await backActions(ctx, a, 0, new NotDone(ctx)), { dryRun: true, log });
     log.info("dry run: nothing changed");
     return 0;
   }

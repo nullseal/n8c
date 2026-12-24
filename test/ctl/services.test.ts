@@ -11,7 +11,7 @@ import {
 import { nginxChecks } from "../../src/ctl/modules/nginx.ts";
 import { postgresChecks } from "../../src/ctl/modules/postgres.ts";
 import { qdrantChecks } from "../../src/ctl/modules/qdrant.ts";
-import { exampleConfig, noNginxConfig } from "./helpers/helpers.ts";
+import { byHandConfig, exampleConfig, noNginxConfig } from "./helpers/helpers.ts";
 
 const cfg = exampleConfig();
 const UP = "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nNRestarts=0\n";
@@ -211,6 +211,31 @@ test("backupChecks: ignores entries that are not backups", async () => {
   const none = new FakeRunner();
   none.files.set("/var/backups/n8n/lost+found/x", "");
   assertEquals((await backupChecks(none, cfg, NOW))[0].detail, "no backups");
+});
+
+test("backupChecks without backup.schedule: one line, no timer check, no age limit", async () => {
+  const byHand = byHandConfig();
+  const r = new FakeRunner();
+  assertEquals(await backupChecks(r, byHand, NOW), [
+    { name: "newest backup", ok: true, detail: "no backups; backup.schedule is not set" },
+  ]);
+  const path = "/var/backups/n8n/20261209T023000Z_2.49.9/manifest.json";
+  r.files.set(path, JSON.stringify({ status: "complete", createdAt: "2026-12-09T02:30:00Z" }));
+  assertEquals(await backupChecks(r, byHand, NOW), [{
+    name: "newest backup",
+    ok: true,
+    detail: "20261209T023000Z_2.49.9, 96 hours old; backup.schedule is not set",
+  }]);
+  assertEquals(r.calls, []);
+  // A backup that is no use for a restore is a failure, whoever asked for it.
+  r.files.set(path, JSON.stringify({ status: "incomplete" }));
+  assertEquals(await backupChecks(r, byHand, NOW), [
+    { name: "newest backup", ok: false, detail: "20261209T023000Z_2.49.9 is incomplete" },
+  ]);
+  r.denied.add("/var/backups/n8n");
+  assertEquals((await backupChecks(r, byHand, NOW)).map((c) => [c.ok, c.detail]), [
+    [false, "cannot check: permission denied"],
+  ]);
 });
 
 test("backupChecks: a static or alias timer is not enabled", async () => {

@@ -15,6 +15,8 @@ export interface StateStore {
   has(c: Component): Promise<boolean>;
   /** Records the component; a component already recorded keeps its first time. */
   record(c: Component, now: Date): Promise<void>;
+  /** Takes the component out of the record, once n8c has removed it from the host. */
+  forget(c: Component): Promise<void>;
   /** True when n8c created the folder at this exact path (see recordFolder). */
   createdFolder(path: string): Promise<boolean>;
   /**
@@ -40,6 +42,14 @@ export interface StateStore {
   adoptionLeft(): Promise<AdoptionLeft | null>;
   /** When an adoption was last undone, or null. */
   adoptionUndoneAt(): Promise<string | null>;
+  /** The adoption of a qdrant that finished on this host, or null. */
+  qdrantAdoption(): Promise<QdrantAdoption | null>;
+  /** Records `qdrant` and its adoption, which finished. */
+  finishQdrantAdoption(a: QdrantAdoption, now: Date): Promise<void>;
+  /** After the way back: `qdrant` and its adoption are no longer recorded; the time is. */
+  undoQdrantAdoption(now: Date): Promise<void>;
+  /** When a qdrant's adoption was last undone, or null: what is in n8c's places is then adopt's own. */
+  qdrantAdoptionUndoneAt(): Promise<string | null>;
 }
 
 /**
@@ -98,6 +108,60 @@ export interface Adoption {
   undoing: boolean;
 }
 
+/**
+ * One take-over of a qdrant that was installed by hand. As `Adoption` it is the unfinished mark while the
+ * run goes on, and stays in the state file for `adopt --undo`. It never holds the API key.
+ */
+export interface QdrantAdoption {
+  startedAt: string;
+  finishedAt?: string;
+  /** The old unit, and whether systemd started it at boot. */
+  unit: string;
+  enabled: boolean;
+  /** The old unit's file, then its drop-ins, and where the safety copy keeps each. */
+  files: { path: string; kept: string; mode: number; owner: string }[];
+  /** What else the old qdrant needs to run: its program, config and settings files. */
+  needs: string[];
+  /** The version that ran. */
+  version: string;
+  httpPort: number;
+  grpcPort: number;
+  /** The old qdrant's folders, which stay as they are. */
+  storage: string;
+  snapshots: string;
+  /** The old qdrant had an API key, which is then in n8c's key file. */
+  hadKey: boolean;
+  stopMs: number;
+  startMs: number;
+  /** The safety copy. */
+  copy: string;
+  /** The collections of the snapshot. */
+  collections: string[];
+  /** `switch` from the moment the old qdrant is stopped. */
+  stage: "prepare" | "switch";
+  /** The old qdrant's data is in n8c's storage, as it was when the old one stopped for good. */
+  loaded: boolean;
+  /** A load has begun and not ended: what is in n8c's storage is half a copy. */
+  loading?: boolean;
+  /** n8c's qdrant was started: clients may have stored something that is only in its storage. */
+  served?: boolean;
+  /** The way back began. */
+  undoing: boolean;
+}
+
+export function isQdrantAdoption(v: unknown): v is QdrantAdoption {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const a = v as Record<string, unknown>;
+  const all = (type: string, ...keys: string[]) => keys.every((k) => typeof a[k] === type);
+  const texts = (list: unknown) => Array.isArray(list) && list.every((x) => typeof x === "string");
+  return all("string", "startedAt", "unit", "version", "storage", "snapshots", "copy") &&
+    all("boolean", "enabled", "hadKey", "loaded", "undoing") &&
+    all("number", "httpPort", "grpcPort", "stopMs", "startMs") &&
+    texts(a.needs) && texts(a.collections) && Array.isArray(a.files) &&
+    a.files.every((f) => typeof f?.path === "string" && typeof f.kept === "string") &&
+    (a.stage === "prepare" || a.stage === "switch");
+}
+
 /** What the way back leaves changed in Postgres, for the lines of a later way back. */
 export type AdoptionLeft =
   & Pick<Adoption, "rights" | "oldOwner" | "databaseRights" | "packages">
@@ -139,6 +203,8 @@ interface StateFile {
   adoption?: Adoption;
   adoptionUndoneAt?: string;
   adoptionLeft?: AdoptionLeft;
+  qdrantAdoption?: QdrantAdoption;
+  qdrantAdoptionUndoneAt?: string;
 }
 
 const RESULTS = ["running", "complete", "failed"];
@@ -193,6 +259,10 @@ class FileState implements StateStore {
     if (adoption !== undefined && !isAdoption(adoption)) {
       throw new Error(`state file ${this.path} has an unreadable adoption`);
     }
+    const qdrant = (data as { qdrantAdoption?: unknown }).qdrantAdoption;
+    if (qdrant !== undefined && !isQdrantAdoption(qdrant)) {
+      throw new Error(`state file ${this.path} has an unreadable qdrantAdoption`);
+    }
     return data as StateFile;
   }
 
@@ -215,6 +285,13 @@ class FileState implements StateStore {
     const data = await this.load();
     if (Object.hasOwn(data.components, c)) return;
     data.components[c] = { installedAt: now.toISOString() };
+    await this.save(data);
+  }
+
+  async forget(c: Component): Promise<void> {
+    const data = await this.load();
+    if (!Object.hasOwn(data.components, c)) return;
+    delete data.components[c];
     await this.save(data);
   }
 
@@ -269,6 +346,30 @@ class FileState implements StateStore {
 
   async adoptionUndoneAt(): Promise<string | null> {
     return (await this.load()).adoptionUndoneAt ?? null;
+  }
+
+  async qdrantAdoption(): Promise<QdrantAdoption | null> {
+    return (await this.load()).qdrantAdoption ?? null;
+  }
+
+  async finishQdrantAdoption(a: QdrantAdoption, now: Date): Promise<void> {
+    const data = await this.load();
+    data.components.qdrant ??= { installedAt: now.toISOString() };
+    data.qdrantAdoption = { ...a };
+    delete data.qdrantAdoptionUndoneAt;
+    await this.save(data);
+  }
+
+  async undoQdrantAdoption(now: Date): Promise<void> {
+    const data = await this.load();
+    delete data.components.qdrant;
+    delete data.qdrantAdoption;
+    data.qdrantAdoptionUndoneAt = now.toISOString();
+    await this.save(data);
+  }
+
+  async qdrantAdoptionUndoneAt(): Promise<string | null> {
+    return (await this.load()).qdrantAdoptionUndoneAt ?? null;
   }
 }
 

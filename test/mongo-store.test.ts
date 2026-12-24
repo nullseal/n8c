@@ -23,7 +23,7 @@ test('capabilities and connect/close go through the injected client', async () =
 
 test('constructor falls back to a real MongoClient and default collections when none is injected', async () => {
   const store = new MongoStore('mongodb://127.0.0.1:1', 'db');
-  assert.equal(store.backupDb().names().length, 6);
+  assert.equal(store.backupDb().names().length, 7);
   await store.close(); // never connected; close is a harmless no-op
 });
 
@@ -177,7 +177,7 @@ test('init creates indexes and reports replicaSet from hello', async () => {
   const { client, store } = make();
   const r = await store.init();
   assert.equal(r.replicaSet, true);
-  assert.equal(r.indexes.length, 2 + 3 * 2 + 1 + 2);
+  assert.equal(r.indexes.length, 2 + 4 * 2 + 1 + 2);
   assert.ok(r.indexes.includes(`${cols.definitions}{env,kind,localId}`));
   assert.ok(r.indexes.includes(`${cols.manifests}{kind,checksum}`));
   assert.ok(r.indexes.includes(`${cols.promptContents}{live:key}`));

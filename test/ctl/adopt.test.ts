@@ -23,6 +23,7 @@ import {
   USER_N8N,
   VERSION,
 } from "./helpers/adopt-host.ts";
+import { withoutBackupDefaults } from "./helpers/helpers.ts";
 import { signalDuring } from "./helpers/upgrade-host.ts";
 import { runAdoptUndo } from "../../src/ctl/commands/adopt.ts";
 import { hasUnfinishedAdoption } from "../../src/ctl/core/adoption.ts";
@@ -1151,4 +1152,86 @@ test("a home that cannot be set again does not keep n8c ctl's n8n from coming ba
   h.failing = null;
   assertEquals((await ctl(h, ["adopt"])).code, 0);
   assertAdopted(h);
+});
+
+/** A config that asks for no automatic backups. */
+const BY_HAND = adoptYaml((r) => withoutBackupDefaults(r as { backup: Record<string, unknown> }));
+const TIMER_FILES = [`/etc/systemd/system/${TIMER}`, "/etc/systemd/system/n8nctl-backup.service"];
+const timerCalls = (h: AdoptHost) => h.changes.filter((c) => c.includes("n8nctl-backup"));
+
+test("without backup.schedule adopt and its undo have no timer step and touch no timer", async () => {
+  const h = await adoptHost({ yaml: BY_HAND });
+  const plan = await ctl(h, ["adopt", "--dry-run"]);
+  assertEquals(plan.code, 0, plan.lines.join("\n"));
+  const { code, lines } = await ctl(h, ["adopt"]);
+  assertEquals(code, 0, lines.join("\n"));
+  assert(lines.includes("OK   newest backup              no backups; backup.schedule is not set"));
+  assertEquals(h.running(), "ctl");
+  assertEquals(h.state().components.backupTimer, undefined);
+  // The safety copy needs the folder, schedule or not.
+  assert(h.files.has(`${COPY}/db.dump`));
+  const dry = await ctl(h, ["adopt", "--undo", "--dry-run"]);
+  const undo = await ctl(h, ["adopt", "--undo"]);
+  assertEquals(undo.code, 0, undo.lines.join("\n"));
+  assertBack(h, "/home/node");
+  for (const said of [plan, dry, undo]) {
+    assert(!said.lines.some((l) => l.includes("timer")), said.lines.join("\n"));
+  }
+  assertEquals(timerCalls(h), []);
+});
+
+test("without backup.schedule a failed adopt and a failed undo go back without a timer", async () => {
+  const h = await adoptHost({ yaml: BY_HAND });
+  h.failing = /^cp /;
+  assertEquals((await ctl(h, ["adopt"])).code, 1);
+  assertBack(h, "/home/node");
+  h.failing = null;
+  h.now = new Date("2026-12-14T03:00:00Z"); // the first safety copy keeps its name
+  assertEquals((await ctl(h, ["adopt"])).code, 0);
+  // The old n8n does not listen any more, so the undo ends with n8c ctl's n8n again.
+  h.ready.old = false;
+  const { code, lines } = await ctl(h, ["adopt", "--undo"]);
+  assertEquals(code, 1);
+  assertEquals(h.running(), "ctl");
+  assert(lines.includes("run   enable n8n.service"), lines.join("\n"));
+  assertEquals(timerCalls(h), []);
+  assertEquals(h.violations, []);
+});
+
+test("a host adopted with a schedule goes back when the config has none any more", async () => {
+  const h = await adoptHost();
+  await ctl(h, ["adopt"]);
+  h.files.set(DEFAULT_CONFIG_PATH, BY_HAND);
+  const dry = await ctl(h, ["adopt", "--undo", "--dry-run"]);
+  assert(dry.lines.includes(`would disable ${TIMER}`), dry.lines.join("\n"));
+  const { code, lines } = await ctl(h, ["adopt", "--undo"]);
+  assertEquals(code, 0, lines.join("\n"));
+  assertBack(h, "/home/node");
+  assertEquals(h.units.get(TIMER), { active: false, enabled: false });
+  // The next take-over, still without a schedule, removes what the first one left.
+  h.now = new Date("2026-12-14T03:00:00Z");
+  assertEquals((await ctl(h, ["adopt"])).code, 0);
+  assertEquals(TIMER_FILES.map((p) => h.files.has(p)), [false, false]);
+  assertEquals(h.units.get(TIMER), { active: false, enabled: false });
+});
+
+test("install on a host of n8c 0.9.2 has nothing to do, and without the schedule one step", async () => {
+  const h = await adoptHost();
+  await ctl(h, ["adopt"]);
+  // What 0.9.2 wrote, to the letter.
+  h.files.set(TIMER_FILES[0], "# Managed by n8nctl.\n[Unit]\nDescription=Scheduled n8nctl backup\n\n[Timer]\n" +
+    "OnCalendar=*-*-* 02:30:00\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n");
+  h.files.set(TIMER_FILES[1], "# Managed by n8nctl.\n[Unit]\nDescription=n8nctl backup of n8n, Postgres and qdrant\n\n" +
+    "[Service]\nType=oneshot\nExecStart=/usr/local/bin/n8c ctl backup --config /etc/n8nctl/config.yaml\n" +
+    "Nice=10\nIOSchedulingClass=idle\n");
+  const same = await ctl(h, ["install", "--dry-run"]);
+  assertStringIncludes(same.lines.at(-1)!, "dry run: 0 steps would run");
+  h.files.set(DEFAULT_CONFIG_PATH, BY_HAND);
+  const off = await ctl(h, ["install", "--dry-run"]);
+  assertEquals(off.lines.filter((l) => l.startsWith("would ")), [
+    `would backup timer off: ${TIMER_FILES[0]} is there, but the config has no backup.schedule`,
+  ]);
+  assertEquals((await ctl(h, ["install"])).code, 0);
+  assertEquals(TIMER_FILES.map((p) => h.files.has(p)), [false, false]);
+  assertStringIncludes((await ctl(h, ["install", "--dry-run"])).lines.at(-1)!, "dry run: 0 steps would run");
 });

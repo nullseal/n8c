@@ -28,6 +28,8 @@ export interface FakeN8n {
   fetch: typeof fetch;
   workflows: Map<string, any>;        // full server-side rows
   credentials: Map<string, any>;      // including data, so tests can check what was sent
+  tags: Map<string, { id: string; name: string; createdAt: string; updatedAt: string }>;
+  dataTables: Map<string, any>;       // { id, name, projectId, columns: [{ id, name, type, index }], rows, … }
   // 3.8: how the next publications of the workflow of that name end, one each, in order.
   // Every other one ends published. Only the status endpoint tells: the publish and the
   // update answer 200, and the workflow lists as published, whatever happens.
@@ -111,7 +113,8 @@ const isObject = (v: unknown): v is Record<string, any> => typeof v === 'object'
 const zodType = (v: unknown): string => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v);
 const unrecognized = (keys: string[]) => `Unrecognized key(s) in object: ${keys.map((k) => `'${k}'`).join(', ')}`;
 
-export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix: string }): FakeN8n {
+// tagsDisabled: an n8n run with N8N_WORKFLOW_TAGS_DISABLED=true.
+export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix: string; tagsDisabled?: boolean }): FakeN8n {
   if (!VERSIONS.includes(opts.version)) throw new Error(`fake n8n: version "${opts.version}" is not one of ${VERSIONS.join(', ')}`);
   if (!/^[A-Za-z0-9]+$/.test(opts.idPrefix) || opts.idPrefix.length >= ID_LENGTH) {
     throw new Error(`fake n8n: idPrefix "${opts.idPrefix}" must be 1 to ${ID_LENGTH - 1} letters and digits`);
@@ -119,6 +122,8 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   const base = opts.base.replace(/\/$/, '');
   const workflows = new Map<string, any>();
   const credentials = new Map<string, any>();
+  const tags: FakeN8n['tags'] = new Map();
+  const dataTables = new Map<string, any>();
   const calls: FakeN8n['calls'] = [];
   // The nodes of every saved version, by versionId: 3.3's error workflow check reads
   // the published version, which can differ from the saved nodes. A copy, so a test
@@ -134,7 +139,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
       const n = (++seq).toString(36);
       if (n.length > room) throw new Error(`fake n8n: idPrefix "${opts.idPrefix}" leaves no room for more IDs; use a shorter one`);
       const id = opts.idPrefix + n.padStart(room, '0');
-      if (!workflows.has(id) && !credentials.has(id)) return id;
+      if (!workflows.has(id) && !credentials.has(id) && !tags.has(id) && !dataTables.has(id)) return id;
     }
   };
   // Strictly increasing, so every write changes updatedAt even within one millisecond.
@@ -365,6 +370,95 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   }
 
   const listed = (row: any) => { const { description: _omitted, ...rest } = row; return rest; };
+  // Every answer that holds a workflow holds its tags, unless they are turned off.
+  function withTags(reply: Reply | undefined): Reply | undefined {
+    const one = (row: any) => {
+      const { tags: own = [], ...rest } = row; // a row a test put in the map may have none
+      return opts.tagsDisabled ? rest : { ...rest, tags: own };
+    };
+    if (reply?.status !== 200 || !isObject(reply.body)) return reply;
+    const { body } = reply;
+    if (Array.isArray(body.data)) return ok({ ...body, data: body.data.map(one) });
+    return 'versionId' in body && 'nodes' in body ? ok(one(body)) : reply;
+  }
+  // n8n answers any refusal of a create with the same 409: a name that is taken, empty or
+  // longer than 24 characters (checked live at 2.7.5, 2.50.20, 3.0.0 and 3.8.2).
+  function createTag(body: any): Reply {
+    const name = String(body?.name).trim();
+    if (name === '' || [...name].length > 24 || [...tags.values()].some((t) => t.name === name)) return { status: 409, body: { message: 'Tag already exists' } };
+    const t = now();
+    const tag = { id: newId(), name, createdAt: t, updatedAt: t };
+    tags.set(tag.id, tag);
+    return { status: 201, body: tag };
+  }
+  // Data tables, as answered live by 2.7.5, 2.50.20, 3.0.0 and 3.8.2. The columns of an
+  // answer come in no order: `index` gives it. No answer here ever holds rows.
+  const TYPES = ['string', 'number', 'boolean', 'date'];
+  const publicTable = ({ rows: _rows, ...t }: any) => ({ ...t, columns: [...t.columns].sort((a: any, b: any) => (a.name < b.name ? -1 : 1)) });
+  const conflict = (message: string): Reply => ({ status: 409, body: { message } });
+  function columnRefusal(c: any): Reply | undefined {
+    if (!/^[a-zA-Z][a-zA-Z0-9_]*$/.test(c?.name ?? '') || c.name.length > 63) return badRequest('Only alphabetical characters and non-leading numbers and underscores are allowed for column names, and the maximum length is 63 characters.');
+    if (!TYPES.includes(c.type)) return badRequest(`Invalid option: expected one of ${TYPES.map((t) => `"${t}"`).join('|')}`);
+    if (['id', 'createdat', 'updatedat', 'dryrunstate'].includes(c.name.toLowerCase())) return conflict(`Column name "${c.name}" is reserved as a system column name.`);
+    return undefined;
+  }
+  function routeDataTables(method: string, id: string | undefined, action: string | undefined, column: string | undefined, query: URLSearchParams, body: any): Reply | undefined {
+    const taken = (name: string, projectId: string) => [...dataTables.values()].some((t) => t.name === name && t.projectId === projectId);
+    if (!id) {
+      if (method === 'GET') return page([...dataTables.values()].map(publicTable).sort((a, b) => (a.name < b.name ? -1 : 1)), query);
+      if (method !== 'POST') return undefined;
+      const name = String(body?.name ?? '').trim();
+      if (name === '' || name.length > 128) return badRequest('request/body/name is refused');
+      const refused = body.columns.map(columnRefusal).find(Boolean);
+      if (refused) return refused;
+      const lower = body.columns.map((c: any) => c.name.toLowerCase());
+      if (new Set(lower).size !== lower.length) return { status: 500, body: { message: 'Internal server error' } };
+      // n8n before 2.18 ignores projectId.
+      const projectId = (atLeast('2.22') ? body.projectId : undefined) ?? 'personal';
+      if (taken(name, projectId)) return conflict(`Data table with name '${name}' already exists in this project`);
+      const t = now();
+      const table = { id: newId(), name, projectId, createdAt: t, updatedAt: t, rows: [], columns: body.columns.map((c: any, index: number) => ({ id: newId(), name: c.name, type: c.type, index })) };
+      dataTables.set(table.id, table);
+      return { status: 201, body: publicTable(table) };
+    }
+    const table = dataTables.get(id);
+    if (action === undefined && method === 'PATCH') {
+      if (!table) return { status: 404, body: { message: `Could not find the data table: '${id}'` } };
+      if (taken(body.name, table.projectId)) return conflict(`Data table with name '${body.name}' already exists in this project`);
+      Object.assign(table, { name: body.name, updatedAt: now() });
+      return ok(publicTable(table));
+    }
+    // The column endpoints arrived in 2.19.
+    if (action === 'columns' && column === undefined && method === 'POST') {
+      if (!atLeast('2.22')) return { status: 404, body: { message: 'not found' } };
+      if (!table) return { status: 404, body: { message: `Could not find the data table: '${id}'` } };
+      const refused = columnRefusal(body);
+      if (refused) return refused;
+      if (table.columns.some((c: any) => c.name === body.name)) return conflict(`Data table column with name '${body.name}' already exists in data table '${table.name}'`);
+      if (table.columns.some((c: any) => c.name.toLowerCase() === body.name.toLowerCase())) return { status: 500, body: { message: 'Internal server error' } };
+      const index = Math.min(body.index ?? table.columns.length, table.columns.length);
+      for (const c of table.columns) if (c.index >= index) c.index++;
+      const made = { id: newId(), name: body.name, type: body.type, index };
+      table.columns.push(made);
+      for (const row of table.rows) row[made.name] = null;
+      table.updatedAt = now();
+      return { status: 201, body: made };
+    }
+    return undefined;
+  }
+
+  // Setting tags changes neither updatedAt nor the version, and an archived workflow takes them.
+  function workflowTags(method: string, row: any, body: any): Reply | undefined {
+    if (method !== 'GET' && method !== 'PUT') return undefined;
+    if (opts.tagsDisabled) return badRequest('Workflow Tags Disabled');
+    if (!row) return notFound();
+    if (method === 'PUT') {
+      const ids = body.map((t: any) => t.id);
+      if (new Set(ids).size !== ids.length || ids.some((id: string) => !tags.has(id))) return { status: 404, body: { message: 'Some tags not found' } };
+      row.tags = ids.map((id: string) => tags.get(id));
+    }
+    return ok(row.tags ?? []);
+  }
 
   function page(rows: unknown[], query: URLSearchParams): Reply {
     let start = 0;
@@ -387,7 +481,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
       nodes: withServerIds(body.nodes), connections: body.connections, settings: keptSettings(body.settings),
       staticData: body.staticData ?? null, pinData: body.pinData ?? null, description: body.description ?? null,
       ...(atLeast('2.49') ? { nodeGroups: body.nodeGroups ?? [] } : {}),
-      createdAt: t, updatedAt: t, versionId: randomUUID(),
+      createdAt: t, updatedAt: t, versionId: randomUUID(), tags: [],
     };
     workflows.set(row.id, row);
     saveVersion(row);
@@ -460,6 +554,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
       return undefined;
     }
     if (method === 'GET' && action === 'publication-status') return publicationStatus(id, row);
+    if (action === 'tags') return workflowTags(method, row, body);
     if (method !== 'POST') return undefined;
     // /activate and /deactivate on every version; /publish and /unpublish from 3.x.
     if ((action === 'publish' || action === 'unpublish') && !atLeast('2.49')) return postNotAllowed();
@@ -489,14 +584,19 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
       const stated = STATED[opts.version];
       return ok(`openapi: 3.0.0\ninfo:\n  title: n8n Public API\n  version: 1.1.1\n${stated ? `  x-n8n-version: ${stated}\n` : ''}servers:\n  - url: /api/v1\npaths:\n  /audit: {}\n`);
     }
-    const m = url.pathname.match(/^\/api\/v1\/(workflows|credentials)(?:\/([^/]+))?(?:\/([^/]+))?$/);
+    const t = url.pathname.match(/^\/api\/v1\/data-tables(?:\/([^/]+))?(?:\/([^/]+))?(?:\/([^/]+))?$/);
+    // 2.x validates the query as it was sent (live at 2.14.2).
+    if (t && !atLeast('2.49') && url.search.includes(':')) return badRequest("Parameter 'sortBy' must be url encoded. Its value may not contain reserved characters.");
+    if (t) return routeDataTables(method, t[1], t[2], t[3], url.searchParams, body) ?? noRule;
+    const m = url.pathname.match(/^\/api\/v1\/(workflows|credentials|tags)(?:\/([^/]+))?(?:\/([^/]+))?$/);
     if (!m) return noRule;
     const [, kind, id, action] = m;
     if (url.searchParams.has('projectId')) return noProjects(`${method} ${path}`);
     // The lists take a cursor; nothing takes any other query parameter.
     const isList = method === 'GET' && !id;
     if ([...url.searchParams.keys()].some((k) => !(isList && k === 'cursor'))) return noRule;
-    const reply = kind === 'workflows' ? routeWorkflows(method, id, action, url.searchParams, body) : routeCredentials(method, id, action, url.searchParams, body);
+    if (kind === 'tags') return !id && method === 'GET' ? page([...tags.values()], url.searchParams) : !id && method === 'POST' ? createTag(body) : noRule;
+    const reply = kind === 'workflows' ? withTags(routeWorkflows(method, id, action, url.searchParams, body)) : routeCredentials(method, id, action, url.searchParams, body);
     return reply ?? noRule;
   }
 
@@ -540,7 +640,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
 
   return {
     nextPublications: (name, ...ends) => { scripted.set(name, [...(scripted.get(name) ?? []), ...ends]); },
-    base, fetch: fakeFetch as typeof fetch, workflows, credentials, calls,
+    base, fetch: fakeFetch as typeof fetch, workflows, credentials, tags, dataTables, calls,
     fail(match, how, times = 1) {
       if (!(Number.isInteger(times) || times === Infinity) || times < 1) throw new Error(`fake n8n: fail() times must be a positive whole number or Infinity, not ${times}`);
       const status = (how as any)?.status;

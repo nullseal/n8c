@@ -10,6 +10,7 @@ import { buildDocs, readTree, activeKinds, refOptionsFor, refLines, forbiddenLin
 import { buildSources } from './build.ts';
 import { planAgainstServer, type PlanRow, type Split, type Refs } from './plan.ts';
 import { validateAll } from './validate.ts';
+import { forbiddenInTables, listTables, planTables, type Listed, type TablePlan } from './data-tables.ts';
 import { entityByKind } from '../entities/index.ts';
 import { prepareWorkflow } from '../entities/workflow.ts';
 import { overlayPath, applyOverlay } from '../overlay.ts';
@@ -31,6 +32,7 @@ export interface Resource {
   split?: Split;
   kept?: string[];
   refs?: Refs;
+  tags?: { add: string[]; remove: string[] }; // workflows: the tags apply adds and removes
   archived?: boolean;  // a delete of an already-archived workflow → hard delete, not archive
   // workflows only, deletes only: the n8n id read off the server at plan time. A
   // workflow with no file may have no env mapping either (made in the n8n UI, or
@@ -188,20 +190,28 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
   }
   // Workflows as a push would send them: every reference and forbidden text.
   const lookups = await refOptionsFor(ctx);
-  problems.push(...hostLines(ctx, lookups.forbid), ...forbiddenInCredentials(ctx, tree, lookups.forbid));
+  problems.push(...hostLines(ctx, lookups.forbid), ...forbiddenInCredentials(ctx, tree, lookups.forbid), ...forbiddenInTables(ctx, tree, lookups.forbid));
+  // Every request carries the API key, so a host the overlay forbids is asked nothing.
+  const forbiddenHost = hostLines(ctx, lookups.forbid).length > 0;
+  // Before the workflows are prepared: their references need the IDs found here.
+  const tables: TablePlan = forbiddenHost ? { rows: [], problems: [], notices: [] } : await planTables(store, ctx, tree);
+  problems.push(...tables.problems);
+  notices.push(...tables.notices);
+  const tableIds: { id: string; where: string }[] = [];
   const credDefs = await ctx.getDefinitions('credentials');
   for (const e of tree.entries.workflows ?? []) {
     const p = await prepareWorkflow(ctx, e.localId, e.body, credDefs, { plan: true });
     problems.push(...p.problems);
     notices.push(...p.notices);
+    tableIds.push(...p.tableIds);
   }
   const refuse = (): never => {
     for (const n of new Set(notices)) warn(n);
     const all = [...new Set(problems)];
     throw new Error(`validation failed (${all.length}):\n` + all.map((p) => '  • ' + p).join('\n'));
   };
-  // Every request carries the API key, so a host the overlay forbids is asked nothing.
-  if (hostLines(ctx, lookups.forbid).length) refuse();
+  if (forbiddenHost) refuse();
+  if (tableIds.length && ctx.n8n) notices.push(...foreignTables(ctx, tableIds, tables.listed ?? await listTables(ctx, true)));
 
   // Baseline capture happens FIRST, right after the files are checked and before any
   // other server read (Fix 1). An n8n UI edit landing after this point is then
@@ -242,7 +252,7 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
     } catch { /* no baseline recorded this run */ }
   }
 
-  const resources: Resource[] = [];
+  const resources: Resource[] = [...tables.rows];
   // Entities that exist in the DB/on n8n but no longer have a file — i.e. you
   // deleted the directory. Deletes are only PLANNED with --destroy (the instance is
   // shared); without it they're collected as `orphans` so the plan can still say
@@ -365,10 +375,12 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
       nodes: (r.nodes ?? []).filter((n: any) => n.status !== 'identical').map((n: any) => ({ name: n.name, status: n.status })),
       fields: r.fields,
       setActive: r.setActive,
-      split: r.split, kept: r.kept, refs: r.refs,
+      split: r.split, kept: r.kept, refs: r.refs, tags: r.tags,
     });
   }
   for (const w of unpublishable(tree, rows)) warn(w);
+  const unknown = rows.filter((r) => r.tagsUnknown).map((r) => `workflow "${r.localId}"`);
+  if (unknown.length) warn(`this n8n does not report the tags of its workflows (they may be turned off there), so the tags in the files are not compared: ${unknown.join(', ')}`);
 
   const summary = { create: 0, update: 0, noop: 0, delete: 0 };
   for (const r of resources) summary[r.action]++;
@@ -385,6 +397,16 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
     summary, resources, orphans, ignored, applied: null,
     ...unanswered(root, ctx, resources, known),
   };
+}
+
+// Data tables that nodes name by a raw ID this n8n does not have: most likely another
+// environment's. A warning, not a refusal: the API key may not see every table. Where n8n
+// does not say, only the default environment's IDs are taken for its own.
+function foreignTables(ctx: EntityContext, ids: { id: string; where: string }[], listed: Listed): string[] {
+  const { tables, refused } = listed;
+  if (!tables) return ctx.isDefaultEnv === false ? ids.map((t) => `${t.where}: n8c cannot tell whether the data table ID "${t.id}" is one of this n8n: ${refused}`) : [];
+  const known = new Set(tables.map((t) => String(t.id)));
+  return ids.filter((t) => !known.has(t.id)).map((t) => `${t.where}: this n8n has no data table with the ID "${t.id}" that the API key can see, so the ID may be another environment's — write {{n8c:dataTable:<localId>}}, or give this environment's ID in the overlay`);
 }
 
 // The workflows on n8n that --destroy leaves alone because they may be one the

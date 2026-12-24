@@ -3,6 +3,8 @@ import type { EntityContext } from '../entities/types.ts';
 import { listEntityIds } from '../layout.ts';
 import { checkOverlay, checkTriggers, nodesOf, type OverlayTree } from '../overlay.ts';
 import { readTree, activeKinds, KINDS, type Tree } from './apply.ts';
+import { problemsOf } from './data-tables.ts';
+import { tagProblems } from '../entities/workflow-tags.ts';
 
 // Collect every `.node` reference inside a connections subtree.
 function collectTargets(conn: unknown, out: string[]): void {
@@ -75,6 +77,8 @@ export async function validateAll(root: string, ctx: EntityContext, _store: Stor
         `n8n is given the apply.ts name; rename in both files so the plan and the deploy agree.`);
     }
 
+    problems.push(...tagProblems(`workflow "${wfName}"`, body));
+
     // (1) credential mappings present — grouped by credential id, listing the
     // node names that use it (readable, deduplicated).
     const missingCreds = new Map<string, string[]>();
@@ -108,6 +112,8 @@ export async function validateAll(root: string, ctx: EntityContext, _store: Stor
       for (const t of targets) if (!nodeIds.has(t)) problems.push(`workflow ${wid}: connection target ${t} is not a known node`);
     }
   }
+
+  for (const e of t.entries.dataTables ?? []) problems.push(...problemsOf(e));
 
   // (4) credential data sanity: an `undefined` value means the referenced env var
   // isn't set (e.g. `data: { token: process.env.MY_TOKEN }` with MY_TOKEN missing).

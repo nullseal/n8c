@@ -797,7 +797,7 @@ test('applyOverlay: replace leaves node and credential types, group node ids, a 
   const only = applyOverlay('workflows', 'wf-1', body, { replace: { 'n8n-nodes-old': 'x', 'old-1': 'y' } });
   assert.deepEqual(only.replaced, [], 'a key that matches only there matched nothing');
   assert.equal(only.touched, false);
-  const other = applyOverlay('dataTables', 't', { name: 'old', type: 'old', key: 'old', meta: { k: 'old' } }, { replace: { old: 'new' } });
+  const other = applyOverlay('other', 't', { name: 'old', type: 'old', key: 'old', meta: { k: 'old' } }, { replace: { old: 'new' } });
   assert.deepEqual(other.body, { name: 'new', type: 'new', key: 'new', meta: { k: 'old' } }, 'any other kind: only meta');
 });
 
@@ -942,7 +942,7 @@ test('checkOverlay: a localId that does not exist', () => {
     credentials: { mong: { name: 'x' }, 'wf-1': { name: 'y' } },
   }, tree());
   assert.deepEqual(problems, [
-    'n8c.overlay.prod.ts: exclude: no workflow, credential or prompt has the localId "wf-9" — did you mean "wf-1"?',
+    'n8c.overlay.prod.ts: exclude: no workflow, credential, prompt or data table has the localId "wf-9" — did you mean "wf-1"?',
     'n8c.overlay.prod.ts: active["wf-9"]: there is no workflow "wf-9" — did you mean "wf-1"?',
     'n8c.overlay.prod.ts: active.mongo: there is no workflow "mongo" — use a workflow\'s folder name',
     'n8c.overlay.prod.ts: credentials.mong: there is no credential "mong" — did you mean "mongo"?',
@@ -1052,7 +1052,7 @@ test('checkOverlay: names the overlay file of the tree\'s environment in every m
 
 test('checkOverlay: a tree without some kinds has none of their localIds', () => {
   assert.deepEqual(checkOverlay({ exclude: ['support'], credentials: { mongo: {} } }, tree({ ids: {} })), [
-    'n8c.overlay.prod.ts: exclude: no workflow, credential or prompt has the localId "support" — check the folder name',
+    'n8c.overlay.prod.ts: exclude: no workflow, credential, prompt or data table has the localId "support" — check the folder name',
     'n8c.overlay.prod.ts: credentials.mongo: there is no credential "mongo" — check the credential\'s folder name',
   ]);
 });
@@ -1260,9 +1260,9 @@ test('checkOverlay: a localId holding part of a variable\'s value, or a short on
   await withOverlay(src, async (cwd) => {
     const overlay = await loadOverlay(cwd, ctx('prod', { S: 'abcdef-secret-1', ONE: '7', NEAR: 'wf-9' }));
     assert.deepEqual(checkOverlay(overlay!, tree()), [
-      'n8c.overlay.prod.ts: exclude: no workflow, credential or prompt has the localId <hidden> — check the folder name',
-      'n8c.overlay.prod.ts: exclude: no workflow, credential or prompt has the localId <hidden> — check the folder name',
-      'n8c.overlay.prod.ts: exclude: no workflow, credential or prompt has the localId <hidden> — check the folder name',
+      'n8c.overlay.prod.ts: exclude: no workflow, credential, prompt or data table has the localId <hidden> — check the folder name',
+      'n8c.overlay.prod.ts: exclude: no workflow, credential, prompt or data table has the localId <hidden> — check the folder name',
+      'n8c.overlay.prod.ts: exclude: no workflow, credential, prompt or data table has the localId <hidden> — check the folder name',
     ], 'no "did you mean wf-1": it would tell how close the value is');
   });
 });
@@ -1394,7 +1394,7 @@ test('checkOverlay: a localId made from a variable is not printed, whatever its 
     const values = { X: 'wf-secret-111', C: 'cred-secret-222', D: 'db', T: 'type-secret-333' };
     const problems = checkOverlay((await loadOverlay(cwd, ctx('prod', values)))!, tree());
     assert.deepEqual(problems, [
-      'n8c.overlay.prod.ts: exclude: no workflow, credential or prompt has the localId <hidden> — check the folder name',
+      'n8c.overlay.prod.ts: exclude: no workflow, credential, prompt or data table has the localId <hidden> — check the folder name',
       'n8c.overlay.prod.ts: credentials[<key>]: there is no credential <hidden> — check the credential\'s folder name',
       'n8c.overlay.prod.ts: credentials[<key>]: there is no credential <hidden> — check the credential\'s folder name',
       'n8c.overlay.prod.ts: nodes["wf-1"]["Call API"].credentials.httpHeaderAuth: there is no credential <hidden> — check the credential\'s folder name',

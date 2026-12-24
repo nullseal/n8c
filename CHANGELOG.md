@@ -1,5 +1,85 @@
 # Changelog
 
+## 0.10.0
+
+### Upgrading from 0.9.2: what you will notice
+
+- **The first `pull` changes files.** It writes each workflow's tags into its `metadata.json`, and a
+  folder per n8n data table under `data-tables/`; workflows it writes name data tables by a token. It
+  makes one new release. Until a workflow's file names tags, `plan` shows nothing about them and n8n's
+  tags stay. A `tags` list that already stood in a `metadata.json` now takes effect. With MongoDB,
+  `init` adds the collection `n8c_data_tables`.
+- **A server config with `backup.schedule` and `backup.keep` works as before.** If you take
+  `backup.schedule` out, the next `n8c ctl install` disables the backup timer and removes its two unit
+  files; from then on nobody takes backups but you, and `upgrade` before it changes n8n.
+- **A config from `n8c ctl discover` no longer has `backup.schedule` and `backup.keep`**; both stand
+  there as comments. On a host with n8c's backup timer, uncomment them before you `install` with it.
+- **For a qdrant that n8c did not install, `discover` now writes `backup.qdrant`** and leaves the
+  `qdrant` block as a comment. For `adopt` to take that qdrant over, or for an install on a clean
+  host, swap the two as the comment in the file says.
+- With the `qdrant` block in the config, `n8c ctl adopt` now takes over a qdrant that runs on the
+  host, where it refused before.
+
+### Added
+
+- **Workflow tags.** A workflow's tags are declared by name in its `metadata.json`; `pull`, `plan`,
+  `apply` and `restore` handle them. `apply` creates missing tags and never deletes or renames one.
+  Without a `tags` key n8c leaves the workflow's tags on n8n alone.
+- **Data tables.** The definitions (name and columns) of n8n data tables are kept as files under
+  `data-tables/`, created and extended by `apply`, and mapped per environment in workflow nodes with
+  `{{n8c:dataTable:<localId>}}`. Rows are never read, written or stored.
+- **`n8c ctl export`** writes a backup of an n8n that was installed by hand, with its database,
+  encryption key, settings and files, and changes nothing on that host. `n8c ctl restore` takes it on
+  a clean host. Guide: [docs/ctl/export.md](docs/ctl/export.md).
+- **`n8c ctl adopt` also takes over a qdrant** from its release that a systemd unit of yours runs:
+  together with n8n, or alone on a host whose n8n is n8c's already. The data moves as a snapshot,
+  ports and API key stay, and the old qdrant is left as it was. `adopt --undo` takes back the last
+  take-over: qdrant's first, then n8n's. Guide: [docs/ctl/adopt.md](docs/ctl/adopt.md), section 8.
+- `n8c ctl discover` writes `backup.qdrant` (unit, port, data and snapshot folders) for a running
+  qdrant that n8c did not install. It reads the folders in the order in which qdrant merges its
+  settings, leaves a value it cannot establish as `FILL IN` with the reason, and says in a comment
+  when `backup`, `restore` or `rollback` would refuse this qdrant. It also finds a qdrant whose
+  program has a version in its name, on any port.
+- `npm run e2e:ctl:export` and `npm run e2e:ctl:adopt-qdrant`: both routes on real hosts in Docker.
+
+### Changed
+
+- **`backup.schedule` and `backup.keep` are optional and have no default.** Without a schedule
+  `n8c ctl install` sets up no backup timer; without `keep`, `backup` never deletes a backup.
+  `backup.directory` stays required, because `adopt`, `upgrade`, `restore` and `rollback` need a place.
+  `discover` and `docs/ctl/example.yaml` have both keys commented out, with what each does.
+- `n8c ctl status` without `backup.schedule` does not check the timer or the age of the newest
+  backup, and says that no schedule is set.
+- `n8c ctl backup` warns of a `backup.qdrant` that `restore` would refuse. It prints one `WARN` line
+  for each reason, also with `--dry-run` and in the backup of `upgrade`. The backup is still made, and
+  the exit code is the same.
+- `n8c ctl status` has a line `qdrant restore` for `backup.qdrant`. A refusal is a `WARN`, not a
+  failed check; in `status --json` that check has `"ok": false` and `"warning": true`.
+
+### Fixed
+
+- `pull` failed against n8n 2.14, which refuses an unencoded `:` in a query.
+
+### Known limits
+
+- Tags: n8n does not change `updatedAt` when tags change, so `apply` does not notice tags that were
+  edited on n8n after the plan.
+- Data tables: n8c does not back up rows. It never deletes a table or a column and cannot change a
+  column's type; rename a column in n8n first. Adding a column needs n8n 2.19, and creating a table
+  in `n8nProjectId` needs 2.18. `refs convert` does not convert table IDs.
+- `export` does not hold qdrant or nginx, and refuses SQLite, containers, queue mode and a Postgres
+  on another host. The new host's config must keep `n8n.port` and `n8n.listenAddress` until the
+  restore is done.
+- qdrant take-over: clients on other hosts, TLS, a second key, JSON web tokens, clusters and a unit
+  named `qdrant.service` are refused. qdrant is down during the snapshot and its load. What qdrant
+  stored since the take-over does not go back with `--undo`. The old qdrant must be
+  of the same minor version as the one n8c installs, or the one before it. A load of over an hour
+  counts as failed.
+- `restore` of a qdrant still loads the snapshot on qdrant's real ports, so a client can reach it
+  during the load.
+- The new server commands were tried on Ubuntu 24.04 (x86_64) in Docker; `export` also on 22.04. Not
+  tried: aarch64, a real server, MongoDB for data tables, n8n on Postgres for tags and data tables.
+
 ## 0.9.2
 
 ### Added

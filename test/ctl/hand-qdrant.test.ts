@@ -13,6 +13,7 @@ import { STATE_PATH } from "../../src/ctl/core/state.ts";
 import { unfinishedLines } from "../../src/ctl/core/unfinished.ts";
 import { scramVerifier } from "../../src/ctl/modules/postgres.ts";
 import { restoreQdrantActions } from "../../src/ctl/modules/qdrant-backup.ts";
+import { qdrantRestoreWarnings } from "../../src/ctl/modules/qdrant-target.ts";
 import {
   addHandQdrant,
   ctxFor,
@@ -20,6 +21,7 @@ import {
   HAND_QDRANT,
   handQdrantConfig,
   handUnit,
+  noQdrantConfig,
 } from "./helpers/helpers.ts";
 
 const DIR = "/var/backups/n8n";
@@ -281,6 +283,54 @@ test("a snapshot that does not show up in snapshotsPath: the error says so and q
   ]);
   assert(r.fetchLog.some((f) => f.method === "DELETE" && f.url === `${BASE}/snapshots/${SNAP}`));
   assert(!lines(r).some((l) => l.startsWith("mv ")));
+});
+
+// --- what restore would refuse, said at backup time ---
+
+const WOULD_REFUSE = "WARN the backup can be taken, but restore would refuse this qdrant: ";
+const DYNAMIC = "vector-db.service cannot be restored: it has DynamicUser=, so its data belongs to a " +
+  "user that only it has";
+const MOUNTED = `${STORAGE} (backup.qdrant.storagePath) is a file system of its own, and a restore ` +
+  "has to rename the folder; keep qdrant's storage in a folder below the mount point";
+const warns = (l: string[]) => l.filter((x) => x.startsWith("WARN"));
+
+test("a backup warns of a qdrant that restore would refuse, and is taken all the same", async () => {
+  const clean = await host();
+  assertEquals(warns((await backup(clean)).lines), []);
+  for (const dryRun of [false, true]) {
+    const r = await host();
+    r.on(UNIT_SHOW, { stdout: handUnit({ DynamicUser: "yes" }) });
+    r.on(`df -Pk ${STORAGE}`, { stdout: DF(20_000_000, STORAGE) });
+    const res = await backup(r, dryRun);
+    assertEquals(res.code, 0, res.lines.join("\n"));
+    assertEquals(warns(res.lines), [WOULD_REFUSE + DYNAMIC, WOULD_REFUSE + MOUNTED]);
+    assertEquals(res.lines.at(-1), dryRun ? "dry run: nothing written" : `backup complete: ${NEW.slice(DIR.length + 1)}, 1 MB`);
+    assertEquals(r.files.has(`${NEW}/qdrant.snapshot`), !dryRun);
+    // The preflight's calls and the snapshot's: the warnings ask qdrant nothing.
+    const asked = (x: FakeRunner) => x.fetchLog.map((f) => `${f.method} ${f.url}`);
+    const same = await host();
+    await backup(same, dryRun);
+    assertEquals(asked(r), asked(same));
+  }
+});
+
+test("a check of the unit that fails is a warning, not the end of the backup", async () => {
+  const r = await host();
+  r.on(/^systemctl show vector-db\.service .*NeedDaemonReload/, { code: 1, stderr: "bus error" });
+  const res = await backup(r);
+  assertEquals(res.code, 0, res.lines.join("\n"));
+  const [warn, ...more] = warns(res.lines);
+  assertEquals(more, []);
+  assert(warn.startsWith("WARN could not check whether restore would refuse this qdrant: "), warn);
+  assert(warn.includes("bus error"), warn);
+});
+
+test("n8c's own qdrant and a config without one are not looked at", async () => {
+  for (const cfg of [exampleConfig(), noQdrantConfig()]) {
+    const r = await host();
+    assertEquals(await qdrantRestoreWarnings(ctxFor(r, undefined, cfg)), []);
+    assertEquals(r.calls, []);
+  }
 });
 
 // --- restore ---

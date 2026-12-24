@@ -30,7 +30,8 @@ export interface EntityDescriptor {
   // After a pull the engine records `definition[localId] = defValue ?? serverId`.
   // `serverId` is the entity's real id in the current env's n8n; `defValue`
   // overrides what's stored (credentials store `{id,name}` for remapping).
-  pullFromServer?(ctx: EntityContext): Promise<{ localId: string; name: string; body: unknown; serverId?: string; defValue?: unknown }[]>;
+  // `files`: for a kind known by its name, its folders and the localId of each name in them.
+  pullFromServer?(ctx: EntityContext, files?: { folders: ReadonlySet<string>; named: ReadonlyMap<string, string> }): Promise<{ localId: string; name: string; body: unknown; serverId?: string; defValue?: unknown }[]>;
   // Push the applied docs to n8n and return the FULL localId→value mapping for
   // the kind (replace-safe). `status` (localId → 'identical'|'changed'|'new')
   // lets the impl skip redundant server writes (e.g. not re-creating an

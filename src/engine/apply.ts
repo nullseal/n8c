@@ -7,7 +7,7 @@ import { readEntity, listEntityIds, kindDir } from '../layout.ts';
 import { nextVersionId } from '../version.ts';
 import { buildSources } from './build.ts';
 import { loadOverlay, applyOverlay, isExcluded, findForbidden, overlayPath, type EnvOverlay } from '../overlay.ts';
-import type { RefOptions, RefUse, RefProblem, RefNotice } from './refs.ts';
+import type { RefOptions, RefUse, RefProblem, RefNotice, TableRefs } from './refs.ts';
 import { createVars, type FileContext } from '../vars.ts';
 import { envFileName } from '../env.ts';
 import { registerSecret } from '../mask.ts';
@@ -34,7 +34,7 @@ export function diffNodes(desiredBody: any, liveBody: any): NodeRow[] {
 }
 
 // Every kind the files can hold, in the order a plan deploys them.
-export const KINDS = ['credentials', 'prompts', 'promptContents', 'workflows'];
+export const KINDS = ['credentials', 'dataTables', 'prompts', 'promptContents', 'workflows'];
 
 // The kinds this store/env actually processes. promptContents is Mongo-only —
 // skip it when the active store doesn't serve it (e.g. sqlite). Undefined means
@@ -58,6 +58,7 @@ export interface TreeEntry {
   raw: unknown; body: unknown;
   added: string[];     // overlay paths the plan shows (applyOverlay's `added`)
   replaced: string[];  // replace keys that matched this body
+  touched: boolean;    // the overlay changes it
   prompts: TreeEntry[]; // a workflow's node prompts (prompt.ts), as kind prompts
 }
 export interface Tree {
@@ -76,7 +77,7 @@ function entryOf(kind: string, localId: string, name: string, metadata: any, raw
   const body = dropUndefined(applied.body);
   // The overlay's data may be literal text in its file, not read through vars.
   if (kind === 'credentials') registerSecret((body as any)?.data);
-  return { localId, name, metadata, raw, body, added: applied.added, replaced: applied.replaced, prompts };
+  return { localId, name, metadata, raw, body, added: applied.added, replaced: applied.replaced, touched: applied.touched, prompts };
 }
 
 // Read the files for this environment: every reader (validation, plan, the
@@ -93,6 +94,8 @@ export async function readTree(root: string, ctx: EntityContext, codeByNode: Rec
     excluded: new Set(workflowIds.filter((id) => isExcluded(overlay, id))),
     forbid: overlay?.forbid ?? [],
     listedIds: readListedIds(root),
+    tables: new Set(listEntityIds(root, 'dataTables').filter((id) => !isExcluded(overlay, id))),
+    excludedTables: new Set(listEntityIds(root, 'dataTables').filter((id) => isExcluded(overlay, id))),
   });
   const entries: Record<string, TreeEntry[]> = {};
   const excluded: Record<string, string[]> = {};
@@ -128,8 +131,20 @@ interface TreeFacts {
   excluded: ReadonlySet<string>;
   forbid: readonly string[];
   listedIds: Record<string, string> | undefined;
+  tables: ReadonlySet<string>;          // the data tables this environment deploys
+  excludedTables: ReadonlySet<string>;
+  tableIds?: Record<string, string | undefined>; // see adoptTableIds
+  unmade?: ReadonlySet<string>;                  // those n8n offers no way to make
 }
 const factsOf = new WeakMap<object, TreeFacts>();
+
+// What a plan found out about n8n's data tables, for the rest of it: the ID of each table
+// n8n has, undefined for one the plan makes. `deployed`: false when n8n offers none, so a
+// table without an ID gets none either.
+export function adoptTableIds(ctx: EntityContext, ids: Record<string, string | undefined>, deployed: boolean): void {
+  const facts = factsOf.get(ctx)!;
+  factsOf.set(ctx, { ...facts, tableIds: ids, ...(deployed ? {} : { tables: new Set<string>(), unmade: facts.tables }) });
+}
 
 // n8c/workflow-ids.json: the default environment's n8n workflow ID → localId.
 function readListedIds(root: string): Record<string, string> | undefined {
@@ -148,6 +163,13 @@ export interface RefLookups extends RefOptions {
   localIdOf(n8nId: string): string | undefined; // this environment's n8n ID → localId
   excluded: ReadonlySet<string>;                // workflows the overlay excludes and that have no ID here
   forbid: readonly string[];
+  tables: {
+    idOf(localId: string): string | undefined;    // this environment's n8n ID of a data table
+    willExist(localId: string): boolean;          // in the files here, so this plan makes it
+    localIdOf(n8nId: string): string | undefined;
+    excluded: ReadonlySet<string>;
+    offered(localId: string): boolean;            // in the files here, and n8n offers no tables
+  };
 }
 
 // The lookups resolveRefs needs for this environment, all by own key, so a localId
@@ -172,6 +194,19 @@ export async function refOptionsFor(ctx: EntityContext): Promise<RefLookups> {
     localIdOf: (n8nId) => (Object.hasOwn(localIds, n8nId) ? localIds[n8nId] : undefined),
     excluded: new Set([...(facts?.excluded ?? [])].filter((localId) => !Object.hasOwn(ids, localId))),
     forbid: facts?.forbid ?? [],
+    tables: await tableLookups(ctx, facts),
+  };
+}
+
+async function tableLookups(ctx: EntityContext, facts: TreeFacts | undefined): Promise<RefLookups['tables']> {
+  const ids = new Map<string, unknown>([...Object.entries(await ctx.getDefinitions('dataTables')), ...Object.entries(facts?.tableIds ?? {})]);
+  const localIds = new Map([...ids].map(([localId, id]) => [String(id), localId]));
+  return {
+    idOf: (localId) => { const id = ids.get(localId); return id === undefined ? undefined : String(id); },
+    willExist: (localId) => facts?.tables.has(localId) ?? false,
+    localIdOf: (n8nId) => localIds.get(n8nId),
+    excluded: facts?.excludedTables ?? new Set(),
+    offered: (localId) => facts?.unmade?.has(localId) ?? false,
   };
 }
 
@@ -219,6 +254,20 @@ export function refLines(label: string, env: string, r: { uses: RefUse[]; proble
     : `${place(label, n.path, n.node)}: ID "${n.ref}" stays as written: an n8n API node may reach another n8n — check that it names the workflow meant`);
   return { problems, notices };
 }
+
+// The same for the data tables a workflow's nodes name.
+export function tableLines(label: string, env: string, r: TableRefs, lookups: RefLookups): string[] {
+  return r.problems.map((p) => {
+    const where = place(label, p.path, p.node);
+    if (p.kind === 'malformed-token') return `${where}: ${p.ref} is not a reference n8c can read — write {{n8c:dataTable:<localId>}}`;
+    const localId = p.ref.slice('{{n8c:dataTable:'.length, -2);
+    if (lookups.tables.excluded.has(localId)) return `${where}: ${p.ref} names data table "${localId}", which ${overlayFile(env)} excludes, so this environment does not have it — include it, or remove the reference`;
+    return lookups.tables.offered(localId)
+      ? `${where}: ${p.ref} names a data table that has no ID in this environment, and it cannot be made here`
+      : `${where}: ${p.ref} names data table "${localId}", which has no folder under data-tables/ — use a data table's folder name`;
+  });
+}
+export const placeOf = place;
 
 // Forbidden text in what is sent, by path.
 export function forbiddenLines(label: string, env: string, body: unknown, forbid: readonly string[]): string[] {

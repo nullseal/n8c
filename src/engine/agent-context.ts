@@ -12,6 +12,7 @@ export function renderAgentSection(info: { database?: string; promptContents?: b
     'workflows/<localId>/apply.ts       # one workflow per folder, body as code',
     'credentials/<localId>/apply.ts     # data comes from process.env — never a literal',
     'prompts/<localId>/apply.ts         # build-time prompts wired into nodes',
+    'data-tables/<localId>/apply.ts     # name and columns of an n8n data table — never rows',
     ...(pc ? ['prompt-contents/<localId>/apply.ts # runtime prompts read by n8n at execution'] : []),
   ];
   const layout = [root + '/', ...items.map((line, i) => (i === items.length - 1 ? '└── ' : '├── ') + line)].join('\n');
@@ -43,7 +44,8 @@ Rules for agents working here:
 - Edit \`apply.ts\` files — and, for a workflow using the per-node layout
   (\`nodes/<id>/apply.ts\` + \`code.ts\`), its \`nodes/*/code.ts\` files too. Never
   rename \`localId\` folder names — they ARE the env-neutral identity of every
-  entity. Never edit \`.states/\`. In \`metadata.json\`, change only \`name\`/\`description\`.
+  entity. Never edit \`.states/\`. In \`metadata.json\`, change only \`name\`/\`description\`
+  and, for a workflow, \`tags\` (a list of names; without it n8n's tags are left alone).
 - Secrets: a credential's \`data\` reads \`process.env.MY_TOKEN\`. Never write a
   literal secret into any file — this directory is committed.
 - After editing, run \`n8c plan\` and read the diff before \`n8c apply\`. If apply

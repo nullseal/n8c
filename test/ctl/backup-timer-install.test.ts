@@ -6,9 +6,14 @@ import { MemoryLogger } from "../../src/ctl/core/log.ts";
 import type { RunOptions, RunResult } from "../../src/ctl/core/runner.ts";
 import { runSteps, type Step } from "../../src/ctl/core/step.ts";
 import { STATE_PATH } from "../../src/ctl/core/state.ts";
-import { BACKUP_SERVICE, BACKUP_TIMER, backupTimerInstallSteps } from "../../src/ctl/modules/backup.ts";
+import {
+  BACKUP_SERVICE,
+  BACKUP_TIMER,
+  backupTimerInstallSteps,
+  backupUnitsProblem,
+} from "../../src/ctl/modules/backup.ts";
 import { backupService, backupTimer } from "../../src/ctl/templates/backup.ts";
-import { ctxFor, freshHost } from "./helpers/helpers.ts";
+import { byHandConfig, ctxFor, freshHost } from "./helpers/helpers.ts";
 
 const SERVICE_PATH = `/etc/systemd/system/${BACKUP_SERVICE}`;
 const TIMER_PATH = `/etc/systemd/system/${BACKUP_TIMER}`;
@@ -27,6 +32,11 @@ class TimerHost extends FakeRunner {
     if (line === `systemctl enable --now ${BACKUP_TIMER}`) {
       const res = await super.run(cmd, args, opts);
       if (res.code === 0) this.enabled = this.active = true;
+      return res;
+    }
+    if (line === `systemctl disable --now ${BACKUP_TIMER}`) {
+      const res = await super.run(cmd, args, opts);
+      if (res.code === 0) this.enabled = this.active = false;
       return res;
     }
     if (line === `systemctl is-enabled ${BACKUP_TIMER}`) {
@@ -54,6 +64,7 @@ function host(): TimerHost {
     .on(/^systemd-analyze calendar /, { stdout: CALENDAR_OK })
     .on("systemctl daemon-reload")
     .on(`systemctl enable --now ${BACKUP_TIMER}`)
+    .on(`systemctl disable --now ${BACKUP_TIMER}`)
     .on(`systemctl restart ${BACKUP_TIMER}`);
 }
 
@@ -65,7 +76,7 @@ function step(steps: Step[], name: string): Step {
 
 const lines = (r: FakeRunner) => r.calls.map((c) => c.line);
 const changes = (r: FakeRunner) =>
-  lines(r).filter((l) => /^systemctl (daemon-reload|enable|restart)/.test(l));
+  lines(r).filter((l) => /^systemctl (daemon-reload|enable|disable|restart)/.test(l));
 
 test("backup unit templates render exactly", () => {
   assertEquals(
@@ -355,4 +366,91 @@ test("backup directory: apply on a folder that is already right changes nothing"
   await step(backupTimerInstallSteps(ctx), "backup directory").apply();
   assertEquals(made, []);
   assertEquals(await ctx.state.createdFolder("/var/backups/n8n"), false);
+});
+
+const byHand = (r: FakeRunner) => ctxFor(r, new MemoryLogger(), byHandConfig());
+const OFF = "backup timer off";
+
+test("without backup.schedule a host without the timer gets the folder and no unit", async () => {
+  const r = host();
+  const ctx = byHand(r);
+  const run = () => runSteps(backupTimerInstallSteps(ctx), { dryRun: false, log: new MemoryLogger() });
+  assertEquals((await run()).map((x) => [x.name, x.outcome]), [
+    [OFF, "skipped"],
+    ["backup directory", "applied"],
+  ]);
+  assertEquals([r.files.has(SERVICE_PATH), r.files.has(TIMER_PATH)], [false, false]);
+  assertEquals(changes(r), []);
+  assertEquals(await ctx.state.has("backupTimer"), false);
+  assertEquals((await run()).map((x) => x.outcome), ["skipped", "skipped"]);
+});
+
+test("taking backup.schedule out disables the timer and removes its units; putting it back installs them", async () => {
+  const r = host();
+  const install = (ctx = ctxFor(r), dryRun = false) =>
+    runSteps(backupTimerInstallSteps(ctx), { dryRun, log: new MemoryLogger() });
+  await install();
+  r.calls = [];
+  const plan = await install(byHand(r), true);
+  assertEquals(plan.map((x) => [x.name, x.outcome, x.reason]), [
+    [OFF, "would-apply", `${TIMER_PATH} is there, but the config has no backup.schedule`],
+    ["backup directory", "skipped", undefined],
+  ]);
+  assertEquals([changes(r), r.files.has(TIMER_PATH), r.enabled], [[], true, true]);
+
+  await install(byHand(r));
+  assertEquals(changes(r), [`systemctl disable --now ${BACKUP_TIMER}`, "systemctl daemon-reload"]);
+  assertEquals([r.enabled, r.active], [false, false]);
+  assertEquals([r.files.has(SERVICE_PATH), r.files.has(TIMER_PATH)], [false, false]);
+  assertEquals(await byHand(r).state.has("backupTimer"), false);
+  assertEquals((await install(byHand(r))).map((x) => x.outcome), ["skipped", "skipped"]);
+
+  await install();
+  assertEquals([r.enabled, r.active], [true, true]);
+  assertEquals(r.files.get(TIMER_PATH), backupTimer({ schedule: "*-*-* 02:30:00" }));
+  assertEquals(await ctxFor(r).state.has("backupTimer"), true);
+});
+
+test("a run that died while it took the timer away is finished by the next one", async () => {
+  const r = host();
+  await runSteps(backupTimerInstallSteps(ctxFor(r)), { dryRun: false, log: new MemoryLogger() });
+  const s = () => step(backupTimerInstallSteps(byHand(r)), OFF);
+  // The timer file is gone, the service file is not.
+  r.files.delete(TIMER_PATH);
+  r.calls = [];
+  assertEquals(await s().check(), {
+    state: "needed",
+    reason: `${SERVICE_PATH} is there, but the config has no backup.schedule`,
+  });
+  r.on("systemctl daemon-reload", { code: 1, stderr: "Connection timed out" });
+  await assertRejects(() => s().apply(), Error, "Connection timed out");
+  // Both files are gone, and systemd has not read that yet: the record says so.
+  assertEquals(await s().check(), {
+    state: "needed",
+    reason: "the state file still names the backup timer, but the config has no backup.schedule",
+  });
+  r.on("systemctl daemon-reload");
+  await s().apply();
+  assertEquals(await s().check(), { state: "done" });
+  // Without its file there is no timer to disable, and systemctl would refuse.
+  assertEquals(changes(r), ["systemctl daemon-reload", "systemctl daemon-reload"]);
+});
+
+test("a timer that cannot be disabled keeps its files", async () => {
+  const r = host();
+  await runSteps(backupTimerInstallSteps(ctxFor(r)), { dryRun: false, log: new MemoryLogger() });
+  r.on(`systemctl disable --now ${BACKUP_TIMER}`, { code: 1, stderr: "Access denied" });
+  await assertRejects(
+    () => step(backupTimerInstallSteps(byHand(r)), OFF).apply(),
+    Error,
+    "Access denied",
+  );
+  assertEquals([r.files.has(SERVICE_PATH), r.files.has(TIMER_PATH)], [true, true]);
+});
+
+test("without backup.schedule no unit names the config path, so any path will do", async () => {
+  const ctx = byHand(host());
+  ctx.configPath = "/etc/n8n ctl/config.yaml";
+  assertEquals(await backupUnitsProblem(ctx), null);
+  assertEquals((ctx.runner as FakeRunner).calls, []);
 });

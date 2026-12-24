@@ -39,6 +39,8 @@ export interface QdrantTarget {
   snapshots: string;
   /** n8c did not install it, so what the config says about it may be wrong. */
   foreign: boolean;
+  /** What to do when a snapshot is not in `snapshots`, for one that is foreign. */
+  wrongSnapshots?: string;
   /** The API key, or null when it needs none. */
   key(runner: Runner): Promise<string | null>;
   /** The version of the installed qdrant, or null. */
@@ -54,7 +56,7 @@ export function qdrantTarget(cfg: Config): QdrantTarget | null {
   return cfg.backup.qdrant ? handQdrant(cfg.backup.qdrant) : null;
 }
 
-function ownQdrant(httpPort: number): QdrantTarget {
+export function ownQdrant(httpPort: number): QdrantTarget {
   return {
     label: "qdrant",
     unit: "qdrant",
@@ -81,7 +83,8 @@ function ownQdrant(httpPort: number): QdrantTarget {
   };
 }
 
-function handQdrant(hand: NonNullable<Config["backup"]["qdrant"]>): QdrantTarget {
+/** The operator's own qdrant, as `backup.qdrant` describes it. */
+export function handQdrant(hand: NonNullable<Config["backup"]["qdrant"]>): QdrantTarget {
   const target: QdrantTarget = {
     label: `qdrant (${hand.unit})`,
     unit: hand.unit,
@@ -89,6 +92,8 @@ function handQdrant(hand: NonNullable<Config["backup"]["qdrant"]>): QdrantTarget
     storage: hand.storagePath,
     snapshots: hand.snapshotsPath,
     foreign: true,
+    wrongSnapshots: "set backup.qdrant.snapshotsPath to the folder that qdrant keeps its snapshots in " +
+      "(snapshots_path in its config; a relative one starts at the unit's WorkingDirectory=)",
     key: async (runner) => (await readOperatorSecrets(runner)).qdrantApiKey ?? null,
     async version(runner) {
       // There is no binary of ours to ask; this answer needs no key.
@@ -145,11 +150,12 @@ const NOT_CARRIED = ["PassEnvironment", "RootDirectory", "RootImage", "BindPaths
 
 /**
  * How the operator's unit runs qdrant, as the arguments of `systemd-run`, or why a restore cannot
- * run it like that. Read-only; the unit may be stopped.
+ * run it like that. Read-only; the unit may be stopped. `what` is what the caller cannot do then.
  */
-async function readUnit(
+export async function readUnit(
   runner: Runner,
   unit: string,
+  what = "restored",
 ): Promise<QdrantLoader | { problem: string }> {
   const { stdout } = await runChecked(runner, "systemctl", [
     "show",
@@ -159,8 +165,8 @@ async function readUnit(
   ]);
   const p = parseProperties(stdout);
   if (p.LoadState !== "loaded") return { problem: noUnit(unit) };
-  const cannot = (why: string) => ({ problem: `${unit} cannot be restored: ${why}` });
-  // The restore reloads systemd, and the unit would then start with settings not looked at here.
+  const cannot = (why: string) => ({ problem: `${unit} cannot be ${what}: ${why}` });
+  // The run reloads systemd, and the unit would then start with settings not looked at here.
   if (p.NeedDaemonReload === "yes") {
     return cannot("systemd has not read its current file; run systemctl daemon-reload");
   }
@@ -219,6 +225,12 @@ async function readUnit(
   };
 }
 
+/** Why a restore cannot run the qdrant of `unit`, whatever its folders are; null when it can. */
+export async function unitRestoreProblem(runner: Runner, unit: string): Promise<string | null> {
+  const read = await readUnit(runner, unit);
+  return "problem" in read ? read.problem : null;
+}
+
 const noUnit = (unit: string) => `there is no unit ${unit} (backup.qdrant.unit) on this host`;
 
 /** Why the folders of `backup.qdrant` cannot be the ones its qdrant uses; one line each. */
@@ -258,14 +270,26 @@ async function apiProblems(runner: Runner, q: QdrantTarget): Promise<string[]> {
 const OWN_INSTEAD = "n8c installed qdrant on this host, and that one is backed up through the qdrant " +
   "block; backup.qdrant is for a qdrant that n8c did not install";
 
-/** What must hold for a backup of the config's qdrant, if it has one; one line per problem. */
-export async function qdrantBackupProblems(ctx: InstallContext): Promise<string[]> {
+/** What the checks of a qdrant need of the context; `discover` has no config yet. */
+type CheckContext = Pick<InstallContext, "runner" | "state">;
+
+/** Why `backup.qdrant` is wrong on a host with a qdrant of n8c's; one that adopt took over is named. */
+async function ownInstead(ctx: CheckContext, q: QdrantTarget): Promise<string> {
+  if ((await ctx.state.qdrantAdoption())?.unit !== q.unit) return OWN_INSTEAD;
+  return `n8c ctl adopt took the qdrant of ${q.unit} over; put the qdrant block into the config in place of ` +
+    "backup.qdrant, and it is backed up and restored through that";
+}
+
+/** What must hold for a backup of `q`, the config's qdrant, if it has one; one line per problem. */
+export async function qdrantBackupProblems(
+  ctx: CheckContext,
+  q: QdrantTarget | null,
+): Promise<string[]> {
   const { runner } = ctx;
-  const q = qdrantTarget(ctx.cfg);
   if (!q) return [];
   const ready = await qdrantReadyz(runner, q);
   if (!q.foreign) return ready.status === 200 ? [] : ["qdrant is not ready"];
-  if (await ctx.state.has("qdrant")) return [OWN_INSTEAD];
+  if (await ctx.state.has("qdrant")) return [await ownInstead(ctx, q)];
   const service = await serviceState(runner, q.unit);
   if (!service.installed) return [noUnit(q.unit)];
   const problems: string[] = [];
@@ -282,17 +306,10 @@ export async function qdrantBackupProblems(ctx: InstallContext): Promise<string[
 }
 
 /**
- * What must hold before a restore replaces the data of the operator's qdrant. Nothing is asked of
- * n8c's own, which `install` keeps right. One that does not run is no problem: that may be why it is
- * restored.
+ * Why a restore cannot work with the unit and the folders as they are; one line each. Read-only and
+ * without a call to qdrant, so backup and status can ask long before there is anything to restore.
  */
-export async function qdrantRestoreProblems(
-  ctx: InstallContext,
-  q: QdrantTarget,
-): Promise<{ problems: string[]; notes: string[] }> {
-  const { runner } = ctx;
-  if (!q.foreign) return { problems: [], notes: [] };
-  if (await ctx.state.has("qdrant")) return { problems: [OWN_INSTEAD], notes: [] };
+async function setupProblems(runner: Runner, q: QdrantTarget): Promise<string[]> {
   const unit = await readUnit(runner, q.unit);
   const problems = "problem" in unit ? [unit.problem] : [];
   const folders = await folderProblems(runner, q);
@@ -303,6 +320,52 @@ export async function qdrantRestoreProblems(
         "rename the folder; keep qdrant's storage in a folder below the mount point",
     );
   }
+  return problems;
+}
+
+/**
+ * What backup and upgrade warn of: a restore would refuse this qdrant. Never a problem of theirs, so
+ * a check that fails is a warning too.
+ */
+export async function qdrantRestoreWarnings(ctx: InstallContext): Promise<string[]> {
+  const q = qdrantTarget(ctx.cfg);
+  if (!q?.foreign) return [];
+  try {
+    return (await setupProblems(ctx.runner, q)).map((p) =>
+      `the backup can be taken, but restore would refuse this qdrant: ${p}`
+    );
+  } catch (e) {
+    return [`could not check whether restore would refuse this qdrant: ${(e as Error).message}`];
+  }
+}
+
+/** The line of `status` for the same: a warning, as the host runs and backs up all the same. */
+async function restoreItem(runner: Runner, q: QdrantTarget): Promise<CheckItem> {
+  let why: string;
+  try {
+    why = (await setupProblems(runner, q)).join("; ");
+  } catch (e) {
+    why = `cannot check: ${(e as Error).message}`;
+  }
+  const name = "qdrant restore";
+  return why
+    ? { ...item(name, false, why), warning: true }
+    : item(name, true, "the unit and folders allow it");
+}
+
+/**
+ * What must hold before a restore replaces the data of the operator's qdrant. Nothing is asked of
+ * n8c's own, which `install` keeps right. One that does not run is no problem: that may be why it is
+ * restored.
+ */
+export async function qdrantRestoreProblems(
+  ctx: CheckContext,
+  q: QdrantTarget,
+): Promise<{ problems: string[]; notes: string[] }> {
+  const { runner } = ctx;
+  if (!q.foreign) return { problems: [], notes: [] };
+  if (await ctx.state.has("qdrant")) return { problems: [await ownInstead(ctx, q)], notes: [] };
+  const problems = await setupProblems(runner, q);
   if (problems.length > 0) return { problems, notes: [] };
   if ((await qdrantReadyz(runner, q)).status === 200) {
     return { problems: await apiProblems(runner, q), notes: [] };
@@ -313,7 +376,7 @@ export async function qdrantRestoreProblems(
   };
 }
 
-/** The checks of `status` for `backup.qdrant`: whether it can be backed up now, and no more. */
+/** The checks of `status` for `backup.qdrant`: whether it can be backed up now, and restored. */
 export async function handQdrantChecks(runner: Runner, cfg: Config): Promise<CheckItem[]> {
   const q = qdrantTarget(cfg)!;
   const { installed, active } = await serviceState(runner, q.unit);
@@ -324,5 +387,6 @@ export async function handQdrantChecks(runner: Runner, cfg: Config): Promise<Che
       !installed ? "not installed" : active ? "active" : "not active",
     ),
     readinessItem(await qdrantReadyz(runner, q)),
+    await restoreItem(runner, q),
   ];
 }

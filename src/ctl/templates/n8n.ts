@@ -1,6 +1,12 @@
 import type { Config } from "../core/config.ts";
 import { compareVersions, parseVersion, type Version3 } from "../core/version.ts";
 
+type EnvParts = Pick<Config, "n8n" | "postgres">;
+/** The part of the config that the env file is made from. */
+export type EnvConfig = {
+  [K in keyof EnvParts]: K extends "n8n" ? Omit<EnvParts["n8n"], "memoryHigh" | "memoryMax"> : EnvParts[K];
+};
+
 /** Secrets that go into the n8n env file. Never log them or put them in a command line. */
 export interface N8nEnvSecrets {
   dbPassword: string;
@@ -89,7 +95,7 @@ export function webhookUrlName(version: string): "WEBHOOK_URL" | "N8N_WEBHOOK_UR
  * that `n8n.version` reads (`webhookUrlName`), so the file changes when an upgrade or a rollback
  * crosses 2.30.0.
  */
-export function n8nEnv(cfg: Config, s: N8nEnvSecrets): string {
+export function n8nEnv(cfg: EnvConfig, s: N8nEnvSecrets): string {
   const url = `https://${cfg.n8n.domain}/`;
   const set = (name: keyof typeof TEMPLATE_SETTINGS, value: string | number | boolean) =>
     `${name}=${value}`;

@@ -29,7 +29,8 @@ const PROCESS_SIGNALS: SignalSource = {
 export class RunGuard implements ActionWatch {
   private signal: StopSignal | null = null;
   private current: string | null = null;
-  private held = false;
+  /** What is down since `hold`; null before it. */
+  private held: string | null = null;
   private readonly handlers: [NodeJS.Signals, () => void][];
   private readonly say: (line: string) => void;
   private readonly exit: (code: number) => void;
@@ -59,8 +60,12 @@ export class RunGuard implements ActionWatch {
     return this.signal;
   }
 
-  hold(): void {
-    this.held = true;
+  hold(what = "n8n"): void {
+    this.held = what;
+  }
+
+  release(): void {
+    this.held = null;
   }
 
   dispose(): void {
@@ -73,8 +78,10 @@ export class RunGuard implements ActionWatch {
       this.exit(1);
       return;
     }
-    if (this.held) {
-      this.say(`${signal}: not stopping now, as n8n may be down; the run goes on until n8n runs again`);
+    if (this.held !== null) {
+      this.say(
+        `${signal}: not stopping now, as ${this.held} may be down; the run goes on until ${this.held} runs again`,
+      );
       return;
     }
     this.signal ??= signal;

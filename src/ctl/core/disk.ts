@@ -1,4 +1,4 @@
-import { runChecked } from "./exec.ts";
+import { failure, runChecked } from "./exec.ts";
 import type { Runner } from "./runner.ts";
 
 /** Long-running file work (dump, tar, copy) may take hours on a big host, never forever. */
@@ -27,10 +27,16 @@ export async function freeKb(
   return { mount: cols.slice(5).join(" "), availableKb: available };
 }
 
-/** Disk space used by `path` and everything below it; 0 when it is missing. */
-export async function usedKb(runner: Runner, path: string): Promise<number> {
+/**
+ * Disk space used by `path` and everything below it; 0 when it is missing. `live`: a program writes there
+ * meanwhile, so du's exit 1 for a file that has just gone is no failure when it gives a size all the same.
+ */
+export async function usedKb(runner: Runner, path: string, live = false): Promise<number> {
   if (!(await runner.exists(path))) return 0;
-  const res = await runChecked(runner, "du", ["-sk", path], { timeoutMs: LONG_TIMEOUT_MS });
+  const args = ["-sk", path];
+  const res = await runner.run("du", args, { timeoutMs: LONG_TIMEOUT_MS });
+  const enough = res.code === 0 || (live && res.code === 1 && /^\d+\s/.test(res.stdout.trim()));
+  if (!enough || res.timedOut) throw new Error(failure("du", args, res));
   const kb = Number(res.stdout.trim().split(/\s+/)[0]);
   if (!Number.isFinite(kb)) throw new Error(`du -sk ${path} gave no size`);
   return kb;

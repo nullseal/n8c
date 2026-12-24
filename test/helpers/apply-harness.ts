@@ -32,12 +32,13 @@ export function project() {
   mkdirSync(root, { recursive: true });
   const write = (file: string, text: string) => { mkdirSync(join(file, '..'), { recursive: true }); writeFileSync(file, text); };
   const entity = (kind: string) => (id: string, body: any) => {
-    write(join(root, kind, id, 'metadata.json'), JSON.stringify({ name: body.name ?? body.key }));
-    write(join(root, kind, id, 'apply.ts'), `export default ${JSON.stringify(body)};\n`);
+    const { tags, ...rest } = body; // a workflow's tags live in its metadata.json
+    write(join(root, kind, id, 'metadata.json'), JSON.stringify({ name: body.name ?? body.key, tags }));
+    write(join(root, kind, id, 'apply.ts'), `export default ${JSON.stringify(rest)};\n`);
   };
   return {
     dir, root, write,
-    workflow: entity('workflows'), credential: entity('credentials'), prompt: entity('prompts'), content: entity('prompt-contents'),
+    workflow: entity('workflows'), credential: entity('credentials'), prompt: entity('prompts'), content: entity('prompt-contents'), table: entity('data-tables'),
     remove: (kind: string, id: string) => rmSync(join(root, kind, id), { recursive: true }),
     overlay: (env: string, text: string) => write(join(dir, `n8c.overlay.${env}.ts`), text),
     done: () => rmSync(dir, { recursive: true, force: true }),
@@ -56,9 +57,9 @@ export interface Env {
   projectId?: string; home: Map<string, string>;
 }
 
-export function environment(version: FakeN8nVersion = '3.3', opts: { name?: string; client?: N8nVersion; idPrefix?: string; projectId?: string } = {}): Env {
+export function environment(version: FakeN8nVersion = '3.3', opts: { name?: string; client?: N8nVersion; idPrefix?: string; projectId?: string; tagsDisabled?: boolean } = {}): Env {
   const name = opts.name ?? 'default';
-  const fake = fakeN8n({ base: `https://${name}.example.com`, version, idPrefix: opts.idPrefix ?? 'Def' });
+  const fake = fakeN8n({ base: `https://${name}.example.com`, version, idPrefix: opts.idPrefix ?? 'Def', tagsDisabled: opts.tagsDisabled });
   const store = new MemoryStore();
   const e: Env = { name, fake, server: fake.fetch, fetch: fake.fetch, store, saved: undefined, ctx: undefined, projectId: opts.projectId, home: new Map() };
   if (opts.projectId) e.server = projects(e);
@@ -107,7 +108,7 @@ export function connect(e: Env, fetchImpl: typeof fetch, client?: N8nVersion): v
 export function copy(e: Env, version: FakeN8nVersion): Env {
   const c = environment(version, { name: e.name, client: e.ctx.client, projectId: e.projectId });
   for (const [id, home] of e.home) c.home.set(id, home);
-  for (const kind of ['workflows', 'credentials'] as const) for (const [id, row] of structuredClone(e.fake[kind])) c.fake[kind].set(id, row);
+  for (const kind of ['workflows', 'credentials', 'tags', 'dataTables'] as const) for (const [id, row] of structuredClone(e.fake[kind] as Map<string, any>)) (c.fake[kind] as Map<string, any>).set(id, row);
   Object.assign(c.store, structuredClone({ ...e.store }));
   return c;
 }
@@ -143,8 +144,8 @@ export async function deploy(root: string, e: Env, opts: { destroy?: boolean } =
 function named(e: Env, c: { method: string; path: string; body?: any }): string {
   const [, kind, id, action] = c.path.replace('/api/v1', '').split('/');
   const word = action === 'activate' ? 'publish' : action === 'deactivate' ? 'unpublish' : action;
-  const name = id ? (e.fake.workflows.get(id) ?? e.fake.credentials.get(id))?.name ?? id : `${kind} ${c.body?.name}`;
-  return `${c.method} ${name}${word ? `/${word}` : ''}`;
+  const name = id ? (e.fake.workflows.get(id) ?? e.fake.credentials.get(id) ?? e.fake.dataTables.get(id))?.name ?? id : `${kind} ${c.body?.name}`;
+  return `${c.method} ${name}${word ? `/${word}` : ''}${word === 'columns' ? ` ${c.body.name}` : ''}`;
 }
 // The writes n8n got, in order.
 export const writes = (e: Env, from = 0): string[] => e.fake.calls.slice(from).filter((c) => c.method !== 'GET').map((c) => named(e, c));
@@ -168,6 +169,8 @@ export const onN8n = (e: Env, name: string): any => {
   assert.equal(rows.length, 1, `n8n has ${rows.length} workflows named "${name}"`);
   return rows[0];
 };
+// The names of a workflow's tags on n8n, sorted.
+export const tagsOn = (e: Env, name: string): string[] => (onN8n(e, name).tags ?? []).map((t: any) => t.name).sort();
 export const idOf = async (e: Env, localId: string): Promise<string> => String((await e.store.getDefinitions(e.name, 'workflows'))[localId]);
 
 // ---- the end state ---------------------------------------------------------------
@@ -181,7 +184,8 @@ export async function endState(e: Env): Promise<any> {
   const named = (v: unknown) => JSON.parse([...ids].reduce((text, [id, name]) => text.split(id).join(name), JSON.stringify(v ?? null)));
   const byName = (rows: any[]) => rows.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
   const store: any = {};
-  for (const kind of ['credentials', 'prompts', 'promptContents', 'workflows']) {
+  for (const [id, t] of e.fake.dataTables) ids.set(id, `<table ${t.name}>`);
+  for (const kind of ['credentials', 'dataTables', 'prompts', 'promptContents', 'workflows']) {
     const active = (await e.store.listVersions(kind)).filter((v) => v.isActive);
     const definitions = await e.store.getDefinitions(e.name, kind);
     store[kind] = {
@@ -193,8 +197,10 @@ export async function endState(e: Env): Promise<any> {
   }
   return named({
     outside: e.projectId && [...e.fake.workflows.keys(), ...e.fake.credentials.keys()].filter((id) => e.home.get(id) !== e.projectId),
-    workflows: byName([...e.fake.workflows.values()].map(({ name, active, activeVersionId, versionId, isArchived, nodes, connections, settings, description, staticData }) =>
-      ({ name, active, published: activeVersionId != null, current: activeVersionId === null || activeVersionId === versionId, isArchived, nodes, connections, settings, description, staticData }))),
+    workflows: byName([...e.fake.workflows.values()].map(({ name, active, activeVersionId, versionId, isArchived, nodes, connections, settings, description, staticData, tags }) =>
+      ({ name, active, published: activeVersionId != null, current: activeVersionId === null || activeVersionId === versionId, isArchived, nodes, connections, settings, description, staticData, tags: (tags ?? []).map((t: any) => t.name).sort() }))),
+    tags: [...e.fake.tags.values()].map((t) => t.name).sort(),
+    tables: byName([...e.fake.dataTables.values()].map(({ name, columns, rows }) => ({ name, columns: columns.map((c: any) => [c.index, c.name, c.type]).sort(), rows }))),
     credentials: byName([...e.fake.credentials.values()].map(({ name, type, data }) => ({ name, type, data }))),
     store,
   });

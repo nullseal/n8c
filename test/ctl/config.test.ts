@@ -16,6 +16,7 @@ import {
 } from "../../src/ctl/core/config.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
 import {
+  byHandConfig,
   EXAMPLE_YAML,
   exampleConfig,
   exampleYamlWith,
@@ -37,6 +38,16 @@ test("the example config is valid", () => {
   assertEquals(cfg.qdrant.httpPort, 6333);
   assertEquals(cfg.system.swapSize, "4G");
   assertEquals(cfg.backup.keep, 7);
+});
+
+test("backup.keep and backup.schedule are optional and get no default; the folder is required", () => {
+  // The example config as it ships: both are commented out.
+  assertEquals(byHandConfig().backup, { directory: "/var/backups/n8n" });
+  const p = problems(exampleYamlWith((raw) => {
+    delete raw.backup.directory;
+  }));
+  assertEquals(p.length, 1);
+  assert(p[0].startsWith("backup.directory:"), p[0]);
 });
 
 test("defaults are filled in", () => {
@@ -777,7 +788,8 @@ test("backup.qdrant refuses unknown keys, odd unit names and paths that are not 
 test("backup.qdrant and the qdrant block exclude each other", () => {
   assertEquals(handProblems({}, true), [
     "backup.qdrant: cannot stand beside the qdrant block, which means that n8c installs qdrant and " +
-    "backs it up; keep the one that is true for this host",
+    "backs it up; keep the one that is true for this host: to have adopt take that qdrant over, keep the " +
+    "qdrant block and delete backup.qdrant",
   ]);
 });
 

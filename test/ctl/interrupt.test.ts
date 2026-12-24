@@ -64,6 +64,17 @@ test("a signal while the run holds is answered and not remembered", () => {
   assertEquals(said, ["SIGINT: not stopping now, as n8n may be down; the run goes on until n8n runs again"]);
 });
 
+test("the answer names what is down, and after a release a signal stops the run again", () => {
+  const { g, signals, said } = guard();
+  g.starting("stop and disable vector-db.service");
+  g.hold("qdrant");
+  signals.send("SIGTERM");
+  assertEquals(said, ["SIGTERM: not stopping now, as qdrant may be down; the run goes on until qdrant runs again"]);
+  g.release();
+  signals.send("SIGTERM");
+  assertEquals(g.stopRequested(), "SIGTERM");
+});
+
 test("dispose removes every listener", () => {
   const { g, signals } = guard();
   g.dispose();

@@ -7,7 +7,8 @@ import type { FileContext } from './vars.ts';
 
 // The ONLY fields the n8n Public API accepts on workflow create/update. Anything
 // else (id, meta, active, isArchived, tags, versionId, pinData, shared, …) is
-// read-only and makes the request 400 — so we whitelist rather than blacklist.
+// read-only and makes the request 400 — so we whitelist rather than blacklist. (Tags
+// have an endpoint of their own: see engine/apply-tags.ts.)
 // (per the `workflow` schema, additionalProperties:false; `pinData` is intentionally
 // NOT pushed — pins would override production execution.)
 export const WRITABLE = ['name', 'description', 'nodes', 'connections', 'settings', 'staticData', 'nodeGroups'] as const;
@@ -25,10 +26,10 @@ function hasRealCode(src: string): boolean {
   return src.replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '').trim().length > 0;
 }
 
-// Folder name for a kind (kind === folder, except the camelCase promptContents
-// lives under the hyphenated `prompt-contents/`).
+// Folder name for a kind (kind === folder, except the camelCase promptContents and
+// dataTables, which live under the hyphenated `prompt-contents/` and `data-tables/`).
 export function kindDir(kind: string): string {
-  return kind === 'promptContents' ? 'prompt-contents' : kind;
+  return kind === 'promptContents' ? 'prompt-contents' : kind === 'dataTables' ? 'data-tables' : kind;
 }
 
 export function entityDir(root: string, kind: string, localId: string): string {
@@ -149,6 +150,9 @@ export async function readEntity(root: string, kind: string, localId: string, co
     // Workflows with no nodes/ dir still get metadata.description passed through
     // to body.description (the n8n workflow field), matching the node branch.
     if (metadata.description !== undefined && b.description === undefined) b.description = metadata.description;
+    // Only metadata.json declares tags. In apply.ts they come from a pasted n8n export,
+    // whose tags are another n8n's objects: never used.
+    if (metadata.tags !== undefined) b.tags = metadata.tags; else delete b.tags;
     // A src/<unit> replaces its target node's code here too, matching the node
     // branch: `pull` and `restore` write this layout, and unit edits must keep deploying.
     if (Array.isArray(b.nodes)) {

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Backup e2e of `n8c ctl`: a real install (Postgres, Node.js, real n8n, qdrant; no nginx block,
 # n8n behind a proxy on another host) in a systemd Ubuntu container, then backup, retention,
-# a failed backup, restore (full and --db-only), restore refusals, a failed pg_restore and a
-# restore onto a freshly installed second host. Slow (about 10-20 minutes). Every container it
+# a failed backup, restore (full and --db-only), restore refusals, a failed pg_restore, a
+# restore onto a freshly installed second host, and a config without schedule and keep. Slow (about 10-20 minutes). Every container it
 # starts is removed at the end (KEEP=1 keeps them after a failure).
 #
 #   npm run e2e:ctl:backup                 Ubuntu 24.04
@@ -59,6 +59,8 @@ awk '/^nginx:/ { skip = 1; next } skip && /^$/ { skip = 0 } skip { next } { prin
 grep -q '^nginx:' "$work/config.yaml" && fail "could not write the config"
 sed 's/^  keep: 7$/  keep: 2/' "$work/config.yaml" >"$work/config-keep2.yaml"
 grep -q '^  keep: 2$' "$work/config-keep2.yaml" || fail "could not write the keep 2 config"
+sed '/^  keep: /d; /^  schedule: /d' "$work/config.yaml" >"$work/config-by-hand.yaml"
+grep -qE '^  (keep|schedule):' "$work/config-by-hand.yaml" && fail "could not write the config without a schedule"
 printf '%s\n' "smtpPassword: '$SMTP_DUMMY'" >"$work/secrets.yaml"
 
 # --- helpers ----------------------------------------------------------------------------------
@@ -364,8 +366,44 @@ x "$other" e2e-data check || fail "the second host lacks the restored data"
 echo "  ok   the second host runs n8n with the first host's key, database password and data"
 docker rm -f "$other" >/dev/null
 
-# --- 13. secrets ------------------------------------------------------------------------------------
-phase "13. no secret in any log, journal, output or ps line"
+# --- 13. no schedule, no keep -------------------------------------------------------------------------
+phase "13. without schedule and keep: no timer, no pruning; put back, the timer is there again"
+timer_files() { x "$main" sh -c 'ls /etc/systemd/system | grep n8nctl-backup || true' | paste -sd' ' -; }
+use_config "$main" config-by-hand.yaml
+ctl "$main" timer-off-dry install --dry-run
+expect_code "install dry run without a schedule" 0
+has "install dry run without a schedule" "would backup timer off: /etc/systemd/system/n8nctl-backup.timer is there"
+has "install dry run without a schedule" "dry run: 1 steps would run"
+[ "$(timer_files)" = "n8nctl-backup.service n8nctl-backup.timer" ] || fail "the dry run changed the timer: $(timer_files)"
+ctl "$main" timer-off install --yes
+expect_code "install without a schedule" 0
+has "install without a schedule" "install: 1 steps applied"
+[ -z "$(timer_files)" ] || fail "unit files are left: $(timer_files)"
+x "$main" sh -c '! systemctl list-timers --all --no-legend | grep -q n8nctl-backup' || fail "systemd still has the timer"
+x "$main" sh -c '! find /etc/systemd/system -name "n8nctl-backup*" | grep -q .' || fail "a link of the timer is left"
+had="$(backups "$main")"
+sleep 1
+ctl "$main" backup-by-hand backup
+expect_code "backup without keep" 0
+grep -qE 'prun|kept' <<<"$out" && fail "a backup without keep speaks of pruning"
+b4="$(backups "$main" | grep -v note | tail -1)"
+[ "$(backups "$main" | grep -vxF "$b4")" = "$had" ] || fail "a backup without keep deleted one"
+ctl "$main" status-by-hand status
+expect_code "status without a schedule" 0
+has "status without a schedule" "OK   newest backup              $b4, 0 hours old; backup.schedule is not set"
+grep -q 'backup timer' <<<"$out" && fail "status without a schedule checks the timer"
+echo "  ok   no timer, $b4 made by hand, all $(wc -l <<<"$had") others still there"
+use_config "$main" config.yaml
+ctl "$main" timer-on install --yes
+expect_code "install with the schedule back" 0
+has "install with the schedule back" "OK   backup timer               enabled"
+x "$main" systemctl is-active --quiet n8nctl-backup.timer || fail "the timer does not run"
+ctl "$main" timer-on-dry install --dry-run
+has "install dry run with the schedule back" "dry run: 0 steps would run"
+echo "  ok   the timer is back"
+
+# --- 14. secrets ------------------------------------------------------------------------------------
+phase "14. no secret in any log, journal, output or ps line"
 x "$main" /usr/local/sbin/e2e-inspect secrets || fail "secret checks failed (see above)"
 
 phase "e2e:ctl:backup passed on Ubuntu $ubuntu ($arch)"

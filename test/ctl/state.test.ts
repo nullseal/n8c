@@ -65,6 +65,17 @@ test("an adoption is recorded, and goes with n8n and postgres when it is undone"
   }
 });
 
+test("forget takes one component out; one that is not recorded writes nothing", async () => {
+  const r = new FakeRunner();
+  const s = openState(r);
+  await s.forget("backupTimer");
+  assertEquals(r.files.has(STATE_PATH), false);
+  await s.record("postgres", T1);
+  await s.record("backupTimer", T1);
+  await s.forget("backupTimer");
+  assertEquals([await s.has("backupTimer"), await s.has("postgres")], [false, true]);
+});
+
 test("record keeps the first time and the other components", async () => {
   const r = new FakeRunner();
   const s = openState(r, "/tmp/state.json");

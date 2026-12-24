@@ -1205,7 +1205,7 @@ test('list on mongodb also reads the prompt-content kind', async (t) => {
   capture(t);
   await runCli(['list']);
   const kinds = finds.map((f) => f.kind).filter(Boolean);
-  assert.deepEqual([...new Set(kinds)].sort(), ['credentials', 'promptContents', 'prompts', 'workflows']);
+  assert.deepEqual([...new Set(kinds)].sort(), ['credentials', 'dataTables', 'promptContents', 'prompts', 'workflows']);
 });
 
 // ---- types: no n8n, odd credentials, root == cwd

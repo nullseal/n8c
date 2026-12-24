@@ -165,9 +165,16 @@ system:
 
 backup:
   directory: /var/backups/n8n
-  keep: 7
-  schedule: "*-*-* 02:30:00"
+  # schedule: "*-*-* 02:30:00"
+  # keep: 7
 ```
+
+`backup.schedule` and `backup.keep` are optional, and n8c sets neither by itself: take the `# ` away for
+a backup every night at 02:30 and to keep the newest 7. Without `schedule`
+`install` sets up no backup timer: **nobody takes backups until you run `sudo n8c ctl backup`**.
+Without `keep` no backup is ever deleted, so watch the disk. `backup.directory` is required all the
+same: `backup`, the backup that `upgrade` takes first, `restore`, `rollback` and the safety copy of
+`adopt` need a place.
 
 Setup B: the same, without `listenAddress` (or with `127.0.0.1`, the default), and with the
 `nginx` block:
@@ -217,9 +224,9 @@ Postgres and qdrant. Keep `memoryHigh` below `memoryMax`.
 | `nginx.certificateKey` | Key file | Same | Same |
 | `nginx.clientMaxBodySize` | nginx upload limit | Non-zero number plus lowercase `k`, `m` or `g`. Default `16m` | `16M`, `0` |
 | `system.swapSize` | Swap file `/swapfile` | Size like `4G`, or `0` to skip swap | `4GB`, `0G` |
-| `backup.directory` | Folder for backups | Absolute path, two levels or more, no trailing `/`, `.` or `..` | `/`, system folders (`/etc`, `/usr`, `/tmp`, `/root`, ...); `/var/backups` and `/home/x` (too shallow); `/var/lib/n8n`, `/var/lib/n8nctl`, `/var/lib/postgresql`, `/var/lib/qdrant`, `/var/log/n8nctl`, `/var/tmp` and below |
-| `backup.keep` | Complete backups to keep | Integer 1 or more | `0` |
-| `backup.schedule` | systemd `OnCalendar` value | One line | An invalid calendar value |
+| `backup.directory` | Folder for backups. Required, also without a schedule | Absolute path, two levels or more, no trailing `/`, `.` or `..` | `/`, system folders (`/etc`, `/usr`, `/tmp`, `/root`, ...); `/var/backups` and `/home/x` (too shallow); `/var/lib/n8n`, `/var/lib/n8nctl`, `/var/lib/postgresql`, `/var/lib/qdrant`, `/var/log/n8nctl`, `/var/tmp` and below |
+| `backup.keep` | Optional: complete backups to keep; each `backup` deletes the older ones. Without it none is deleted | Integer 1 or more | `0` |
+| `backup.schedule` | Optional: when the backup timer runs, a systemd `OnCalendar` value. Without it there is no timer | One line | An invalid calendar value |
 | `backup.qdrant` | Optional block: a qdrant that you installed yourself, for `backup`, `restore` and `rollback` ([backup-restore.md](backup-restore.md), section 1a) | Block | Unknown keys; together with the `qdrant` block |
 | `backup.qdrant.unit` | Its systemd unit | A name that ends in `.service` | Spaces, backslashes |
 | `backup.qdrant.httpPort` | Its HTTP port on 127.0.0.1 | 1 to 65535. Default 6333 | |
@@ -232,6 +239,9 @@ Notes:
   folder that does not exist yet is simplest.
 - `systemd-analyze` checks the schedule in the last steps, after everything is installed. Check it
   first: `systemd-analyze calendar "*-*-* 02:30:00"`.
+- If you take `backup.schedule` out later, the next `install` disables the backup timer and removes
+  `n8nctl-backup.timer` and `n8nctl-backup.service` (step `backup timer off`). The backups stay. Put
+  the key back and run `install`, and the timer is there again.
 - Config errors print one line per problem, mostly `config: <key>: <message>` (or
   `config: not valid YAML at line <N>`, `config: config file not found: <path>`), and exit 2. The
   messages name keys, never values.
@@ -467,7 +477,8 @@ sudo n8c ctl install --dry-run
 
 It prints `preflight passed`, then `would <step>: <reason>` for each step (`skip  <step>` when it
 is done), and ends with `dry run: <N> steps would run, <M> already done`. On a fresh server: setup
-A `29 steps would run, 0 already done`, setup B `32 steps would run, 1 already done`. One step less
+A `27 steps would run, 1 already done`, setup B `30 steps would run, 2 already done`. Two more would run
+and one less is done with `backup.schedule`. One step less
 with `swapSize: 0`; two more with the `qdrant.webUi` block; nine less without the `qdrant` block. With `listenAddress: 0.0.0.0` a line
 `WARN n8n listens on all interfaces (n8n.listenAddress is 0.0.0.0): ...` follows
 `preflight passed`. A preflight problem prints `ERROR preflight: ...` and exits 1 (section 8).
@@ -490,36 +501,44 @@ The run ends with `install: <N> steps applied, <M> already done`, then `status:`
 report. The expected last lines:
 
 ```text
+OK   newest backup              no backups; backup.schedule is not set
+all checks passed
+```
+
+With `backup.schedule`:
+
+```text
 WARN newest backup              no backups yet; the backup timer has not run
 OK   backup timer               enabled
 all checks passed, 1 warning
 ```
 
-The exit code is 0. The `WARN` is expected; with `listenAddress: 0.0.0.0` a second one, `WARN n8n
-listen address`, follows, and the last line says `2 warnings`. Any `FAIL` ends the run with
+The exit code is 0. That `WARN` is expected; with `listenAddress: 0.0.0.0` there is one more, `WARN n8n
+listen address`, and the last line counts it. Any `FAIL` ends the run with
 `ERROR install finished, but the status report has failures`, exit 1. Now run `status` on its own.
 
 ```bash
 sudo n8c ctl status
 ```
 
-It prints one line per check: `OK` or `FAIL`, the name, a detail. Until a backup exists it ends
-with `FAIL newest backup ... no backups` and `1 of <N> checks failed`, exit 1. That one failure is
-expected; any other `FAIL` is not. Make the first backup by hand, as in
-[backup-restore.md](backup-restore.md); after that the timer runs it every night and `status`
-passes.
+It prints one line per check: `OK` or `FAIL`, the name, a detail. With `backup.schedule` it ends, until
+a backup exists, with `FAIL newest backup ... no backups` and `1 of <N> checks failed`, exit 1. That one
+failure is expected; any other `FAIL` is not. Make the first backup by hand, as in
+[backup-restore.md](backup-restore.md); after that `status` passes, and with `backup.schedule` the timer
+takes the next ones.
 
 - Setup A has no `nginx version`, `service nginx`, `port 80 (http)` or `port 443 (https)` lines.
   The n8n port line reads `OK   port 5678 (n8n) ... listening on <private IP>`.
 - Setup B has those lines, and `OK   port 5678 (n8n) ... listening on 127.0.0.1`.
 - With the `qdrant.webUi` block there is one line more: `qdrant web ui`.
 - Without the `qdrant` block there are no `qdrant` lines and no lines for ports 6333 and 6334.
+- Without `backup.schedule` there is no `backup timer` line.
 
 n8n must listen on exactly `n8n.listenAddress`. If it listens anywhere else too, the port line
 fails as `FAIL port 5678 (n8n) ... open on <address>, config says <listenAddress>`. qdrant and
 Postgres must listen on 127.0.0.1 only, in both setups. Without the `qdrant` block, `status` does
-not look at qdrant, except for two lines with `backup.qdrant`: `service <unit>` (it is active) and
-`qdrant readiness`.
+not look at qdrant, except for three lines with `backup.qdrant`: `service <unit>` (it is active),
+`qdrant readiness` and `qdrant restore` (a `WARN` when a restore would refuse the unit or its folders).
 
 ## 6. Re-runs
 
@@ -616,14 +635,14 @@ anything`. Exit 1, nothing changed. Fix every problem listed, then run again.
 | `set in both n8n.env of the config and n8nEnv of <path>: <names>; ...` | Remove each name from one of the two files |
 | `n8n.smtp is set but <path> has no smtpPassword ...`, or `/etc/n8nctl/secrets.yaml: ...` (not valid YAML, unknown key, `smtpPassword ...`, `n8nEnv ...`) | The secrets file is missing or wrong (section 3) |
 | `port <N> (<component>) is in use, but n8c did not install <component>` | Something else listens on that port |
-| `<component> is already on this host (<where>), but n8c did not install it` | Postgres, qdrant, n8n or (setup B) nginx is there already. `install` has no flag to take it over; for n8n and its Postgres, see [adopt.md](adopt.md) |
+| `<component> is already on this host (<where>), but n8c did not install it` | Postgres, qdrant, n8n or (setup B) nginx is there already. `install` has no flag to take it over; for n8n with its Postgres, and for qdrant, see [adopt.md](adopt.md) |
 | `n8n <version> is installed but the config says ...` (or qdrant) | Another version is installed. `install` never changes it |
 | `Node.js <version> is installed, but n8n <version> needs Node.js <N> ...` | A Node.js of another major. `install` does not replace an existing Node.js |
 | `<file> already has apt get Node.js from deb.nodesource.com ...` | Node.js is missing or too old, and a second NodeSource source would break `apt-get update`. Install or update `nodejs` from the source that is there, or remove that file |
 | `n8n <version> is not in the npm registry` | With a Node.js installed, preflight asks the registry which Node.js the n8n version needs |
 | `/etc/nginx/sites-enabled/n8n exists and is not n8c's link ...` | Setup B: a foreign nginx site |
 | `<dir> exists, is ... and was not created by n8c ...` | The backup folder exists with another owner or mode |
-| `/etc/n8n/encryption-key holds a backslash, which systemd would change ...` | A key you put there would reach n8n changed; a quote at its start and a line break count too. [discover.md](discover.md), section 4, step 1 |
+| `/etc/n8n/encryption-key holds a backslash, which systemd would change ...` | A key you put there would reach n8n changed; a quote at its start and a line break count too. [discover.md](discover.md), section 4, "A key that systemd changes" |
 | `cannot check ports in use: ...` | `ss` is missing or failed |
 | `cannot check what n8c installed: ...` | The state file `/var/lib/n8nctl/state.json` cannot be read |
 

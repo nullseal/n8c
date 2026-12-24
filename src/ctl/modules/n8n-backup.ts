@@ -23,19 +23,74 @@ export async function archiveN8nFiles(
 ): Promise<string[]> {
   const warnings: string[] = [];
   for (const [name, path] of N8N_ARCHIVES) {
-    const file = `${folder}/${name}`;
     // `/.`: the folder's content, also where the folder is a symlink to another disk; tar would
     // store only the link.
-    const args = ["-czf", file, "-C", "/", `${path}/.`];
-    const res = await runner.run("tar", args, { timeoutMs: LONG_TIMEOUT_MS });
-    const changedWhileRunning = res.code === 1 && !res.timedOut && n8nRunning &&
-      path === "var/lib/n8n";
-    if (changedWhileRunning) warnings.push(`${name}: ${lastLines(res.stderr, 3)}`);
-    else if (res.code !== 0 || res.timedOut) throw new Error(failure("tar", args, res));
-    await runChecked(runner, "chmod", ["600", file]);
-    await runChecked(runner, "chown", ["root:root", file]);
-    await runChecked(runner, "tar", ["-tzf", file], { timeoutMs: LONG_TIMEOUT_MS });
+    const args = ["-czf", `${folder}/${name}`, "-C", "/", `${path}/.`];
+    warnings.push(...await archive(runner, args, n8nRunning && path === "var/lib/n8n"));
   }
+  return warnings;
+}
+
+/** `tar` with `args`, which begin with `-czf <file>`, and what `archiveN8nFiles` says about the file. */
+async function archive(runner: Runner, args: string[], mayChange: boolean): Promise<string[]> {
+  const file = args[1];
+  const res = await runner.run("tar", args, { timeoutMs: LONG_TIMEOUT_MS });
+  const changed = res.code === 1 && !res.timedOut && mayChange;
+  if (!changed && (res.code !== 0 || res.timedOut)) throw new Error(failure("tar", args, res));
+  await checkArchive(runner, file);
+  return changed ? [`${file.slice(file.lastIndexOf("/") + 1)}: ${lastLines(res.stderr, 3)}`] : [];
+}
+
+async function checkArchive(runner: Runner, file: string): Promise<void> {
+  await runChecked(runner, "chmod", ["600", file]);
+  await runChecked(runner, "chown", ["root:root", file]);
+  await runChecked(runner, "tar", ["-tzf", file], { timeoutMs: LONG_TIMEOUT_MS });
+}
+
+/**
+ * The id beside a name in an archive for another host: tar takes the name there, and the id only when
+ * the name is unknown. That of `nobody`, so that it never gives a file to a real user.
+ */
+const NO_ID = 65534;
+
+/**
+ * The two archives for an n8n that n8c did not install, as `archiveN8nFiles` would write them on a host of
+ * n8c's: /etc/n8n with the key and the env file, and /var/lib/n8n with `source`, n8n's `.n8n` folder, all
+ * of it the user n8n's. n8n runs meanwhile. The key and the env file stand in a folder of their own below
+ * `folder` until they are archived.
+ */
+export async function archiveForeignN8nFiles(
+  runner: Runner,
+  folder: string,
+  n8n: { source: string; key: string; env: string },
+): Promise<string[]> {
+  const staging = `${folder}/staging`;
+  const [[etc], [data]] = N8N_ARCHIVES;
+  const secret = { mode: 0o600, owner: "root:root" };
+  for (const [, path] of N8N_ARCHIVES) {
+    await runner.mkdir(`${staging}/${path}`, { mode: 0o750, owner: "root:root" });
+  }
+  await runner.writeFile(`${staging}/etc/n8n/encryption-key`, `${n8n.key}\n`, secret);
+  await runner.writeFile(`${staging}/etc/n8n/n8n.env`, n8n.env, secret);
+  // The folder is the group n8n's and the files are not, and tar has one owner per call.
+  const plain = `${folder}/${etc.replace(/\.gz$/, "")}`;
+  const owner = (user: string, group: string) => [`--owner=${user}`, `--group=${group}`];
+  await runChecked(runner, "tar", [
+    ...["-cf", plain, ...owner("root:0", `n8n:${NO_ID}`), "--no-recursion", "-C", staging, "etc/n8n/."],
+  ]);
+  await runChecked(runner, "tar", [
+    ...["-rf", plain, ...owner("root:0", "root:0"), "-C", staging],
+    ...["etc/n8n/./encryption-key", "etc/n8n/./n8n.env"],
+  ]);
+  await runChecked(runner, "gzip", [plain]);
+  await checkArchive(runner, `${folder}/${etc}`);
+  const warnings = await archive(runner, [
+    ...["-czf", `${folder}/${data}`, ...owner(`n8n:${NO_ID}`, `n8n:${NO_ID}`)],
+    // S: what a symbolic link points at stays as it is.
+    "--transform=s,^\\.\\(/\\|$\\),var/lib/n8n/.n8n\\1,S",
+    ...["-C", staging, "var/lib/n8n/.", "-C", n8n.source, "."],
+  ], true);
+  await runner.remove(staging);
   return warnings;
 }
 

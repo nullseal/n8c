@@ -1,6 +1,6 @@
 {
   "name": "@nullseal/n8c",
-  "version": "0.9.2",
+  "version": "0.10.0",
   "description": "Terraform-style, code-first CLI to version and deploy n8n workflows, prompts and credentials from a database, and to install and operate the n8n server.",
   "type": "module",
   "license": "MIT",
@@ -50,6 +50,8 @@
     "e2e:ctl:upgrade": "bash test/e2e-ctl/upgrade/run.sh",
     "e2e:ctl:switch": "bash test/e2e-ctl/switch/run.sh",
     "e2e:ctl:adopt": "bash test/e2e-ctl/adopt/run.sh",
+    "e2e:ctl:adopt-qdrant": "bash test/e2e-ctl/adopt-qdrant/run.sh",
+    "e2e:ctl:export": "bash test/e2e-ctl/export/run.sh",
     "start": "node src/cli.ts",
     "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
     "build:server": "node scripts/build-server.ts",

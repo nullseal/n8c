@@ -13,6 +13,7 @@ import {
   npmSpaceNeeds,
 } from "../modules/n8n.ts";
 import { schemaDumpCheck } from "../modules/postgres.ts";
+import { qdrantRestoreWarnings } from "../modules/qdrant-target.ts";
 import {
   installedNode,
   nodeUpdateAction,
@@ -241,6 +242,7 @@ export async function runUpgrade(
     return 1;
   }
   log.info("preflight passed");
+  for (const w of await qdrantRestoreWarnings(ctx)) log.info(`WARN ${w}`);
   const from = plan.from!;
   const node = plan.node!;
 

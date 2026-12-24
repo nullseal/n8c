@@ -6,7 +6,7 @@ import type { RunOptions, RunResult } from "../../src/ctl/core/runner.ts";
 import { STATE_PATH } from "../../src/ctl/core/state.ts";
 import { runBackup } from "../../src/ctl/commands/backup.ts";
 import { QDRANT_KEY_PATH, QDRANT_SNAPSHOTS } from "../../src/ctl/templates/qdrant.ts";
-import { ctxFor, noQdrantConfig } from "./helpers/helpers.ts";
+import { byHandConfig, ctxFor, noQdrantConfig } from "./helpers/helpers.ts";
 
 const DIR = "/var/backups/n8n";
 const NAME = "20261213T030000Z_2.49.9";
@@ -205,6 +205,30 @@ test("retention keeps backup.keep complete backups and drops incomplete ones", a
     7,
   );
   assert(r.dirs.has(`${DIR}/operator-notes`));
+});
+
+test("without backup.keep nothing is deleted and nothing is said about it", async () => {
+  const r = host();
+  const names: string[] = [];
+  for (let d = 1; d <= 9; d++) {
+    const n = `2026120${d}T023000Z_2.49.9`;
+    names.push(n);
+    r.files.set(`${DIR}/${n}/manifest.json`, d === 4 ? "{" : complete(n));
+  }
+  const state = JSON.parse(r.files.get(STATE_PATH)!);
+  state.lastUpgrade = {
+    from: "2.49.8",
+    to: "2.49.9",
+    backup: names[0],
+    startedAt: "2026-12-01T02:30:00.000Z",
+    result: "complete",
+  };
+  r.files.set(STATE_PATH, JSON.stringify(state));
+  const log = new MemoryLogger();
+  const ctx = ctxFor(r, log, byHandConfig());
+  assertEquals(await runBackup(ctx, { dryRun: false, version: "0.4.0" }), 0);
+  assertEquals((await r.listDir(DIR)).sort(), [...names, NAME]);
+  assertEquals(log.lines.filter((l) => /prun|keep|kept/.test(l)), []);
 });
 
 test("retention neither counts nor prunes a folder whose name restore refuses", async () => {

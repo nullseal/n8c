@@ -128,7 +128,7 @@ export class MongoStore implements Store {
     indexes.push(`${this.cols.definitions}{env,kind,localId}`, `${this.cols.definitions}{env,kind,n8nId}`);
     // Per-kind collections hold live docs (1 per localId, mode:live) AND that
     // kind's version snapshot docs (tagged by versionId).
-    for (const kind of ['workflows', 'prompts', 'credentials']) {
+    for (const kind of ['workflows', 'prompts', 'credentials', 'dataTables']) {
       const name = collectionForKind(this.cols, kind);
       const col = this.db().collection(name);
       await col.createIndex({ localId: 1 }, { partialFilterExpression: { mode: 'live' } });

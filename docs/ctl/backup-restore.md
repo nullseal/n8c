@@ -47,13 +47,13 @@ version since n8c 0.8.0, n8nctl's before. The name stays so that every backup re
 ## 1a. A qdrant that you installed yourself
 
 A qdrant on this server that `n8c ctl` did not install, its release binary under a systemd unit of
-yours, can go into the same backups. Describe it under `backup:` and leave the `qdrant` block out:
+yours, can go into the same backups while it stays yours. The other way is to have `n8c ctl adopt` take it
+over, with its data: from then on it is `n8c ctl`'s own ([adopt.md](adopt.md), section 8). For the first way,
+describe it under `backup:` and leave the `qdrant` block out:
 
 ```yaml
 backup:
   directory: /var/backups/n8n
-  keep: 7
-  schedule: "*-*-* 02:30:00"
   qdrant:
     unit: vector-db.service
     httpPort: 6333
@@ -70,7 +70,9 @@ qdrant needs an API key, put it into `/etc/n8nctl/secrets.yaml` (root:root 600;
 qdrantApiKey: '<the API key>'
 ```
 
-Then check both directions. The second line needs a backup that holds the snapshot, and changes nothing:
+Then check both directions. The first line makes a backup, and prints a `WARN` line for each reason
+why a restore would refuse this qdrant. The second line needs a backup that holds the snapshot, checks
+everything a restore checks, that backup included, and changes nothing:
 
 ```bash
 sudo n8c ctl backup
@@ -85,19 +87,25 @@ What `n8c ctl` does with this qdrant:
 - **Backup:** `qdrant.snapshot` as in the table above, while qdrant runs. The manifest has the version
   that the running qdrant reports. The backup stops before it writes anything when the unit is not
   active, qdrant does not answer on `127.0.0.1:<httpPort>`, refuses the key, or a folder is not there.
-  A backup needs this qdrant from then on: while it is down, there is no nightly backup of n8n either.
+  A backup needs this qdrant from then on: while it is down, there is no backup of n8n either.
+  A unit or a storage folder that a restore would refuse does not stop it: the backup is made, with a
+  line `WARN the backup can be taken, but restore would refuse this qdrant: …` and the same exit code.
+  `backup --dry-run` and the backup of `upgrade` print it too.
 - **Restore and rollback replace its data** with the backup's, as step 4 in section 4 says. What was
   stored in this qdrant since the backup is lost, **also what programs other than n8n stored there**.
   To put back n8n alone, take `backup.qdrant` out of the config for that run.
-- `status` says whether the unit is active and qdrant ready.
-- Nothing else. `install`, `upgrade` and `adopt` do not change this qdrant, and `n8c ctl` never edits its
-  unit, binary or config. `discover` does not write this block: add it yourself.
+- `status` says whether the unit is active and qdrant ready. Its line `qdrant restore` says whether the
+  unit and the folders allow a restore; when not, it is a `WARN` with the reason, not a failed check.
+- Nothing else. With this block `install`, `upgrade` and `adopt` do not change this qdrant, and
+  `n8c ctl` never edits its unit, binary or config.
+
+`n8c ctl discover` writes this block with the values it finds ([discover.md](discover.md), section 2).
 
 A restore loads the snapshot with a qdrant that it starts for that time in the transient unit
 `n8nctl-qdrant-restore`. It runs as yours does: the program and arguments of `ExecStart=`, `User=`,
 `Group=`, `EnvironmentFile=` and `WorkingDirectory=`. The new storage folder gets the owner and mode of
-the old one. Some units cannot be run like that. `restore` refuses them before it changes anything;
-`backup` does not look, so run the dry run above once:
+the old one. Some units cannot be run like that. `restore` refuses them before it changes anything, and
+`backup` and `status` warn of them:
 
 | The unit has | What to do |
 | --- | --- |
@@ -108,10 +116,13 @@ the old one. Some units cannot be run like that. `restore` refuses them before i
 | A file that systemd has not read, or a qdrant that has not been restarted since `ExecStart=` changed | `sudo systemctl daemon-reload`, and a restart of the unit |
 
 `User=` is optional: without it, qdrant runs as root. `StateDirectory=` and a relative `storage_path` work.
-A `storagePath` that is a mount point is refused, because a restore renames the folder. A qdrant that
-does not run can be restored; a `NOTE` then says that its version and key were not checked.
+A `storagePath` that is a mount point is refused, and warned of, because a restore renames the folder.
+A qdrant that does not run can be restored; a `NOTE` then says that its version and key were not checked.
 
 ## 2. The first backup and the timer
+
+> **Without `backup.schedule` in the config nobody takes backups.** `n8c ctl` sets up no timer of its own
+> accord. Then the only backups are those you make with `sudo n8c ctl backup`, and the one `upgrade` makes.
 
 1. A dry run. It checks root, that n8n is n8c's, the backup folder (root:root 700), Postgres,
    qdrant and free disk, and lists what it would do. Expected last line: `dry run: nothing written`.
@@ -135,18 +146,36 @@ sudo n8c ctl backup
 sudo n8c ctl status
 ```
 
-From now on the timer that `install` set up, `n8nctl-backup.timer`, runs
+The timer is optional. To have backups taken by themselves, set `backup.schedule` in
+`/etc/n8nctl/config.yaml`, a systemd `OnCalendar` value, and run `sudo n8c ctl install`:
+
+```yaml
+backup:
+  directory: /var/backups/n8n
+  schedule: "*-*-* 02:30:00"
+  keep: 7
+```
+
+`install` then sets up `n8nctl-backup.timer`, which runs
 `/usr/local/bin/n8c ctl backup --config <the config install used>` on `backup.schedule`. `backup`
-never asks a question, so the timer needs no `--yes`. See its last runs:
+never asks a question, so the timer needs no `--yes`. Take the key out and run `install` again, and the
+timer and its service `n8nctl-backup.service` are removed; the backups stay. See the timer's last runs:
 
 ```bash
 journalctl -u n8nctl-backup --no-pager | tail -20
 ```
 
-`status` fails the check `newest backup` when there is no backup, when the newest one is
-incomplete, or when it is older than 48 hours.
+With `backup.schedule`, `status` fails the check `newest backup` when there is no backup, when the newest
+one is incomplete, or when it is older than 48 hours. Without it, `status` does not check the timer, and
+no backup or an old one is no failure: the line says when the newest was taken, and
+`backup.schedule is not set`. An incomplete or unreadable newest backup still fails.
 
 ## 3. Retention and disk space
+
+Pruning is optional. **Without `backup.keep` n8c deletes no backup**, not even an incomplete one, and
+the disk fills up in time: look at it now and then, and remove what you do not need by hand
+(`sudo rm -r <backup.directory>/<name>`), but not the backup of the last `upgrade`, which `rollback` uses.
+The rest of this section is about a config with `backup.keep`.
 
 After a complete backup, `backup` keeps the newest `backup.keep` complete backups. It deletes the
 older ones and every incomplete one (a folder named like a backup whose manifest is missing or
@@ -281,7 +310,7 @@ run kept (the database `<database>_pre_restore_<time>` and the `.pre-restore-<ti
 `pgrep` command that shows whether a program of the run, such as `pg_restore`, still runs, and the
 commands that put the host back. Wait until that `pgrep` prints nothing, then run the commands as
 above. They are right whichever step the run was cut off in. Then restore again. `install`, `backup`
-(also the nightly one), `restore`, `upgrade` and `rollback` say the same and stop, and `status` fails
+(also one that the timer starts), `restore`, `upgrade` and `rollback` say the same and stop, and `status` fails
 with `unfinished restore`.
 
 After a restore, run `sudo n8c ctl install --dry-run`. It should show 0 steps. If the config changed
@@ -328,8 +357,9 @@ Ctrl-C stops it between two steps, with the same report as a failure. See sectio
 [upgrade-rollback.md](upgrade-rollback.md). A reboot or `kill -9` cuts it off: see the end of section 4.
 
 `backup` run by hand does not survive a dropped connection: the hangup ends it and leaves an
-incomplete backup, which the next good backup deletes. Run it in `tmux` or `screen`, or start the
-timer's unit instead: `sudo systemctl start n8nctl-backup.service`.
+incomplete backup, which the next good backup deletes when `backup.keep` is set. Run it in `tmux` or
+`screen`, or, with `backup.schedule`, start the timer's unit instead:
+`sudo systemctl start n8nctl-backup.service`.
 
 ## 8. If something fails
 
@@ -339,16 +369,18 @@ timer's unit instead: `sudo systemctl start n8nctl-backup.service`.
 | `ERROR preflight: vector-db.service (backup.qdrant.unit) is not active`, `qdrant (vector-db.service) is not ready: ...` | Your own qdrant is down, or `httpPort` is wrong |
 | `ERROR preflight: qdrant (<unit>) answers HTTP 401 to GET /collections; ...` | Put its API key into `/etc/n8nctl/secrets.yaml` as `qdrantApiKey` |
 | `ERROR preflight: <path> (backup.qdrant.storagePath) has no folder collections in it, ...` | Name the folder that holds `collections`, often one level further down |
-| `ERROR preflight: n8c installed qdrant on this host, ...` | Use the `qdrant` block, not `backup.qdrant` |
+| `ERROR preflight: n8c installed qdrant on this host, ...`, `n8c ctl adopt took the qdrant of <unit> over; ...` | Use the `qdrant` block, not `backup.qdrant` |
 | `ERROR preflight: <unit> cannot be restored: ...` | See the table in section 1a |
+| `WARN the backup can be taken, but restore would refuse this qdrant: ...`, `WARN qdrant restore ...` in `status` | Fix it now, as the table in section 1a says: the backups hold the snapshot, but `restore` cannot put it back yet |
+| `WARN could not check whether restore would refuse this qdrant: ...` | The check itself failed; `sudo n8c ctl restore <name> --dry-run` says whether a restore works |
 | `ERROR backup failed at "qdrant (<unit>): qdrant.snapshot": qdrant wrote <file>, but it is not in <folder>; ...` | `snapshotsPath` is wrong. The snapshot was deleted again through qdrant's API |
 | `ERROR preflight: postgres does not accept connections` | Postgres is down |
-| `ERROR preflight: not enough free disk on <mount> for a backup: needs about N MB ...` | Free space, or lower `backup.keep` |
+| `ERROR preflight: not enough free disk on <mount> for a backup: needs about N MB ...` | Free space, or set or lower `backup.keep` |
 | `ERROR preflight: <dir> (backup.directory) does not exist; run ...` | Run `sudo n8c ctl install` first |
-| `ERROR backup failed at "<step>": ...`, then `ERROR backup incomplete: <folder>` once a step had finished | That backup is incomplete; the next good backup deletes it |
-| `backup: another n8c ctl run holds the lock (pid N)` | Another run (often `install`) is going on; the timer tries again the next night |
-| `FAIL newest backup ... <name> is incomplete` | The last backup failed; see its log and the journal of `n8nctl-backup` |
-| `FAIL newest backup ... <name>, N hours old` | No backup for 48 hours: the timer is not running, or it keeps failing |
+| `ERROR backup failed at "<step>": ...`, then `ERROR backup incomplete: <folder>` once a step had finished | That backup is incomplete; the next good backup deletes it when `backup.keep` is set, else remove it by hand |
+| `backup: another n8c ctl run holds the lock (pid N)` | Another run (often `install`) is going on; the timer tries again at its next time |
+| `FAIL newest backup ... <name> is incomplete` | The last backup failed; see its log in `/var/log/n8nctl`, and the journal of `n8nctl-backup` when the timer ran it |
+| `FAIL newest backup ... <name>, N hours old` | Only with `backup.schedule`. No backup for 48 hours: the timer is not running, or it keeps failing |
 | `ERROR preflight: <name> is not a backup in <dir>; complete backups: ...` | Use one of the names listed |
 | `ERROR preflight: ... does not match its sha256 in the manifest` | The file changed or the copy is broken; use another backup |
 | `ERROR the restore of <name>, started at <time>, has not finished; ...` (or `the rollback to <name>`) | A restore or rollback was cut off or failed, and the host was not put back. Do what the lines below it say (end of section 4) |

@@ -111,11 +111,12 @@ Each managed thing lives as a folder of code under the `n8c/` root:
 ```
 n8c/
 ├── workflows/<localId>/
-│   ├── metadata.json        # name, description, …
+│   ├── metadata.json        # name, description, tags, …
 │   └── apply.ts             # returns the workflow body (nodes/connections/settings)
 ├── prompts/<localId>/{ metadata.json, apply.ts }
 ├── prompt-contents/<localId>/{ metadata.json, apply.ts }
-└── credentials/<localId>/{ metadata.json, apply.ts }
+├── credentials/<localId>/{ metadata.json, apply.ts }
+└── data-tables/<localId>/{ metadata.json, apply.ts }   # name and columns, never rows
 ```
 
 `apply.ts` default-exports the entity body (a value, or a function returning one, which n8c calls with
@@ -179,6 +180,7 @@ On **MongoDB**, all collections default to `n8c_<name>` and are fully renameable
 | `n8c_prompts`          | live prompt docs + versions |
 | `n8c_prompt_contents`  | live runtime-prompt docs + versions |
 | `n8c_credentials`      | live credential docs (encrypted) + versions |
+| `n8c_data_tables`      | live data-table definitions (name, columns; never rows) + versions |
 | `n8c_manifests`        | **only** version metadata — one doc per `{ kind, versionId }` |
 | `n8c_definitions`      | per-env `localId → n8nId` mapping, one doc per entity |
 
@@ -216,8 +218,8 @@ Code-node units under `src/<unit>` are inlined into their target nodes *before* 
   removes prompts / prompt-contents from the DB's live docs (their history stays).
 
 A workflow is `changed` when any of these differ from the server: a node, the
-`active` flag, the workflow `name`, `connections`, `description`, `nodeGroups`, or a
-`settings` key your files actually set. `plan` names the parts that differ in
+`active` flag, the workflow `name`, `connections`, `description`, `nodeGroups`, the
+[tags](#workflow-tags) its files name, or a `settings` key your files actually set. `plan` names the parts that differ in
 parentheses, e.g. `~ workflow  [id]  MKD_ Orders  (name, load_prompts)`.
 A workflow whose start an apply could not confirm is listed too, as `(triggers not started)` or
 `(start of triggers not confirmed)`, until an apply confirms it
@@ -259,6 +261,108 @@ their body from `metadata.json`, so there is only one place to edit.
 
 `plan` refuses to run while the two disagree, naming both values, rather than
 printing the new name and deploying the old one.
+
+### Workflow tags
+
+A workflow's tags are a list of names in its `metadata.json`, in both layouts:
+
+```json
+{ "name": "Orders", "tags": ["billing", "nightly"] }
+```
+
+| In `metadata.json` | What it means |
+|---|---|
+| no `tags` | n8c leaves the workflow's tags on n8n alone, and `plan` never lists them. |
+| `"tags": ["billing"]` | The workflow has exactly these tags: `apply` adds what is missing and takes the others off. |
+| `"tags": []` | The workflow has no tags: `apply` takes all of them off. |
+
+- `plan` lists a difference as `(tags)`, with the names under it: `tags: + billing, - old`.
+- `apply` creates a tag that n8n does not have. It **never deletes and never renames a tag on n8n**: a
+  workflow outside the project may use it. A tag that no workflow has any more stays in n8n until you
+  delete it there. Names are compared exactly, as n8n does: `Billing` and `billing` are two tags.
+- When only the tags of a workflow change, `apply` sends the tags alone. The workflow is not sent, so
+  n8n does not publish it again.
+- `pull` writes the names, sorted. A workflow without tags on n8n gets no `tags` key, unless its file
+  names tags already: then the list becomes `[]`.
+- A release keeps the tags each workflow had, so `restore <release> --apply` puts them back. Where the
+  files named no tags when an `apply` made the release, and name none now, they still name none after the
+  restore, and n8n's tags stay. A release made before n8c handled tags says nothing about them, and leaves
+  the tags in the files and on n8n.
+- Where only the tags differ, `pull` and `restore` change the list in `metadata.json` and no other file,
+  also in a folder written by hand or one that reads `vars`. A `pull` adds no list to a folder written by
+  hand that has none: it reports the difference.
+- A tag name has 1 to 24 characters and no space at either end: `plan` refuses any other.
+- `replace` and `forbid` of the [overlay](#the-overlay-what-differs-in-one-environment) also reach
+  tag names. Only `metadata.json` declares tags: a `tags` that `apply.ts` returns is ignored.
+
+Tags work with every n8n 2.x and 3.x, without a paid license. The API key needs the scopes `tag:list`,
+`tag:create` and `workflowTags:update`. When n8n refuses the tags (403, or 404 where its API has none),
+the workflows whose tags change are still deployed, and their rows fail with a message that says so; every
+other workflow is not affected. On an n8n with tags turned off (`N8N_WORKFLOW_TAGS_DISABLED`), `plan` and
+`apply` print a warning and leave them out.
+
+n8n does not change a workflow's `updatedAt` when its tags change, so `apply` does not notice tags that
+someone changed on n8n after the plan was made: it sets those of the files.
+
+### Data tables
+
+n8c keeps the **definition** of n8n's data tables: the name and the columns. `pull` writes one folder per
+table, and `apply` creates and extends tables from it:
+
+```ts
+// n8c/data-tables/<localId>/apply.ts — metadata.json holds the same name
+export default function () {
+  return {
+    name: 'Orders',
+    columns: [{ name: 'sku', type: 'string' }, { name: 'qty', type: 'number' }], // or boolean, date
+  };
+}
+```
+
+**n8c does not back up rows.** It never reads, writes, stores or shows a row of a data table, and a
+release holds none. Back up n8n's own database for them.
+
+What `apply` does with a difference between the files and n8n:
+
+| Difference | What happens | The rows |
+|---|---|---|
+| n8n has no such table | It is created, empty. | |
+| a new column in the files | It is added, after the column before it in the files. | stay; the new column is empty |
+| another table name in the files | The table is renamed. | stay |
+| a column on n8n that the files do not name | It stays, and `plan` says so. n8c never deletes a column. | stay |
+| another type for a column | `plan` stops: n8n cannot change a type, and only deleting the column would do it. | stay |
+| a table without a folder | It stays on n8n, also with `--destroy`. n8c never deletes a table. | stay |
+| another order of columns | No difference. | stay |
+
+- **Renaming a column:** rename it in n8n first (n8n keeps its values), then in the files. A column renamed
+  in the files alone is a new one to n8c: `apply` would add it, empty, next to the old one.
+- **Which table is meant:** files know a table by its name. The n8n ID is per environment, in the database:
+  `pull` records it, and `apply` when it creates a table or finds one that n8n already has under that name
+  (`plan` shows `found on n8n by its name`). From then on the ID counts, which is how a rename is possible.
+  With `n8nProjectId`, only tables of that project count. Without it, two tables of one name in two
+  projects stop the plan.
+- **In workflows,** a node names a table by its ID, which differs in every environment. Write
+  `{{n8c:dataTable:<localId>}}` as the `value` of the node's `dataTableId`, in a Data table node, its tool,
+  and the Evaluation nodes. It becomes this environment's ID, also that of a table created in the same
+  `apply`. `pull` writes these tokens in every file it writes, whatever
+  [`workflowRefs`](#referring-to-other-workflows) says. A file that is in step with n8n is not rewritten, and
+  `n8c refs convert` does not convert table IDs: write the token there by hand. A raw ID is sent as it is, and `plan` warns when this
+  n8n has no table with that ID. In any other place, such as a Code node, a table token is an error.
+- n8n's **By name** mode in a node is left alone. n8n looks for a table whose name *contains* the text and
+  takes the one changed last, so a token is safer.
+- `restore` brings definitions back, never rows. With `--apply`, a table that was deleted since is created
+  again, empty; columns and tables added since stay.
+- `replace` of the overlay reaches a table's name and not its columns; `exclude` and `forbid` work as for
+  every other kind.
+
+Data tables need **n8n 2.7 or later**. (`pull`, and `apply` without `--force` or `--no-verify`, need 2.8 as before: see
+[n8n versions](#n8n-versions).) Adding a column needs 2.19 (before that the row fails, and says to add it
+in n8n), and creating a table in `n8nProjectId` needs 2.18. The API key needs the scopes `dataTable:list`,
+`dataTable:create`, `dataTable:update` and `dataTableColumn:create`. On an older n8n, or with a key that may not
+list tables, a project without data tables is not affected; one that has them gets a warning in `plan`, its
+tables are left out, and the rest deploys. A workflow that names a table with no ID here then stops the plan.
+Before it changes a table, `apply` reads it again and does only what is still missing, so data tables are
+not part of the [stale-plan check](#stale-plan-protection). An update of a table that is gone by then fails.
 
 ### Archived workflows
 
@@ -663,7 +767,8 @@ missing field like `allowedDomains`. The API key is never logged.
     "credentials": "n8c_credentials",
     "definitions": "n8c_definitions",
     "manifests": "n8c_manifests",
-    "promptContents": "n8c_prompt_contents"
+    "promptContents": "n8c_prompt_contents",
+    "dataTables": "n8c_data_tables"
   },
   "credentials": { "encrypted": true }
 }
@@ -1053,8 +1158,8 @@ its folder in the files.
   constant is an ID field and is read.
 - **A workflow that writes workflow IDs into a database** has to be run again when an
   environment gets new IDs.
-- **Agent IDs and data table IDs** belong to one n8n too. n8c does not map them: give each
-  environment's value with a node patch in the overlay.
+- **Agent IDs** belong to one n8n too. n8c does not map them: give each environment's value with a
+  node patch in the overlay. Data tables have a token of their own: see [Data tables](#data-tables).
 - **n8n keeps most settings that a file stops naming.** An update merges into what n8n has, so
   taking a setting out of the files changes nothing there. Only `settings.errorWorkflow`,
   `settings.timezone` and `settings.executionTimeout` are cleared (n8c sends n8n's default
@@ -1141,19 +1246,17 @@ The limits of `n8c ctl` are in [docs/ctl/README.md](docs/ctl/README.md#known-lim
 
 ## Roadmap
 
-Today n8c versions and deploys **workflows**, **prompts**, **credentials** and the runtime
-**prompt-content** registry, and can scope to a single n8n project (`n8nProjectId`). Planned — to bring
+Today n8c versions and deploys **workflows** with their tags, **prompts**, **credentials**, the
+definitions of **data tables** and the runtime **prompt-content** registry, and can scope to a single n8n project (`n8nProjectId`). Planned — to bring
 the rest of an n8n instance under the same `plan` / `apply` / release / rollback model:
 
 | Entity | Status | Notes |
 |---|---|---|
 | **Projects** | Planned | Manage projects and workflow/credential assignment (today: scope to one project). |
 | **Variables** | Planned | Version & deploy n8n environment variables. |
-| **Tags** | Planned | Workflow tags. |
 | **Folders** | Planned | Workflow folders / organization. |
 | **External secrets** | Exploring | External secret-store references. |
 | **Users & roles (RBAC)** | Exploring | Users, roles and permissions. |
-| **Data tables** | Exploring | n8n data tables. |
 
 **A note on n8n editions & licensing.** Several of these — projects, variables, folders, external
 secrets and RBAC — are **n8n Enterprise** features, exposed only on licensed editions and only where
@@ -1179,15 +1282,22 @@ type stripping:
 ## Server: `n8c ctl`
 
 `n8c ctl` installs and operates the server n8n runs on: one Ubuntu 22.04 or 24.04 host, with n8n from
-npm under systemd, Postgres, optionally qdrant and nginx, and nightly backups. Its commands are
-`install`, `status`, `backup`, `restore`, `upgrade`, `rollback`, `discover` and `adopt`. It runs as root
+npm under systemd, Postgres, optionally qdrant and nginx, and backups, on a schedule when the config
+has one. Its commands are `install`, `status`, `backup`, `restore`, `upgrade`, `rollback`, `discover`,
+`adopt` and `export`. It runs as root
 on that host. It is n8nctl 0.5.1, moved into n8c. `ctl` has its own options and exit codes (0, 1, 2),
 and `n8c mcp` does not expose it.
 
 It never takes over software it did not install, with one exception that you start yourself:
 `n8c ctl adopt` takes over an n8n that was installed by hand, and its Postgres on the same host
 ([docs/ctl/adopt.md](docs/ctl/adopt.md)). The data stays where it is, everything else on the host is
-left alone, and `adopt --undo` goes back to the old n8n.
+left alone, and `adopt --undo` goes back to the old n8n. With the `qdrant` block in the config, `adopt`
+also takes over a qdrant that a systemd unit of yours runs; `backup.qdrant` instead only puts such a
+qdrant into the backups.
+
+To move a hand-installed n8n to a clean host instead, `n8c ctl export` writes a backup of it without
+changing that host, and `n8c ctl restore` takes it on the new one
+([docs/ctl/export.md](docs/ctl/export.md)).
 
 On the host, use the server binary; the npm package does not hold it. Each release from 0.9.2 on has
 it on GitHub, and `install.sh` downloads the one for the host, checks its sha256 and installs it as
@@ -1272,7 +1382,7 @@ npx c8 report --reporter=html    # then open coverage/index.html
 `scripts/live-smoke.mjs` runs the compiled CLI against a real n8n in Docker. It authors a credential,
 a workflow and a `src/` unit, then checks through n8n's own API that plan, apply, publishing,
 `settings.timeSavedMode`, credential rotation, drift detection, drafts, `restore`, `pull`, descriptions,
-projects, `--destroy`, a trigger that cannot start and a wrong API key all behave as documented. Each run starts a throwaway n8n with its port bound to
+projects, tags, data tables, `--destroy`, a trigger that cannot start and a wrong API key all behave as documented. Each run starts a throwaway n8n with its port bound to
 127.0.0.1, creates an owner account and an API key inside it, and removes the container at the end.
 It needs the docker CLI pointed at a running engine (with Rancher Desktop, set
 `DOCKER_HOST=unix://$HOME/.rd/docker.sock`); the first run of a version pulls its image, about 2 GB.

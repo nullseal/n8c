@@ -431,11 +431,12 @@ MONGO_DB=n8c</code></pre></div>
         <h3 style="margin-bottom:14px">Entities on disk</h3>
         <div class="codeblock"><button class="copy-btn">Copy</button><pre><code>n8c/
 ├── workflows/&lt;localId&gt;/
-│   ├── metadata.json   # name, description
+│   ├── metadata.json   # name, description, tags
 │   └── apply.ts        # returns the workflow body
 ├── prompts/&lt;localId&gt;/
 ├── prompt-contents/&lt;localId&gt;/
 ├── credentials/&lt;localId&gt;/
+├── data-tables/&lt;localId&gt;/  # name and columns, never rows
 └── workflow-ids.json   # default environment's n8n IDs → localIds
 n8c.overlay.&lt;env&gt;.ts    # optional: what differs in one environment</code></pre></div>
         <p style="color:var(--text-dim); font-size:0.92rem; margin-top:14px"><code>apply.ts</code> default-exports the entity body (a value, or a function called with <code>{ env, vars }</code>). Workflows export as readable code — each node a named object, connections inline. Local IDs are env-neutral UUIDs, never the n8n ID.</p>
@@ -483,7 +484,7 @@ n8c.overlay.&lt;env&gt;.ts    # optional: what differs in one environment</code>
 
     <div class="callout" style="border-left-color: var(--blue)">
       <span class="ci">🖥️</span>
-      <p><b>The server too (new in 0.8.0).</b> <code>n8c ctl</code> sets up one Ubuntu 22.04 or 24.04 host with n8n, Postgres, qdrant, optionally nginx, and nightly backups, then backs it up, restores, upgrades and rolls it back. It runs from a server binary that you build from the source (<code>npm run build:server</code>) and never takes over software it did not install. <a href="https://github.com/nullseal/n8c/blob/main/docs/ctl/README.md" target="_blank" rel="noopener">The <code>n8c ctl</code> guide</a>.</p>
+      <p><b>The server too (new in 0.8.0).</b> <code>n8c ctl</code> sets up one Ubuntu 22.04 or 24.04 host with n8n, Postgres, qdrant, optionally nginx, and backups (on a schedule when the config has one), then backs it up, restores, upgrades and rolls it back. It runs from a server binary that you build from the source (<code>npm run build:server</code>) and never takes over software it did not install. <a href="https://github.com/nullseal/n8c/blob/main/docs/ctl/README.md" target="_blank" rel="noopener">The <code>n8c ctl</code> guide</a>.</p>
     </div>
 
     <div class="callout" style="border-left-color: var(--green)">
@@ -510,11 +511,9 @@ n8c.overlay.&lt;env&gt;.ts    # optional: what differs in one environment</code>
         <tbody>
           <tr><td>Projects</td><td><span class="pill">Planned</span></td><td>Manage projects &amp; workflow/credential assignment (today: scope to one project).</td></tr>
           <tr><td>Variables</td><td><span class="pill">Planned</span></td><td>Version &amp; deploy n8n environment variables.</td></tr>
-          <tr><td>Tags</td><td><span class="pill">Planned</span></td><td>Workflow tags.</td></tr>
           <tr><td>Folders</td><td><span class="pill">Planned</span></td><td>Workflow folders / organization.</td></tr>
           <tr><td>External secrets</td><td><span class="pill" style="background:rgba(145,152,161,0.14);color:var(--text-dim)">Exploring</span></td><td>External secret-store references.</td></tr>
           <tr><td>Users &amp; roles (RBAC)</td><td><span class="pill" style="background:rgba(145,152,161,0.14);color:var(--text-dim)">Exploring</span></td><td>Users, roles and permissions.</td></tr>
-          <tr><td>Data tables</td><td><span class="pill" style="background:rgba(145,152,161,0.14);color:var(--text-dim)">Exploring</span></td><td>n8n data tables.</td></tr>
         </tbody>
       </table>
       </div>

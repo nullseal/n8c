@@ -23,8 +23,9 @@ import { setDebug } from './debug.ts';
 import { packageVersion } from './package-version.ts';
 import { maskSecrets } from './mask.ts';
 
-const GROUP_TO_KIND: Record<string, string> = { workflow: 'workflows', prompt: 'prompts', 'prompt-content': 'promptContents', credential: 'credentials' };
-const KIND_TO_SINGULAR: Record<string, string> = { workflows: 'workflow', prompts: 'prompt', promptContents: 'prompt-content', credentials: 'credential' };
+// Data tables first: a pulled workflow names them by the localIds this gives.
+const GROUP_TO_KIND: Record<string, string> = { 'data-table': 'dataTables', workflow: 'workflows', prompt: 'prompts', 'prompt-content': 'promptContents', credential: 'credentials' };
+const KIND_TO_SINGULAR: Record<string, string> = { workflows: 'workflow', prompts: 'prompt', promptContents: 'prompt-content', credentials: 'credential', dataTables: 'data-table' };
 const MSG_MAX = 60;
 
 // Tail of an apply line. `no changes` only when the content is identical to live
@@ -97,6 +98,12 @@ export function renderPlanSplit(r: { split?: { baseline: true; files: string[]; 
   return lines.join('\n');
 }
 
+// Under a workflow whose tags change, which ones: `tags: + billing, - old`.
+export function renderPlanTags(r: { tags?: { add: string[]; remove: string[] } }): string {
+  if (!r.tags) return '';
+  return dim(`      tags: ${[...r.tags.add.map((t) => `+ ${t}`), ...r.tags.remove.map((t) => `- ${t}`)].join(', ')}`);
+}
+
 // What the files no longer name that n8n keeps: an update merges into what n8n
 // has, so taking it out of the files changes nothing there. Not a change.
 export function renderPlanKept(resources: { kind: string; localId?: string; name: string; kept?: string[] }[]): string {
@@ -115,6 +122,8 @@ function printPlanSummary(state: { summary: any; resources: any[]; orphans?: any
     if (r.action === 'noop') continue;
     const type = KIND_TO_SINGULAR[r.kind] ?? r.kind;
     console.log(`  ${styleStatus(ACTION_STATUS[r.action])} ${ACTION_SIGN[r.action]} ${type}  ${renderResourceId(r)}${r.name}${renderChangedParts(r)}`);
+    const tags = renderPlanTags(r);
+    if (tags) console.log(tags);
     const split = opts.split ? renderPlanSplit(r) : '';
     if (split) console.log(split);
   }
@@ -185,7 +194,7 @@ async function unconfirmedWarning(ctx: EntityContext, unconfirmed: Set<Resource>
 // True if the n8c root already holds entity files that a `pull` would overwrite or
 // prune (so we should confirm before clobbering local edits). Empty/absent → false.
 export function dirHasEntities(root: string): boolean {
-  for (const kind of ['workflows', 'prompts', 'prompt-contents', 'credentials']) {
+  for (const kind of ['workflows', 'prompts', 'prompt-contents', 'credentials', 'data-tables']) {
     const dir = join(root, kind);
     if (existsSync(dir) && readdirSync(dir).length > 0) return true;
   }
@@ -324,7 +333,7 @@ async function writeTypesFile(store: any, ctx: any, root: string): Promise<strin
 // Every managed kind's version list (real kind keys), the input for generation
 // grouping/resolution. prompt-content is skipped on backends that don't serve it.
 async function readGenerations(store: any, ctx: any): Promise<{ kind: string; versions: any[] }[]> {
-  const kinds = ['workflows', 'prompts', 'credentials', ...(ctx.promptContentsEnabled === false ? [] : ['promptContents'])];
+  const kinds = ['workflows', 'prompts', 'credentials', 'dataTables', ...(ctx.promptContentsEnabled === false ? [] : ['promptContents'])];
   return Promise.all(kinds.map(async (kind) => ({ kind, versions: await listEntity(store, entityByKind[kind]) })));
 }
 
@@ -586,6 +595,9 @@ export function buildProgram(): Command {
         const activeGen = groupByGeneration(await readGenerations(store, ctx)).find((x) => x.active);
         const changedKinds = pulled.filter((p) => isKindChanged(activeGen?.members.find((m) => m.kind === p.kind), p.result));
         for (const p of pulled) {
+          const { refused, status, docs } = p.result;
+          if (refused && ((status !== 404 && status !== 405) || docs.length)) console.log(notice(`! data tables were not pulled: ${maskSecrets(refused)}`));
+          if (refused || (p.kind === 'dataTables' && !docs.length && !changedKinds.includes(p))) continue;
           const changed = changedKinds.includes(p);
           console.log(`pulled ${p.g} ${p.result.count} — ${hash(p.result.checksum.slice(0, 8))} — ${changed ? 'changed' : dim('no changes')}`);
         }

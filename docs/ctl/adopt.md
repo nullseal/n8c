@@ -6,8 +6,10 @@ and replaces how n8n is run. Afterwards `install`, `status`, `backup`, `restore`
 `rollback` work on the host as on one that `install` set up. You run these commands by hand over SSH.
 [README.md](README.md) is the reference for every command.
 
-`adopt` is the only command that takes over software n8c did not install, and only n8n and its
-Postgres. Every other command still refuses it.
+The other route leaves this host as it is and moves the data to a clean one: [export.md](export.md).
+
+`adopt` is the only command that takes over software n8c did not install: n8n with its Postgres, and,
+when the config has the `qdrant` block, a qdrant (section 8). Every other command still refuses it.
 
 What it does:
 
@@ -16,12 +18,13 @@ What it does:
 - The old unit is stopped and disabled. Its file, the old `.n8n` folder and the old n8n package stay:
   they are the way back. A unit named `n8n.service` is replaced by `n8c ctl`'s; its file and drop-ins
   are in the safety copy, and so are the files the unit reads settings from (`EnvironmentFile=`).
-- The normal `install` steps run: login rules in `pg_hba.conf`, n8n's settings, the unit, the backup
-  timer, and whatever else the config asks for.
+- The normal `install` steps run: login rules in `pg_hba.conf`, n8n's settings, the unit, and whatever
+  else the config asks for, such as the backup timer when `backup.schedule` is set.
 
 What it leaves alone: other databases and roles in the same Postgres, and every other program on the
-host, such as MongoDB, qdrant or nginx. The data of a qdrant on this host can go into `n8c ctl`'s backups
-all the same, with `backup.qdrant` ([backup-restore.md](backup-restore.md), section 1a). `adopt` never
+host, such as MongoDB or nginx, and a qdrant when the config has no `qdrant` block. The data of such a
+qdrant can go into `n8c ctl`'s backups all the same, with `backup.qdrant`
+([backup-restore.md](backup-restore.md), section 1a). `adopt` never
 changes n8n's version. One package may be added to
 Postgres: a plain `apt-get install postgresql` leaves out `postgresql-contrib`, which `n8c ctl` wants. It
 is added while the old n8n still runs, and only when apt says that it changes no other package.
@@ -41,13 +44,23 @@ sudo n8c ctl discover --output /etc/n8nctl/config.yaml
 
 3. Complete it ([discover.md](discover.md), section 3):
    - Replace every `"FILL IN"` and look at every `check` comment.
-   - **Delete the `qdrant` block and the `nginx` block** to leave a qdrant and an nginx on this host
-     alone. With a block, `install`'s normal rule holds for that program: one that n8c did not install
-     is refused. To have a qdrant of yours in the backups, add `backup.qdrant` instead.
+   - **Delete the `nginx` block** to leave an nginx on this host alone. With the block, an nginx that n8c
+     did not install is refused.
+   - **A qdrant of yours that a systemd unit runs:** discover has written `backup.qdrant`, and the
+     `qdrant` block is a comment. You choose one of two:
+     - **Leave both as they are,** and the qdrant stays as it is, with its data in the backups. Read the
+       comment above `backup.qdrant`, since `restore` and `rollback` then replace the data in this
+       qdrant. Delete `backup.qdrant` to leave this qdrant out of the backups too.
+     - **Have `adopt` take that qdrant over too:** take the `# ` off the `qdrant` block and delete
+       `backup.qdrant`, as the comment in the file says. Read section 8 first.
+   - **Delete the `qdrant` block** when it is not a comment and no qdrant runs here that `adopt` is to
+     take over: with it, `install` would add one.
    - Put the settings that the header lists as secrets into `/etc/n8nctl/secrets.yaml` under `n8nEnv`
      (root:root 600; [install.md](install.md), section 3).
    - A setting that points into the old `.n8n` folder must point at the same place under
      `/var/lib/n8n/.n8n`, or go when it is n8n's default.
+   - `backup.schedule` and `backup.keep` are commented out. Set them if n8c is to take backups by itself
+     and to delete old ones ([backup-restore.md](backup-restore.md), sections 2 and 3).
    - Keep `n8n.version`, `n8n.port`, `n8n.listenAddress` and `n8n.domain` as n8n has them now.
 4. Look at the plan. It changes nothing:
 
@@ -189,7 +202,8 @@ to go back to the old n8n: sudo n8c ctl adopt --undo
 next: sudo n8c ctl backup, then sudo n8c ctl status
 ```
 
-The safety copy (root only) holds a dump of the database (`db.dump`), the old unit file and its
+The safety copy goes into `backup.directory`, which the config needs also without `backup.schedule`. It
+(root only) holds a dump of the database (`db.dump`), the old unit file and its
 drop-ins (`unit/…`), the files the unit reads settings from (`env/…`), n8n's `.env` if it had one
 (`dotenv`), and a record of what adopt found (`adopt.json`; no secrets). `backup` never deletes it. The
 settings files can hold the database password and the encryption key. A key that is only in n8n's own
@@ -213,7 +227,9 @@ sudo n8c ctl backup
 sudo n8c ctl status
 ```
 
-Before the first backup, `status` ends with `FAIL newest backup` and exit 1. A second program on n8n's
+With `backup.schedule` in the config, `status` ends with `FAIL newest backup` and exit 1 before the first
+backup. **Without it nobody takes backups** but you, with the first command above
+([backup-restore.md](backup-restore.md), section 2). A second program on n8n's
 port number at another address, such as a proxy on the public one, is a `FAIL` of `status` too: let the
 proxy listen on another port.
 
@@ -241,7 +257,7 @@ A settings file of the old unit that was removed comes back from the safety copy
 so. When its folder is gone too, the folder is made anew with mode 700 for root, since the file may hold
 secrets: give it the owner and mode it had if something else reads it. Then it stops `n8c ctl`'s n8n, puts
 the old unit and the home of the user `n8n` back, starts the old n8n and waits until it listens on its
-port. After that it disables the backup timer and clears the record.
+port. After that it disables the backup timer, if there is one, and clears the record.
 
 When the old unit is `n8n.service` too and had a drop-in, `--undo` puts that drop-in back in its place.
 A drop-in that you made at the same path since the take-over, for example `override.conf` with
@@ -279,8 +295,8 @@ n8n, and both commands can be run again.
     still refuses.
 
 It leaves these on the host and prints how to remove each: `/etc/n8n`, `/var/lib/n8n`, `n8c ctl`'s n8n
-package, `postgresql-contrib` when adopt added it, the units of the backup timer, the first
-`pg_hba.conf` that n8c kept (`pg_hba.conf.n8nctl-orig`), the swap file when n8c made it, and the safety
+package, `postgresql-contrib` when adopt added it, the units of the backup timer if there are any, the
+first `pg_hba.conf` that n8c kept (`pg_hba.conf.n8nctl-orig`), the swap file when n8c made it, and the safety
 copy. It prints the login rules that adopt added to `pg_hba.conf`, without a command: take those lines
 out by hand. It names only what is there. Remove `/etc/n8n` and `/var/lib/n8n` only when the old n8n does
 not use them.
@@ -313,13 +329,13 @@ changed. Every problem is printed at once. Problems that `install` would have to
 
 | Message | What to do |
 | --- | --- |
-| `nothing to adopt: this host is already managed by n8c ctl …` (exit 0) | Nothing. Use `install`, `status` and the other commands |
+| `nothing to adopt: this host is already managed by n8c ctl …` (exit 0) | Nothing. Use `install`, `status` and the other commands. To take over a qdrant on such a host, start it and add the `qdrant` block (section 8) |
 | `adopt must run as root (use sudo)` | Run it with `sudo` |
 | `no running n8n was found; …` | Start n8n: its settings are read from the running process |
 | `could not see whether n8n runs …`, `the environment of n8n … could not be read …`, `the user that n8n runs as could not be read …`, `adopt could not see the address …` | n8n was starting or stopping, or the host is too busy. Run adopt again |
 | `<N> n8n processes run here …` | Stop and disable the ones that are not the one to take over |
 | `n8n (pid N) runs in a container …` | Not supported. Move the data ([discover.md](discover.md), section 4) |
-| `… is not run by a systemd unit …`, `… of a user's own systemd …`, `… which is not a unit with a file on this host …` | Give n8n a unit in `/etc/systemd/system` first |
+| `… is not run by a systemd unit …`, `… of a user's own systemd …`, `… which is not a unit with a file on this host …` | Give n8n a unit in `/etc/systemd/system` first, or move it with [export.md](export.md) |
 | `<unit> starts another program … such as pm2 …` | Give n8n a unit of its own that starts it directly |
 | `… has a unit name with other characters …` | Rename the unit |
 | `the unit file of <unit> is /run/…, which systemd made itself and deletes …` | The unit was started with `systemd-run` or lives under `/run`, and is gone once it stops. Put a unit file in `/etc/systemd/system` |
@@ -363,7 +379,7 @@ changed. Every problem is printed at once. Problems that `install` would have to
 | `n8n's encryption key was not found …` | Look for `N8N_ENCRYPTION_KEY` and `.n8n/config` of n8n's user |
 | `… config with its encryption key, could not be read …` | Make `.n8n/config` a regular file with valid JSON |
 | `N8N_ENCRYPTION_KEY and the encryptionKey in … differ …` | Find out which one the credentials were saved with; remove the other |
-| `n8n's encryption key holds …, which systemd would change …` | [discover.md](discover.md), section 4, step 1 |
+| `n8n's encryption key holds …, which systemd would change …` | [discover.md](discover.md), section 4, "A key that systemd changes" |
 | `/etc/n8n/encryption-key holds another key than n8n uses …` | Move that file away if no other n8n needs it |
 | `/etc/n8n/n8n.env exists …` | Move it, and change the unit that reads it |
 | `/var/lib/n8n, where n8c ctl keeps n8n's files, exists …`, `… is not a folder …` | Move what is there |
@@ -486,10 +502,159 @@ They end with `ERROR adopt --undo stopped before changing anything`.
   them again when `adopt` goes on. The disk then needs room for a second copy. The first one is set aside
   under `/var/lib/n8n-before-adopt/<time>`, and the closing lines name it.
 - Other databases in the same Postgres are not in `n8c ctl`'s backups.
-- With a `qdrant` or `nginx` block in the config, `install`'s normal rules apply to them: one that n8c
-  did not install is refused.
+- With an `nginx` block in the config, an nginx that n8c did not install is refused.
 - A host that loses power between the stop of the old n8n and the start of the new one comes up without
   n8n, until you run `adopt` or `adopt --undo`.
 - `adopt --undo` needs the old unit file, the old `.n8n` folder and the old package. It does not use the
   dump in the safety copy.
 - It was tried on a test host with Ubuntu 24.04 and an n8n installed by hand, not yet on other hosts.
+
+## 8. Take over a qdrant too
+
+For a qdrant from its release that a systemd unit of yours runs, on this host. Afterwards it is `n8c ctl`'s
+like one that `install` set up: the unit `qdrant.service`, `/etc/qdrant`, `/var/lib/qdrant`, in `status`, in
+`backup` and in `restore`. The examples have a qdrant under `vector-db.service`.
+
+There are two ways to it, with the same command:
+
+- **n8n is not `n8c ctl`'s yet**: keep the `qdrant` block in the config of section 1. One `adopt` takes over
+  n8n and then qdrant, as two runs, one after the other. Both are checked before anything changes. When
+  qdrant's run fails, the old qdrant comes back and n8n stays taken over. A run that was cut off while n8n
+  is down finishes n8n first, whatever qdrant's state is, and says when it left qdrant out.
+- **n8n is `n8c ctl`'s already**, from an earlier `adopt` or from `install`: add the `qdrant` block to
+  `/etc/n8nctl/config.yaml` and run `adopt` again. It takes over the qdrant and does not touch n8n.
+
+The block names the version to install and the ports the qdrant has now:
+
+```yaml
+qdrant:
+  version: 1.18.1
+  sha256: 4df4cdfa9db20fcb49b470b35d0d001a9c4ec7ac28bfb3df4f24545524271e67
+  httpPort: 6333
+  grpcPort: 6334
+```
+
+`backup.qdrant` cannot stand beside it: delete that block when you had one. Your qdrant must run: with the
+block and no qdrant on the host, `adopt` of n8n has a new, empty one installed, and says so in a `WARN` line.
+
+- `version` is the running one, or a later one of the same or the next minor version: qdrant loads a
+  snapshot into those only. From 1.16 to 1.18, upgrade your own qdrant to 1.17 first.
+- `sha256` is the digest of the release tarball. n8c knows those of 1.18.1; for another version, `discover`
+  writes the address of the file to download and run `sha256sum` on.
+
+```bash
+sudo n8c ctl adopt --dry-run
+```
+
+```text
+found qdrant 1.18.1, run by the systemd unit vector-db.service, on port 6333 (HTTP) and 6334 (gRPC)
+found its data in /srv/vector-db/storage (12 MB): the collection docs
+n8c ctl's qdrant 1.18.1 runs from qdrant.service as the user qdrant, on the same ports of 127.0.0.1, with its data in /var/lib/qdrant/storage
+API key: the one that its clients use now is carried into /etc/qdrant/api-key
+qdrant is down from the stop of vector-db.service until n8c ctl's has loaded the data: a snapshot of 12 MB and its load
+settings that qdrant has now and loses: service.max_request_size_mb
+left as they are: /srv/vector-db/storage, the unit file of vector-db.service (disabled), /opt/vector-db/qdrant
+would safety copy in /var/backups/n8n/adopt-qdrant-20261213T030000Z: the unit's files
+would mark the run as unfinished
+would qdrant 1.18.1, its user, folders and API key, while the old one still runs
+would stop and disable vector-db.service
+would snapshot of the old qdrant, which runs on private ports for it: /var/backups/n8n/adopt-qdrant-20261213T030000Z/qdrant.snapshot
+would load the snapshot into /var/lib/qdrant/storage
+would install: every qdrant step that is not done yet
+would check that qdrant.service has the data and finish
+dry run: nothing changed
+```
+
+- **`qdrant is down …`**: clients get no connection meanwhile. The download comes before that. The snapshot
+  is taken after the stop, so that no write is lost: for it the old qdrant runs once more, on two ports of
+  127.0.0.1 that no client knows, and so does the one that loads it. A client that keeps a connection busy
+  can hold the stop of the old unit up for half a minute.
+- **`settings that qdrant has now and loses`**: `n8c ctl` writes qdrant's config itself, and these are not
+  in it. Values are not shown. Settings that a collection has of its own are in the snapshot. When you
+  need a lost one, do not take this qdrant over.
+- **`WARN qdrant has no API key now …`**: `n8c ctl`'s qdrant always has a key, so every client must send one
+  from then on. To change nothing for them at that moment, choose a key of letters and digits first, put
+  it into `/etc/n8nctl/secrets.yaml` as `qdrantApiKey`, and give it to the clients. A qdrant without a key does
+  not mind a client that sends one. `adopt` then uses that key. Without it, `adopt` makes a new one, in
+  `/etc/qdrant/api-key`.
+
+`adopt` looks for the key where qdrant gets it: its environment and its config files, and `qdrantApiKey` of
+the secrets file last. It tries the key on the running qdrant before it changes anything.
+
+The safety copy `/var/backups/n8n/adopt-qdrant-<time>` (root only) holds the old unit file and its drop-ins,
+the snapshot, and a record of what was found, without the key. `backup` never deletes it. The old unit,
+program, config and storage stay as they are, and the last lines name them. The old config or settings
+file still holds the API key.
+
+Other clients than n8n go on without a change when they connect to 127.0.0.1 or `localhost` over IPv4.
+
+### Going back
+
+```bash
+sudo n8c ctl adopt --undo
+```
+
+`--undo` takes back **one** take-over, the last one: qdrant's first. n8n stays `n8c ctl`'s; run it again to
+go back to the old n8n too. Once you have removed the old qdrant's unit file and data, qdrant stays with
+`n8c ctl`, and `--undo` goes to n8n's take-over at once. It stops and disables `n8c ctl`'s qdrant, and enables and starts the old unit on
+its own storage, which nothing has changed.
+
+**What clients stored in qdrant since the take-over does not come along.** It stays in
+`/var/lib/qdrant/storage`, and `--undo` says so. A later `adopt` loads the old qdrant's data again and keeps
+that folder as `/var/lib/qdrant/storage.before-adopt-<time>`.
+
+After it, take the `qdrant` block out of the config: `install` refuses it, and backups fail with it. `--undo`
+prints the `backup.qdrant` block for the old qdrant, which keeps its data in the backups.
+
+When the old qdrant does not come up, `--undo` of a finished take-over starts `n8c ctl`'s again and ends with
+exit 1. An `--undo` or an `adopt` that was cut off can be finished in either direction, as in section 5:
+`adopt` over a cut-off `--undo` stays with `n8c ctl`'s qdrant and what it has stored. Until then the other
+commands refuse, with `an adopt of qdrant has not finished …`. When neither qdrant starts, the lines to run
+by hand are printed.
+
+### Refusals
+
+As in section 6: every problem at once, nothing changed. To leave the qdrant alone instead, take the
+`qdrant` block out.
+
+| Message | What to do |
+| --- | --- |
+| `qdrant (pid N) runs in a container …`, `… is not run by a systemd unit …`, `… of a user's own systemd …`, `… not a unit with a file on this host …` | Only a qdrant under a unit of the system can be taken over. Give it one |
+| `qdrant is run by qdrant.service, which is the name of n8c ctl's own unit …` | Rename your unit; the message has the commands |
+| `… has a unit name with other characters …`, `the unit file of … is /run/…`, `… may take for ever to stop …`, `… would start … again …`, `… is a symbolic link …`, `… only until the next reboot …` | As for n8n's unit in section 6 |
+| `<unit> cannot be taken over: …` | What a restore could not run either: `Environment=`, `DynamicUser=`, a script and others. [backup-restore.md](backup-restore.md), section 1a, has a table of them |
+| `ExecStart= of <unit> has more than --config-path after the program …` | Take the option out, such as `--snapshot`, and restart qdrant |
+| `the program of <unit> was replaced since it started …` | Restart the unit and check qdrant |
+| `<path>, from which <unit> reads qdrant's settings, is gone …`, `<path>, qdrant's config, is gone …` | Put the file back |
+| `<path>, qdrant's config, could not be read …`, `… a config that qdrant reads and adopt does not …` | Make it a regular YAML file of at most 1 MiB |
+| `qdrant runs as a cluster …`, `qdrant serves TLS itself …`, `clients may log in with JSON web tokens …`, `qdrant has a second … key …`, `qdrant keeps its snapshots in S3 …` | `n8c ctl`'s qdrant cannot do that. Change qdrant, or leave it alone |
+| `<unit file> runs a qdrant that is stopped …` | Start it, or take the `qdrant` block out |
+| `/usr/local/bin/qdrant is qdrant <version>, left from an adopt that was undone …` | Remove that file |
+| `the size of … could not be read …` | Look at the folder, and run adopt again |
+| `qdrant listens on port …`, `qdrant's gRPC port is …` | Set `qdrant.httpPort` and `qdrant.grpcPort` to the ports it has |
+| `port … (qdrant.grpcPort) is in use by another program …` | The old qdrant has no gRPC port, and this one is taken. Set another |
+| `qdrant listens on <address>, and n8c ctl's listens on 127.0.0.1 only …` | Without `service.host`, qdrant listens on every address. Set it to `127.0.0.1` in qdrant's config, restart it, and see whether a client is missing |
+| `… a snapshot does not load into an older qdrant …`, `… only into the same or the next minor version …` | Change `qdrant.version` and `qdrant.sha256`, or upgrade the old qdrant step by step first |
+| `qdrant.sha256 in the config is not the digest of …` | Put in the digest that the message names |
+| `qdrant needs an API key, and adopt did not find the one that it takes …` | Put it into `/etc/n8nctl/secrets.yaml` as `qdrantApiKey` |
+| `qdrant's API key has a space, a backslash or a quote …` | Give qdrant another key, of letters and digits |
+| `<path> is there already, where n8c ctl puts its own qdrant …` | `/usr/local/bin/qdrant`, `/etc/qdrant`, `/var/lib/qdrant` and `qdrant.service` must be free. When your qdrant uses one of them, move it and change its unit and config first |
+| `<path> has no folder collections in it …`, `<path>, where qdrant writes its snapshots, is not a folder …` | Check `storage_path` and `snapshots_path` in qdrant's config; a relative one starts at `WorkingDirectory=` |
+| `not enough free disk on … for adopt …` | It needs up to five times qdrant's data for a while. Afterwards the old data, the snapshot and the new data stay |
+| `qdrant.httpPort was … when the adopt began …`, `the config has no qdrant block any more …`, `/etc/qdrant/api-key is missing …` | A cut-off run cannot go on with another config. Put it back, or run `--undo` |
+| `<path> is missing, which the old qdrant needs` (`--undo`) | Put it back, or stay |
+
+A run that has begun can also fail with `the old qdrant lacks the collection …`: its config was changed
+since it was started, or a client deleted the collection at that moment. The old qdrant comes back.
+
+### Known limits of taking over a qdrant
+
+- Clients on other hosts, TLS, a second key, JSON web tokens and clusters are refused.
+- What your unit sets apart from the environment does not carry over: `LimitNOFILE=`, memory limits,
+  `ExecStartPre=` and the like.
+- The snapshot is as big as the data, and `n8c ctl` never deletes the safety copy. Remove it, and the old
+  storage, once you are sure.
+- A load that takes longer than an hour counts as failed, and the old qdrant comes back.
+- An old qdrant that somebody starts by hand after a run was cut off, and stops again before `adopt` goes on,
+  is not noticed: what it stored in between stays in the old storage.
+- It was tried on a test host with Ubuntu 24.04 and qdrant 1.18.1.

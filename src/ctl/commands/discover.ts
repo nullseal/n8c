@@ -1,8 +1,8 @@
 /**
  * `n8c ctl discover`: reads the n8n stack that runs on this host, whoever installed it, and writes
  * an n8c config template. Read-only: it runs `ps`, `ss`, `systemctl show`, `nginx -T`, `uname`,
- * `readlink` and `id`, reads files under `/proc`, and asks qdrant for its version over HTTP. It never runs
- * n8n or qdrant.
+ * `readlink`, `stat`, `df` and `id`, reads files under `/proc`, and sends GET requests to qdrant. It never runs n8n
+ * or qdrant.
  *
  * Secrets: n8n's environment holds the database password, the encryption key and the SMTP
  * password. `keep` takes only the KEPT keys and, for the SECRET keys, whether they are set.
@@ -10,7 +10,7 @@
  * names of those that may be secrets; the rest is dropped where it is parsed.
  */
 import { posix } from "node:path";
-import { FILL_IN, isIPAddress, valueProblem } from "../core/config.ts";
+import { FILL_IN, handFolderProblems, isIPAddress, valueProblem } from "../core/config.ts";
 import { looksSecret, settingProblem, withoutAdvice } from "../core/extra-env.ts";
 import {
   type Listener,
@@ -28,6 +28,8 @@ import {
 import { type NginxConf, type NginxServer, parseNginxConf } from "../core/nginx-conf.ts";
 import type { FileRead, Runner, RunResult } from "../core/runner.ts";
 import { OPERATOR_SECRETS_PATH, secretSettingNames } from "../core/secrets.ts";
+import { openState } from "../core/state.ts";
+import { UNIT_DIR } from "../core/systemd.ts";
 import { EXACT_VERSION } from "../core/version.ts";
 import {
   QDRANT_DEFAULT_VERSION,
@@ -35,9 +37,17 @@ import {
   qdrantAsset,
   qdrantAssetUrl,
 } from "../modules/qdrant.ts";
+import { type ConfigRead, type QdrantFolder, qdrantFolders } from "../modules/qdrant-folders.ts";
+import {
+  handQdrant,
+  qdrantBackupProblems,
+  qdrantRestoreProblems,
+  unitRestoreProblem,
+} from "../modules/qdrant-target.ts";
 import { activeSwapKb, parseProperties } from "../modules/system.ts";
 import { configTemplate } from "../templates/config.ts";
 import { templateSetting } from "../templates/n8n.ts";
+import { qdrantUnit } from "../templates/qdrant.ts";
 import { parseOsRelease, SUPPORTED } from "./install.ts";
 import { AlreadyExistsError } from "../core/errors.ts";
 
@@ -69,10 +79,18 @@ export interface Draft {
   /** Why there is no nginx block, when there is none. */
   nginxNote: string;
   system: { swapSize: Field };
-  backup: { directory: Field; keep: Field; schedule: Field };
+  backup: {
+    directory: Field;
+    /** The qdrant that runs here and that n8c did not install; the `qdrant` block is then a comment. */
+    qdrant: HandQdrant | null;
+  };
+  /** Why there is no `backup.qdrant`, or what n8c could not do with the one there is; else empty. */
+  qdrantNote: string;
   /** Lines for the header: what was found, what n8c does not support, what to do next. */
   notes: string[];
 }
+
+type HandQdrant = Record<"unit" | "httpPort" | "storagePath" | "snapshotsPath", Field>;
 
 const found = (value: Value, from: string): Field => ({ state: "found", value, from });
 const check = (value: Value, why: string): Field => ({ state: "check", value, why });
@@ -371,7 +389,7 @@ export interface N8nFacts {
  * one discover runs in. A container has a PID namespace of its own; a systemd service has not. When
  * the namespaces cannot be read, the cgroup path decides.
  */
-async function placeOf(
+export async function placeOf(
   runner: Runner,
   pid: number,
   notes: string[],
@@ -1225,8 +1243,200 @@ async function encryptionKeyNote(runner: Runner, n8n: N8nFacts, notes: string[])
   }
 }
 
+/** `backup.directory` of every file that discover writes. */
+const BACKUP_DIRECTORY = "/var/backups/n8n";
+
 const UNKNOWN_ARCH = "discover could not tell this host's architecture, as `uname -m` gave no " +
   "answer";
+
+/** Where qdrant's HTTP API answered. */
+interface QdrantAnswer {
+  host: string;
+  port: number;
+}
+
+const HAND_FOLDERS = {
+  storagePath: "the folder with qdrant's data",
+  snapshotsPath: "the folder that qdrant writes its snapshots to",
+};
+
+/**
+ * `backup.qdrant` for the qdrant that answered. n8c's own, by the state file or the header of its
+ * unit, has none: the `qdrant` block is for that one.
+ */
+async function handQdrantFields(
+  runner: Runner,
+  procs: Proc[],
+  listeners: Listener[],
+  http: QdrantAnswer,
+  notes: string[],
+): Promise<{ block: HandQdrant | null; note: string }> {
+  const state = openState(runner);
+  if (await state.has("qdrant").catch(() => false)) return { block: null, note: "" };
+  const without = (why: string) => ({
+    block: null,
+    note: `backup.qdrant is left out: ${why}. With it, the data of a qdrant that n8c did not install ` +
+      "goes into the backups, but that qdrant must run under a systemd unit of this host.",
+  });
+  const programs = qdrantPids(procs);
+  const holders = listeners.filter((l) => l.port === http.port).flatMap((l) => l.pids);
+  const pid = programs.find((p) => holders.includes(p));
+  if (pid === undefined) {
+    // Docker publishes the port through a process of its own.
+    for (const p of programs) {
+      if ((await placeOf(runner, p, notes)).container) return without("this qdrant runs in a container");
+    }
+    return without(`discover could not see which process answers on port ${http.port}`);
+  }
+  const place = await placeOf(runner, pid, notes);
+  if (place.container) return without("this qdrant runs in a container");
+  // Below user@<uid>.service is the user's own systemd, whose units n8c does not see.
+  const cgroup = await readText(runner, `/proc/${pid}/cgroup`) ?? "";
+  const unit = /\/user@\d+\.service(\/|$)/m.test(cgroup) ? null : place.unit;
+  if (unit === null) {
+    return without(`this qdrant runs as process ${pid}, outside a systemd service`);
+  }
+  const header = qdrantUnit().split("\n")[0];
+  if (
+    unit === "qdrant.service" &&
+    (await readText(runner, `${UNIT_DIR}/${unit}`))?.split("\n")[0] === header
+  ) {
+    return { block: null, note: "" };
+  }
+
+  notes.push(`This qdrant runs as the systemd unit ${unit} (pid ${pid}), which n8c did not install.`);
+  const cwd = (await output(runner, "readlink", [`/proc/${pid}/cwd`], notes))?.trim() || null;
+  const environ = await readText(runner, `/proc/${pid}/environ`);
+  const cmdline = await readText(runner, `/proc/${pid}/cmdline`);
+  const folders = await qdrantFolders({
+    args: cmdline === null ? null : cmdline.split("\0").slice(1, -1),
+    env: environ === null ? null : parseEnviron(environ),
+    cwd,
+    environment: `the environment of ${unit}`,
+    async read(path): Promise<ConfigRead> {
+      const at = path.startsWith("/") ? `/proc/${pid}/root${path}` : `/proc/${pid}/cwd/${path}`;
+      const read = await readOwnedFile(runner, at);
+      if (read.kind === "file") return { text: read.text };
+      // qdrant looks for a file, so a folder of that name is no file for it.
+      if (read.kind === "missing" || read.kind === "directory") return "missing";
+      return {
+        problem: read.kind === "unreadable" ? `could not be read (${read.error})` : NOT_READ[read.kind],
+      };
+    },
+  });
+  const isFolder = async (path: string) =>
+    (await runner.stat(path).catch(() => null))?.isDirectory === true;
+  // With PrivateTmp= or BindPaths= a unit has another folder under the name that the host has.
+  const isSame = async (path: string) => {
+    const args = ["-L", "-c", "%d:%i", path, `/proc/${pid}/root${path}`];
+    const [host, own] = (await output(runner, "stat", args, notes))?.trim().split("\n") ?? [];
+    return host !== undefined && host === own;
+  };
+  const folderField = async (
+    key: keyof typeof HAND_FOLDERS,
+    folder: QdrantFolder,
+    inside: string,
+    missing: string,
+  ): Promise<Field> => {
+    const put = `find ${HAND_FOLDERS[key]} and put the absolute path of that folder here`;
+    if ("problem" in folder) {
+      return open(`discover could not tell ${HAND_FOLDERS[key]}: ${folder.problem}; ${put}`);
+    }
+    const but = !(await isFolder(`${folder.path}${inside}`))
+      ? `it ${missing}`
+      : !(await isSame(folder.path))
+      ? "its unit gives qdrant another folder under that name"
+      : null;
+    return but === null
+      ? settle(["backup", "qdrant", key], found(folder.path, folder.from))
+      : open(`found ${JSON.stringify(folder.path)} (${folder.from}), but ${but}; ${put}`);
+  };
+  const block: HandQdrant = {
+    unit: settle(["backup", "qdrant", "unit"], found(unit, `the systemd unit that runs qdrant (pid ${pid})`)),
+    httpPort: http.host === "127.0.0.1" ? found(http.port, HTTP_PORT_FROM) : open(
+      `found ${http.port} on ${http.host}, but n8c asks qdrant on 127.0.0.1: have it listen there too, ` +
+        "and put the port here",
+    ),
+    storagePath: await folderField(
+      "storagePath",
+      folders.storage,
+      "/collections",
+      "has no folder collections in it, so qdrant keeps its data elsewhere",
+    ),
+    snapshotsPath: await folderField("snapshotsPath", folders.snapshots, "", "is not a folder"),
+  };
+  const text = (field: Field) => field.state === "found" ? String(field.value) : undefined;
+  const paths = { storagePath: text(block.storagePath), snapshotsPath: text(block.snapshotsPath) };
+  for (const [key, why] of handFolderProblems(paths, BACKUP_DIRECTORY)) {
+    block[key] = refusedValue(block[key], why);
+  }
+  return { block, note: await handQdrantNote(runner, block) };
+}
+
+/** The processes that run qdrant; its program may have a version in its name. */
+function qdrantPids(procs: Proc[]): number[] {
+  return procs.filter((p) => /(^|\/)qdrant[^/]*$/.test(p.args.split(/\s+/)[0])).map((p) => p.pid);
+}
+
+/** What backup and restore would say to this qdrant, for the comment in the file; empty when they take it. */
+async function handQdrantNote(runner: Runner, block: HandQdrant): Promise<string> {
+  const { unit, httpPort, storagePath, snapshotsPath } = block;
+  if (unit.state !== "found") return "";
+  // The checks run commands of their own, and discover waits for none for long.
+  const timed: Runner = Object.assign(Object.create(runner), {
+    run: ((cmd, args, opts) =>
+      runner.run(cmd, args, { timeoutMs: COMMAND_TIMEOUT_MS, ...opts })) as Runner["run"],
+  });
+  const ctx = { runner: timed, state: openState(timed) };
+  const failed: string[] = [];
+  const ask = async (command: string, problems: () => Promise<string[]>) => {
+    try {
+      return await problems();
+    } catch (e) {
+      failed.push(
+        `discover could not check whether \`n8c ctl ${command}\` takes this qdrant (` +
+          `${e instanceof Error ? e.message : String(e)}); its --dry-run does.`,
+      );
+      return [];
+    }
+  };
+  let backup: string[] = [];
+  let restore: string[];
+  if ([httpPort, storagePath, snapshotsPath].every((f) => f.state === "found")) {
+    const value = (f: Field) => f.state === "found" ? f.value : "";
+    const q = handQdrant({
+      unit: String(unit.value),
+      httpPort: Number(value(httpPort)),
+      storagePath: String(value(storagePath)),
+      snapshotsPath: String(value(snapshotsPath)),
+    });
+    backup = await ask("backup", () => qdrantBackupProblems(ctx, q));
+    restore = await ask("restore", async () => (await qdrantRestoreProblems(ctx, q)).problems);
+    restore = restore.filter((p) => !backup.includes(p));
+  } else {
+    // Without the folders only the unit can be looked at.
+    restore = await ask("restore", async () => {
+      const problem = await unitRestoreProblem(timed, String(unit.value));
+      return problem === null ? [] : [problem];
+    });
+  }
+  const lines: string[] = [];
+  if (backup.length > 0) {
+    lines.push(
+      "`n8c ctl backup` would stop at this qdrant as it is now, so there would be no backup of n8n " +
+        `either: ${backup.join("; ")}.`,
+    );
+  }
+  if (restore.length > 0) {
+    lines.push(
+      "`n8c ctl restore` and `rollback` would refuse this qdrant as it is now: " +
+        `${restore.join("; ")}.`,
+    );
+  }
+  return [...lines, ...failed].join(" ");
+}
+
+const HTTP_PORT_FROM = "the port that answered as qdrant's HTTP API";
 
 async function qdrantFields(
   runner: Runner,
@@ -1234,10 +1444,8 @@ async function qdrantFields(
   listeners: Listener[],
   arch: string,
   notes: string[],
-): Promise<Draft["qdrant"]> {
-  const pids = new Set(
-    procs.filter((p) => /(^|\/)qdrant$/.test(p.args.split(/\s+/)[0])).map((p) => p.pid),
-  );
+): Promise<{ fields: Draft["qdrant"]; hand: HandQdrant | null; note: string }> {
+  const pids = new Set(qdrantPids(procs));
   const own = listeners.filter((l) => l.pids.some((p) => pids.has(p)))
     .sort((a, b) => a.port - b.port);
   const tries = own.length > 0
@@ -1283,10 +1491,14 @@ async function qdrantFields(
       `No qdrant answered on this host; n8c installs qdrant ${QDRANT_DEFAULT_VERSION}.`,
     );
     return {
-      version: check(QDRANT_DEFAULT_VERSION, "no qdrant answered here; the version n8c knows"),
-      sha256: sha(QDRANT_DEFAULT_VERSION),
-      httpPort: check(6333, "qdrant's default"),
-      grpcPort: check(6334, "qdrant's default"),
+      fields: {
+        version: check(QDRANT_DEFAULT_VERSION, "no qdrant answered here; the version n8c knows"),
+        sha256: sha(QDRANT_DEFAULT_VERSION),
+        httpPort: check(6333, "qdrant's default"),
+        grpcPort: check(6334, "qdrant's default"),
+      },
+      hand: null,
+      note: "",
     };
   }
   const others = own.map((l) => l.port).filter((p) => p !== http!.port);
@@ -1303,20 +1515,27 @@ async function qdrantFields(
           "n8c's qdrant listens on 127.0.0.1 only."
         : ""),
   );
+  const hand = await handQdrantFields(runner, procs, listeners, http, notes);
   const ui = await runner.fetch(`http://${http.host}:${http.port}/dashboard/`, { timeoutMs: 3000 });
   if (ui.status === 200) {
     notes.push(
-      "qdrant serves its web UI at /dashboard here; to keep one, uncomment the webUi " +
-        "block below.",
+      "qdrant serves its web UI at /dashboard here; to keep one" +
+        (hand.block
+          ? " on a clean host, uncomment the webUi block with the qdrant block below."
+          : ", uncomment the webUi block below."),
     );
   }
   return {
-    version: found(http.version, `GET / on qdrant's port ${http.port}`),
-    sha256: sha(http.version),
-    httpPort: found(http.port, "the port that answered as qdrant's HTTP API"),
-    grpcPort: grpc !== null
-      ? found(grpc, "qdrant's other listening port (ss)")
-      : check(6334, "qdrant's default; its gRPC port was not seen"),
+    fields: {
+      version: found(http.version, `GET / on qdrant's port ${http.port}`),
+      sha256: sha(http.version),
+      httpPort: found(http.port, HTTP_PORT_FROM),
+      grpcPort: grpc !== null
+        ? found(grpc, "qdrant's other listening port (ss)")
+        : check(6334, "qdrant's default; its gRPC port was not seen"),
+    },
+    hand: hand.block,
+    note: hand.note,
   };
 }
 
@@ -1337,7 +1556,12 @@ async function systemNotes(runner: Runner, arch: string, notes: string[]): Promi
 function settle(path: string[], field: Field): Field {
   if (field.state === "open") return field;
   const problem = valueProblem(path, field.value);
-  if (problem === null) return field;
+  return problem === null ? field : refusedValue(field, problem);
+}
+
+/** The open field for a value that was found and that the config refuses. */
+function refusedValue(field: Field, problem: string): Field {
+  if (field.state === "open") return field;
   const source = field.state === "found" ? field.from : field.why;
   return open(
     `found ${JSON.stringify(field.value)} (${source}), which n8c does not take: ` +
@@ -1412,8 +1636,7 @@ export async function discover(runner: Runner): Promise<Draft> {
 
   const swapKb = activeSwapKb(await readText(runner, "/proc/swaps") ?? "");
   const swap = swapSizeOfKb(swapKb);
-  const backupDir = "/var/backups/n8n";
-  const dirNote = await runner.exists(backupDir)
+  const dirNote = await runner.exists(BACKUP_DIRECTORY)
     ? `; it exists here, and install takes an existing folder only when it is root:root 700`
     : "";
 
@@ -1432,7 +1655,8 @@ export async function discover(runner: Runner): Promise<Draft> {
       env: extraEnv,
     },
     postgres: settleAll(["postgres"], postgres),
-    qdrant: settleAll(["qdrant"], qdrant),
+    qdrant: settleAll(["qdrant"], qdrant.fields),
+    qdrantNote: qdrant.note,
     nginx: nginx.block ? settleAll(["nginx"], nginx.block) : null,
     nginxNote: nginx.note,
     system: settleAll(["system"], {
@@ -1440,16 +1664,18 @@ export async function discover(runner: Runner): Promise<Draft> {
         ? check(0, "no swap is active here; 0 turns the swap step off (the example config has 4G)")
         : found(swap, "the active swap in /proc/swaps"),
     }),
-    backup: settleAll(["backup"], {
-      directory: check(backupDir, `n8c's default, a folder of its own${dirNote}`),
-      keep: check(7, "n8c's default: the newest 7 complete backups are kept"),
-      schedule: check("*-*-* 02:30:00", "n8c's default (systemd OnCalendar): nightly at 02:30"),
-    }),
+    // `keep` and `schedule` are the operator's to ask for: the template has them commented out.
+    backup: {
+      ...settleAll(["backup"], {
+        directory: check(BACKUP_DIRECTORY, `n8c's default, a folder of its own${dirNote}`),
+      }),
+      qdrant: qdrant.hand,
+    },
     notes,
   };
 }
 
-/** The `"FILL IN"` paths of a draft, for the summary line. */
+/** The `"FILL IN"` paths of a draft, for the summary line. A block that is a comment has none. */
 export function openPaths(draft: Draft): string[] {
   const paths: string[] = [];
   const walk = (value: unknown, path: string[]) => {
@@ -1461,7 +1687,7 @@ export function openPaths(draft: Draft): string[] {
     for (const [key, v] of Object.entries(value)) walk(v, [...path, key]);
   };
   for (const key of ["n8n", "postgres", "qdrant", "nginx", "system", "backup"] as const) {
-    walk(draft[key], [key]);
+    if (key !== "qdrant" || !draft.backup.qdrant) walk(draft[key], [key]);
   }
   return paths;
 }

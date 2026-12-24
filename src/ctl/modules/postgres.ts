@@ -594,7 +594,7 @@ export async function postgresServerVersion(runner: Runner): Promise<string> {
 
 /** pg_dump and pg_restore connect as the n8n role over TCP; the password travels in PGPASSWORD. */
 async function asRole(
-  cfg: Config,
+  cfg: Pick<Config, "postgres">,
   runner: Runner,
   given: string | null = null,
 ): Promise<{
@@ -623,19 +623,21 @@ async function asRole(
 /**
  * `pg_dump -Fc` of `postgres.database` into `file` (root:root 600), run by root as the n8n
  * role, so it can write into the root-only backup folder; then `pg_restore -l` must read it.
- * `password`: the role's, for adopt, which dumps before /etc/n8n/n8n.env holds it.
+ * `password`: the role's, for adopt and export, which dump before or without /etc/n8n/n8n.env.
+ * `bin`: the folder of the two programs with a slash at its end, when not those of the PATH.
  */
 export async function dumpDatabase(
   runner: Runner,
-  cfg: Config,
+  cfg: Pick<Config, "postgres">,
   file: string,
   password: string | null = null,
+  bin = "",
 ): Promise<void> {
   const role = await asRole(cfg, runner, password);
-  await role.run("pg_dump", [...role.conn, "-d", cfg.postgres.database, "-Fc", "-f", file]);
+  await role.run(`${bin}pg_dump`, [...role.conn, "-d", cfg.postgres.database, "-Fc", "-f", file]);
   await runChecked(runner, "chmod", ["600", file]);
   await runChecked(runner, "chown", ["root:root", file]);
-  await runChecked(runner, "pg_restore", ["-l", file], { timeoutMs: LONG_TIMEOUT_MS });
+  await runChecked(runner, `${bin}pg_restore`, ["-l", file], { timeoutMs: LONG_TIMEOUT_MS });
 }
 
 /**
@@ -756,7 +758,7 @@ export async function postgresFacts(
       );
       return facts;
     }
-    await roleAndDatabaseFacts(runner, database, user, password, schema, facts);
+    await roleAndDatabaseFacts(runner, cfg, password, schema, facts);
     const hba = await runner.readFile(await hbaFile(runner));
     facts.loginRules = missingHbaRules(hba, hbaRules(database, user));
   } catch (e) {
@@ -824,13 +826,13 @@ export async function postgresNow(
 
 async function roleAndDatabaseFacts(
   runner: Runner,
-  database: string,
-  user: string,
+  cfg: Pick<Config, "postgres">,
   password: string | null,
   schema: string,
   facts: PostgresFacts,
 ): Promise<void> {
   const { problems } = facts;
+  const { database, user } = cfg.postgres;
   const owner = await adminQuery(
     runner,
     "postgres",
@@ -871,17 +873,111 @@ async function roleAndDatabaseFacts(
   }
   if (facts.lostRights.length > 0) await lostRightsProblems(runner, database, user, schema, facts);
 
-  const login = await runner.run("psql", [
-    ...["-X", "-q", "-A", "-t", "-w", "-h", "127.0.0.1", "-p", String(POSTGRES_PORT)],
-    ...["-U", user, "-d", database, "-c", "SELECT 1"],
-  ], { env: { PGPASSWORD: password, PGCONNECT_TIMEOUT: "10" }, timeoutMs: 30_000 });
+  const login = await queryAsRole(runner, cfg, password, "SELECT 1");
   if (login.code !== 0 || login.timedOut) {
     problems.push(
-      `the role ${user} cannot log in to ${database} over 127.0.0.1 with n8n's password: ${
-        lastLines(redact(login.stderr, [password])) || `psql exited ${login.code}`
-      }; n8c ctl connects that way, so let pg_hba.conf allow it`,
+      `${cannotLogIn(cfg, login)}; n8c ctl connects that way, so let pg_hba.conf allow it`,
     );
   }
+}
+
+/** One query as n8n's role over TCP, as `pg_dump` and ctl's n8n log in; the password is masked in the answer. */
+async function queryAsRole(
+  runner: Runner,
+  { postgres: { database, user } }: Pick<Config, "postgres">,
+  password: string,
+  sql: string,
+): Promise<RunResult> {
+  return redacted(
+    await runner.run("psql", [
+      ...["-X", "-q", "-A", "-t", "-w", "-h", "127.0.0.1", "-p", String(POSTGRES_PORT)],
+      ...["-U", user, "-d", database, "-c", sql],
+    ], { env: { PGPASSWORD: password, PGCONNECT_TIMEOUT: "10" }, timeoutMs: 30_000 }),
+    [password],
+  );
+}
+
+const cannotLogIn = ({ postgres: { database, user } }: Pick<Config, "postgres">, res: RunResult) =>
+  `the role ${user} cannot log in to ${database} over 127.0.0.1 with n8n's password: ${
+    lastLines(res.stderr) || `psql exited ${res.code}`
+  }`;
+
+/** What export must know of a database that n8c did not make. */
+export interface DumpFacts {
+  /** One line per reason why it cannot be dumped, or its dump not be loaded by `restore`. */
+  problems: string[];
+  /** The server's version, for example 16.4. */
+  version: string;
+  sizeKb: number;
+  /** The folder of the server's own version of pg_dump, with a slash at its end. */
+  bin: string;
+}
+
+/**
+ * Asks everything as n8n's own role, which is also the one that dumps, so that it needs no rights of the
+ * superuser and always speaks to the Postgres that n8n uses. `restore` loads a dump as a role that is no
+ * superuser, so an extension that only one can create would stop it; before Postgres 13 there is no
+ * `trusted` that says so. A tablespace of its own is not in a dump of one database.
+ *
+ * The dump is made with the pg_dump of the server's version: an older one refuses, and the file of a
+ * newer one, which Ubuntu's `pg_dump` would pick for a login over TCP, can be too new for the new host.
+ */
+export async function dumpFacts(
+  runner: Runner,
+  cfg: Pick<Config, "postgres">,
+  password: string,
+): Promise<DumpFacts> {
+  const facts: DumpFacts = { problems: [], version: "", sizeKb: 0, bin: "" };
+  const res = await queryAsRole(
+    runner,
+    cfg,
+    password,
+    "SELECT split_part(current_setting('server_version'), ' ', 1), pg_database_size(current_database()), " +
+      "(SELECT string_agg(e.extname, ', ' ORDER BY e.extname) FROM pg_extension e JOIN " +
+      "pg_available_extension_versions v ON v.name = e.extname AND v.version = e.extversion WHERE " +
+      "to_jsonb(v) ->> 'trusted' = 'false'), (SELECT string_agg(c.relname, ', ' ORDER BY c.relname) FROM " +
+      "pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.reltablespace <> 0 AND n.nspname " +
+      "!~ '^pg_')",
+  );
+  if (res.code === COMMAND_NOT_FOUND) {
+    facts.problems.push(
+      "psql was not found, and export needs it and pg_dump; install the postgresql-client of the server's " +
+        "version",
+    );
+    return facts;
+  }
+  if (res.code !== 0 || res.timedOut) {
+    facts.problems.push(`${cannotLogIn(cfg, res)}; pg_dump logs in that way, so let pg_hba.conf allow it`);
+    return facts;
+  }
+  const [version, size, extensions, elsewhere] = res.stdout.trim().split("|");
+  if (!version || !/^\d+$/.test(size ?? "")) {
+    facts.problems.push(`Postgres gave no version and size of the database ${cfg.postgres.database}`);
+    return facts;
+  }
+  if (extensions) {
+    facts.problems.push(
+      `the database ${cfg.postgres.database} uses the extension ${extensions}, which only a superuser of ` +
+        "Postgres can create; restore loads the dump as n8n's role, which is none. n8n itself does not need " +
+        "it: when nothing else uses it, remove it (DROP EXTENSION, which refuses when a table needs it)",
+    );
+  }
+  if (elsewhere) {
+    facts.problems.push(
+      `${elsewhere} of the database ${cfg.postgres.database} ${elsewhere.includes(",") ? "are" : "is"} in a ` +
+        "tablespace of its own, which the new host does not have, so restore could not load the dump; move " +
+        "it back first (ALTER TABLE or ALTER INDEX <name> SET TABLESPACE pg_default)",
+    );
+  }
+  const major = Number.parseInt(version, 10);
+  const bin = `/usr/lib/postgresql/${major}/bin/`;
+  if (!(await runner.exists(`${bin}pg_dump`))) {
+    facts.problems.push(
+      `the server is Postgres ${major}, and ${bin}pg_dump of the same version is missing; install ` +
+        `postgresql-client-${major}`,
+    );
+  }
+  return { ...facts, version, sizeKb: Math.ceil(Number(size) / 1024), bin };
 }
 
 async function lostRightsProblems(

@@ -10,6 +10,7 @@ import type { Step } from "../../src/ctl/core/step.ts";
 import { N8N_KEY_PATH } from "../../src/ctl/modules/n8n.ts";
 import { npmVersionUrl } from "../../src/ctl/modules/system.ts";
 import {
+  byHandConfig,
   addHandQdrant,
   ctxFor,
   freshHost,
@@ -303,6 +304,11 @@ test("installSteps has no swap step when swapSize is 0", () => {
   const ctx = ctxFor(freshHost());
   ctx.cfg.system.swapSize = 0;
   assertEquals(installSteps(ctx).map((s) => s.name), STEP_NAMES.slice(1));
+});
+
+test("installSteps without backup.schedule has one step that takes n8c's timer away", () => {
+  const names = installSteps(ctxFor(freshHost(), undefined, byHandConfig())).map((s) => s.name);
+  assertEquals(names, [...STEP_NAMES.slice(0, -3), "backup timer off", "backup directory"]);
 });
 
 function step(name: string, apply: () => Promise<void>): Step {

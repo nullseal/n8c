@@ -1,11 +1,14 @@
 import type { Doc } from '../store/store.ts';
+import { checksum } from '../checksum.ts';
 import { prepareWorkflow, preparePush, descriptionMark, settingMark, REFUSED_DESCRIPTIONS, REFUSED_SETTINGS, UNSTARTED, type Prepared } from '../entities/workflow.ts';
+import { ON_N8N, sameTags, serverTags, tagsOf, withStoredTags } from '../entities/workflow-tags.ts';
 import { stripManagedMarker } from '../layout.ts';
 import { rawMessage } from '../n8n/base.ts';
 import { publishOrder } from './publish-order.ts';
 import type { RefUse } from './refs.ts';
 import { isPublished } from './verify.ts';
-import { explained, noClearAnswer, type ApplyRun } from './apply-run.ts';
+import { Tags } from './apply-tags.ts';
+import { explained, noClearAnswer, ProgressError, type ApplyRun } from './apply-run.ts';
 import type { Resource } from './state.ts';
 
 // The workflow part of an apply, in the order n8n needs it:
@@ -15,6 +18,9 @@ import type { Resource } from './state.ts';
 //   3. called workflows first: publish the new ones, update the ones n8n runs (n8n
 //      publishes those again on every update, so what they call must be ready)
 //   4. unpublish, then delete
+//
+// A workflow's tags follow its content, and one of which only the tags change is not sent
+// at all: n8n would publish it again.
 //
 // Two things cannot be sent in one go, and are completed as soon as what they wait for
 // is published: a call that closes a circle of new workflows (sent disabled), and an
@@ -47,6 +53,8 @@ export interface Item {
   cut: string[];       // workflows its calls to are disabled for now
   sent?: { cut: string[]; handler?: string }; // what its copy on n8n still lacks
   out: boolean;        // published or updated by this run
+  tagsOnly: boolean;   // the plan found nothing else to change
+  tagError?: unknown;  // why its tags were not set, told once everything else is done
 }
 
 const endsLive = (i: Item): boolean => i.publish || (i.live && !i.unpublish);
@@ -99,11 +107,12 @@ export async function readWorkflows(run: ApplyRun, rows: Resource[], docs: Map<s
     // whose update it refuses. Saving it as a draft would leave it off.
     const stopped = !!server && !live && row.setActive === undefined && row.action === 'update' && !!(doc.body as any)?.active;
     const start = unstarted[row.localId];
+    const tagsOnly = !!server && !stopped && row.action === 'update' && row.setActive === undefined && !row.nodes?.length && row.fields?.join() === 'tags';
     items.set(row.localId, {
       row, doc, id: id === undefined ? undefined : String(id), server, previous, prepared, live, start, unsure: start === 'unclear',
       created: row.action === 'create' && !(state.known?.workflows ?? []).includes(String(id)), adopted: adopted.has(row.localId),
       publish: (row.setActive === true || stopped) && !live, unpublish: row.setActive === false && live,
-      credentials: credentialsOf(doc.body), circle: [], cut: [], out: false,
+      credentials: credentialsOf(doc.body), circle: [], cut: [], out: false, tagsOnly,
     });
   }
   return items;
@@ -134,10 +143,13 @@ export async function createShells(run: ApplyRun, items: Map<string, Item>, list
 }
 
 // 2. to 4., without the deletes.
-export async function sendWorkflows(run: ApplyRun, items: Map<string, Item>): Promise<void> {
+export async function sendWorkflows(run: ApplyRun, every: Map<string, Item>): Promise<void> {
+  const items = new Map([...every].filter(([, i]) => !i.tagsOnly));
+  const tags = new Tags(run);
   const order = orderOf(items);
   const all = [...items.values()];
   const refs = (i: Item): Parameters<ApplyRun['failedOf']>[0] => [
+    ...i.prepared.tables.map((l): ['dataTables', string] => ['dataTables', l]),
     ...[...i.prepared.uses.map((u) => u.localId), ...i.circle].filter((l) => l !== i.row.localId).map((l): ['workflows', string] => ['workflows', l]),
     ...i.credentials.map((l): ['credentials', string] => ['credentials', l]),
   ];
@@ -145,8 +157,12 @@ export async function sendWorkflows(run: ApplyRun, items: Map<string, Item>): Pr
   // was published or updated already, or it stays inactive and n8n decides.
   const ready = (localId: string): boolean => { const t = items.get(localId); return !t || t.out || !endsLive(t); };
 
+  // A table that is to be made again still has the ID n8n lost.
+  const newTables = new Set(run.state.resources.filter((r) => r.kind === 'dataTables' && r.action === 'create').map((r) => r.localId));
+
   const send = async (i: Item): Promise<void> => {
     const failed = run.failedOf([
+      ...i.prepared.tables.filter((l) => run.mapping.dataTables[l] === undefined || newTables.has(l)).map((l): ['dataTables', string] => ['dataTables', l]),
       ...i.prepared.uses.filter((u) => run.mapping.workflows[u.localId] === undefined).map((u): ['workflows', string] => ['workflows', u.localId]),
       ...i.credentials.filter((c) => run.mapping.credentials[c] === undefined).map((c): ['credentials', string] => ['credentials', c]),
     ]);
@@ -187,6 +203,27 @@ export async function sendWorkflows(run: ApplyRun, items: Map<string, Item>): Pr
     await markStart(run, i, undefined);
   };
 
+  // Everything else about the workflow is on n8n. Its tags are no reason to hold back what
+  // depends on it, so a refusal fails the row only at the end.
+  const finish = async (i: Item): Promise<void> => {
+    const want = i.prepared.tags;
+    const have = serverTags(i.server);
+    // An n8n that does not report a workflow's tags has them turned off; plan says so.
+    if (want && !sameTags(want, have ?? (i.created ? [] : want))) {
+      try {
+        await tags.set(i.row, i.id!, want);
+        i.server.tags = want.map((name) => ({ name }));
+      } catch (e) {
+        if (e instanceof ProgressError) throw e;
+        i.tagError = e;
+        const body = withStoredTags(i.doc.body, have ?? [], undefined);
+        await run.sent(i.row, { ...i.doc, body, checksum: checksum(body) });
+        return;
+      }
+    }
+    await run.done(i.row, i.doc);
+  };
+
   // Completes what was sent in part, as soon as everything it waits for is published.
   const complete = async (): Promise<void> => {
     for (const i of all) {
@@ -201,7 +238,7 @@ export async function sendWorkflows(run: ApplyRun, items: Map<string, Item>): Pr
         try { await send(i); }
         catch (e: any) { throw explained(e, `${what}: ${e?.message} — ${again}`); }
         if (i.live) await confirm(i);
-        await run.done(i.row, i.doc);
+        await finish(i);
       });
     }
   };
@@ -210,7 +247,7 @@ export async function sendWorkflows(run: ApplyRun, items: Map<string, Item>): Pr
     if (i.live || run.hasFailed(i.row)) continue;
     await run.attempt(i.row, async () => {
       await send(i);
-      if (!i.publish && !lacks(i)) await run.done(i.row, i.doc);
+      if (!i.publish && !lacks(i)) await finish(i);
     });
   }
   await complete();
@@ -238,7 +275,7 @@ export async function sendWorkflows(run: ApplyRun, items: Map<string, Item>): Pr
         await confirm(i);
       }
       i.out = true;
-      if (!lacks(i)) await run.done(i.row, i.doc);
+      if (!lacks(i)) await finish(i);
     });
     await complete();
   }
@@ -252,10 +289,37 @@ export async function sendWorkflows(run: ApplyRun, items: Map<string, Item>): Pr
       i.live = false;
       await markStart(run, i, undefined);
       await send(i);
-      if (!lacks(i)) await run.done(i.row, i.doc);
+      if (!lacks(i)) await finish(i);
     });
   }
   await complete();
+
+  for (const i of every.values()) if (i.tagsOnly && !run.hasFailed(i.row)) await run.attempt(i.row, () => finish(i));
+  for (const i of every.values()) {
+    if (i.tagError) await run.fail(i.row, `this workflow is ${i.live ? 'deployed' : 'saved'}, but its tags were not set: ${(i.tagError as Error).message}`);
+  }
+}
+
+// Before a release is written: each workflow's document says which tags the workflow has
+// now, also of one that this apply did not send. `declared`: the workflows of the files,
+// with the tags they name. n8n is asked once more; where it does not answer, the documents
+// stay as they are, since everything the plan wanted is done.
+export async function recordTags(run: ApplyRun, declared: Map<string, string[] | undefined>): Promise<void> {
+  const live = await run.store.getLive('workflows');
+  if (!run.ctx.n8n || !live.some((d) => declared.has(d.localId))) return;
+  let listed: Map<string, any>;
+  try { listed = new Map((await run.patiently(() => run.n8n.listWorkflows(), noClearAnswer)).map((w) => [String(w.id), w])); }
+  catch { return; }
+  const next = live.map((d) => {
+    const onN8n = serverTags(listed.get(String(run.mapping.workflows[d.localId])));
+    if (!declared.has(d.localId) || !onN8n) return d;
+    const named = declared.get(d.localId) !== undefined;
+    const [holds, other] = [tagsOf(d.body), tagsOf({ tags: (d.body as any)[ON_N8N] })];
+    if (named ? sameTags(holds, onN8n) : !holds && sameTags(other, onN8n)) return d;
+    const body = withStoredTags(d.body, named ? onN8n : undefined, onN8n);
+    return { ...d, body, checksum: checksum(body) };
+  });
+  if (next.some((d, n) => d !== live[n])) await run.store.withTransaction((s) => run.store.putLive('workflows', next, s));
 }
 
 const nodeOf = (body: any, u: RefUse): any => body.nodes[Number(/^nodes\[(\d+)\]/.exec(u.path)![1])];

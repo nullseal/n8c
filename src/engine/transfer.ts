@@ -4,7 +4,7 @@ import { canonicalize, checksum } from '../checksum.ts';
 import { nextVersionId } from '../version.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import nodeModule from 'node:module';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readEntity, writeEntity, entityDir, listEntityIds, stripManagedMarker } from '../layout.ts';
 import { applyOverlay, isExcluded, overlayPath, type EnvOverlay } from '../overlay.ts';
@@ -12,10 +12,12 @@ import { registerSecret } from '../mask.ts';
 import { materializeWorkflowSource, relinkCredentials } from './materialize.ts';
 import { decryptCredentialData } from '../entities/credential.ts';
 import { prepareWorkflow, UNSET_SETTINGS } from '../entities/workflow.ts';
+import { ON_N8N, sameTags, storedTags, tagsOf } from '../entities/workflow-tags.ts';
 import { buildDocs, filesOf, readTree, refOptionsFor, type RefLookups } from './apply.ts';
 import { credIndex } from './cred-map.ts';
 import { planDiff } from './plan.ts';
-import { resolveRefs, toTokens } from './refs.ts';
+import { resolveRefs, resolveTables, tablesToTokens, toTokens } from './refs.ts';
+import { tableParts, tableProblems } from '../entities/data-table.ts';
 import { resolvePromptDocs } from './state.ts';
 import { scanWorkflowSecrets } from './secret-scan.ts';
 import { CREDENTIAL_DATA_EXAMPLE } from './credential-examples.ts';
@@ -232,6 +234,7 @@ const N8N_SETTINGS: Readonly<Record<string, unknown>> = { callerPolicy: 'workflo
 // `pushed`: what a push of `mine` would change on an n8n holding `theirs`, by field,
 // node name or `active`, compared as a plan does. `unset`: what `theirs` has and
 // `mine` does not name, so a push would leave it.
+// Tags are compared by planExport: they are metadata.json's, not the source's.
 async function workflowParts(ctx: EntityContext, localId: string, mine: any, theirs: any, credDefs: Record<string, unknown>): Promise<{ pushed: string[]; unset: string[] }> {
   const sent = async (b: any) => ({ ...(await prepareWorkflow(ctx, localId, b, credDefs, { plan: true })).body, active: b.active });
   const [a, b] = [await sent(mine), await sent(theirs)];
@@ -247,6 +250,7 @@ async function workflowParts(ctx: EntityContext, localId: string, mine: any, the
 // never be read back from n8n, so it says nothing; a prompt's references are
 // compared as this environment resolves them.
 async function leafParts(ctx: EntityContext, kind: string, mine: any, theirs: any, lookups: RefLookups): Promise<string[]> {
+  if (kind === 'dataTables') return tableProblems('', mine, undefined).length ? ['columns'] : tableParts(mine, theirs);
   if (kind === 'credentials') return ['name', 'type'].filter((k) => !same(mine[k], theirs[k]));
   const { docs } = await resolvePromptDocs(ctx, kind, [mine, theirs].map((body) => ({ localId: '', name: '', body: asJson(body), checksum: '' })));
   const [a, b] = docs.map((d): any => {
@@ -260,13 +264,22 @@ async function leafParts(ctx: EntityContext, kind: string, mine: any, theirs: an
 export const samePrompt = async (ctx: EntityContext, mine: unknown, theirs: unknown, lookups: RefLookups): Promise<boolean> =>
   !(await leafParts(ctx, 'prompts', mine, theirs, lookups)).length;
 
+// The tags metadata.json gets: those the document names. A document that says nothing
+// leaves what the files declare, and no tags are written as an empty list only where the
+// files declared some, so files that never named tags still leave n8n's alone.
+function tagsForFile(body: unknown, declared: string[] | undefined): string[] | undefined {
+  const had = storedTags(body, declared);
+  if (!had) return declared;
+  return had.length || declared ? had : undefined;
+}
+
 // Did pull or restore write this workflow's files, with no change by hand since?
 // Rendering what they give then results in the same text. Such files are kept equal
 // to everything n8n has, editor data included: nobody's work is in them.
 function isGenerated(root: string, c: Current): boolean {
   const dir = entityDir(root, 'workflows', c.localId);
   if (readdirSync(dir).some((name) => !['metadata.json', 'apply.ts', 'environment.json'].includes(name))) return false;
-  const { description: _description, ...body } = c.raw;
+  const { description: _description, tags: _tags, ...body } = c.raw;
   const unix = (text: string) => text.replace(/\r\n/g, '\n');
   return unix(readFileSync(join(dir, 'apply.ts'), 'utf8')) === unix(materializeWorkflowSource(body));
 }
@@ -361,13 +374,18 @@ export async function planExport(desc: EntityDescriptor, root: string, docs: Doc
     const warn = (): void => { if (kind === 'workflows') for (const f of scanWorkflowSecrets(d.body)) plan.warnings.push(`${d.name} (${d.localId}) → ${f}`); };
     const current = folders.includes(d.localId) && hasSource(root, kind, d.localId) ? await readCurrent(root, kind, d.localId, ctx, overlay, units) : undefined;
     const verdict = current ? await compare(current, d) : isDefault || force ? 'write' : { what: `on ${source}, with no files` };
+    if (verdict === 'tags') {
+      plan.holds.push(d.localId);
+      plan.writes.push({ localId: d.localId, write: writesTags(root, d.localId, tagsForFile(d.body, tagsOf(current!.raw))!) });
+      continue;
+    }
     if (verdict === 'same') { plan.holds.push(d.localId); if (isDefault) warn(); continue; }
     if (verdict !== 'write') { keep(d.localId, current?.name ?? d.name, verdict.what, verdict.why); continue; }
     const { body, stays } = inForm(d.body);
     if (stays.length) { keep(d.localId, current?.name ?? d.name, `not written, because IDs of this environment's n8n would go into the shared files: ${stays.join('; ')}`); continue; }
     warn();
     plan.holds.push(d.localId);
-    plan.writes.push({ localId: d.localId, write: renderEntity(kind, { ...d, body }, ctx, credDefs) });
+    plan.writes.push({ localId: d.localId, write: renderEntity(kind, { ...d, body }, ctx, credDefs, tagsOf(current?.raw)) });
   }
 
   const exported = new Set(docs.map((d) => d.localId));
@@ -381,9 +399,10 @@ export async function planExport(desc: EntityDescriptor, root: string, docs: Doc
   if (opts.idList && isDefault) plan.idList = changedIdList(root, ownIds);
   return plan;
 
-  // 'same': the files give it already. 'write': replace them. Otherwise what differs,
+  // 'same': the files give it already. 'write': replace them. 'tags': only metadata.json's
+  // list of tags changes, whatever the source reads. Otherwise what differs,
   // and why they stay.
-  async function compare(c: Current, d: Doc): Promise<'same' | 'write' | { what: string; why?: string }> {
+  async function compare(c: Current, d: Doc): Promise<'same' | 'write' | 'tags' | { what: string; why?: string }> {
     const guard = guardOf(c);
     if (c.error) return force ? 'write' : { what: '', why: guard };
     const stay = (parts: string[], why?: string) => ({ what: `differs from ${source} in ${parts.join(', ')}`, why: isDefault ? why : undefined });
@@ -395,8 +414,12 @@ export async function planExport(desc: EntityDescriptor, root: string, docs: Doc
     if (isDefault && !guard && isGenerated(root, c)) return sameGenerated(c, d) ? 'same' : 'write';
     const now = await workflowParts(ctx, d.localId, c.body, d.body, credDefs);
     const pins = isDefault && !same(c.body.pinData ?? {}, (d.body as any).pinData ?? {}) ? ['pinData'] : [];
-    const parts = [...now.pushed, ...now.unset, ...pins];
+    const others = [...now.pushed, ...now.unset, ...pins];
+    const [declared, sent] = [tagsOf(c.raw), tagsOf(c.body)];
+    const parts = sameTags(sent, tagsForFile(d.body, sent)) ? others : [...others, 'tags'];
     if (!parts.length) return 'same';
+    const itsOwn = declared !== undefined || from === 'release';
+    if (!others.length && (isDefault || force) && sameTags(declared, sent) && (itsOwn || force)) return 'tags';
     if (force) return 'write';
     if (!isDefault || guard) return stay(parts, guard);
     // Written by hand. It is replaced for a difference its own files make: not for the
@@ -410,21 +433,23 @@ export async function planExport(desc: EntityDescriptor, root: string, docs: Doc
   // Compares all a generated file holds, n8n's own keys included. What the editor
   // cached next to an ID counts only where files keep it: not beside a token.
   function sameGenerated(c: Current, d: Doc): boolean {
-    const tokens = form === 'token' || JSON.stringify(c.raw).includes('{{n8c:workflow:');
+    const tokens = form === 'token' || /\{\{n8c:(workflow|dataTable):/.test(JSON.stringify(c.raw));
     const toLocal = Object.fromEntries(credIndex(credDefs));
     const all = (body: any): unknown => {
-      const b = resolveRefs(asJson(body) as any, lookups).body;
+      const { tags: _tags, [ON_N8N]: _onN8n, ...b } = resolveTables(resolveRefs(asJson(body) as any, lookups).body, lookups.tables).body;
       const linked = { ...b, nodes: relinkCredentials(b.nodes ?? [], toLocal) };
       return tokens ? withoutCaches(linked) : linked;
     };
-    return c.name === d.name && same(all(c.raw), all(d.body));
+    const declared = tagsOf(c.raw);
+    return c.name === d.name && same(all(c.raw), all(d.body)) && sameTags(declared, tagsForFile(d.body, declared));
   }
 
   // A body as the files are to hold it. Outside the default environment nothing that
   // names a workflow of this n8n may reach them: `stays` lists what could not be
   // turned into a token.
   function inForm(body: any): { body: any; stays: string[] } {
-    if (form === 'id' || kind === 'credentials') return { body, stays: [] };
+    if (form === 'id' && kind === 'workflows') return { body: tablesToTokens(body, lookups.tables.localIdOf), stays: [] };
+    if (form === 'id' || kind === 'credentials' || kind === 'dataTables') return { body, stays: [] };
     const notWorkflow = kind !== 'workflows';
     const stays: string[] = [];
     const listedIds = { ...lookups.listedIds, ...ownIds };
@@ -438,6 +463,10 @@ export async function planExport(desc: EntityDescriptor, root: string, docs: Doc
       out = r.body;
       for (const p of [...r.problems, ...r.notices]) stays.push(`"${p.ref}" in ${p.node === undefined ? p.path : `node "${p.node}" (${p.path})`}`);
     }
+    if (kind === 'workflows') {
+      out = tablesToTokens(out, lookups.tables.localIdOf);
+      if (!isDefault) for (const t of resolveTables(out, { idOf: () => undefined, willExist: () => true }).raw) stays.push(`"${t.id}" in node "${t.node}" (${t.path})`);
+    }
     if (kind === 'prompts' && isRecord(body.source)) {
       // A workflow that is gone may have left its raw ID here.
       const from = sourceWorkflow(body.source.workflow, lookups);
@@ -447,6 +476,14 @@ export async function planExport(desc: EntityDescriptor, root: string, docs: Doc
     return { body: out, stays };
   }
 }
+
+// The same folder with another list of tags in its metadata.json.
+const writesTags = (from: string, localId: string, tags: string[]) => (root: string): void => {
+  const dir = entityDir(root, 'workflows', localId);
+  cpSync(entityDir(from, 'workflows', localId), dir, { recursive: true, verbatimSymlinks: true });
+  const file = join(dir, 'metadata.json');
+  writeFileSync(file, json({ ...JSON.parse(readFileSync(file, 'utf8')), tags }));
+};
 
 // ---- workflow-ids.json -----------------------------------------------------------
 
@@ -468,8 +505,9 @@ function changedIdList(root: string, ids: Record<string, string>): string | unde
 
 // An entity's new files. They are rendered here, so whatever cannot be rendered
 // fails before any file changes; the function returned only writes them.
-function renderEntity(kind: string, d: Doc, ctx: EntityContext, credDefs: Record<string, unknown>): (root: string) => void {
-  if (kind === 'workflows') return writesFiles(kind, d.localId, renderWorkflow(d, credDefs));
+// `declared`: the tags a workflow's files name now.
+function renderEntity(kind: string, d: Doc, ctx: EntityContext, credDefs: Record<string, unknown>, declared: string[] | undefined): (root: string) => void {
+  if (kind === 'workflows') return writesFiles(kind, d.localId, renderWorkflow(d, credDefs, tagsForFile(d.body, declared)));
   if (kind === 'credentials') {
     // decrypt (keeps env: markers) so the file shows markers, not a blob.
     const body = decryptCredentialData(ctx, d.body as any);
@@ -486,7 +524,7 @@ const writesFiles = (kind: string, localId: string, files: Record<string, string
   for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
 };
 
-function renderWorkflow(d: Doc, credDefs: Record<string, unknown>): Record<string, string> {
+function renderWorkflow(d: Doc, credDefs: Record<string, unknown>, tags: string[] | undefined): Record<string, string> {
   // n8nCredId → credentialLocalId (UUID-preferring), so exported files reference
   // credentials by env-neutral localId — never the sticky n8n id.
   const n8nIdToLocal = Object.fromEntries(credIndex(credDefs));
@@ -507,9 +545,11 @@ function renderWorkflow(d: Doc, credDefs: Record<string, unknown>): Record<strin
   // The description goes to metadata.json, as in the nodes/ layout: the flat reader
   // passes it through to the body, and it stays editable there. In apply.ts it would
   // win over metadata.json, so an edit made in metadata.json would silently do nothing.
-  const { description, ...body } = d.body as any;
+  // The tags are read from metadata.json alone.
+  const { description, tags: _tags, [ON_N8N]: _onN8n, ...body } = d.body as any;
   const meta: any = { name: d.name };
   if (typeof description === 'string' && description !== '') meta.description = description;
+  if (tags) meta.tags = tags;
   const files: Record<string, string> = { 'metadata.json': json(meta), 'apply.ts': materializeWorkflowSource(body, n8nIdToLocal) };
   // environment.json: the credentials this workflow uses, by env-neutral
   // localId + name — a committed record of the credentials this workflow uses.

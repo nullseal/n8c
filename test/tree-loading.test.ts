@@ -108,7 +108,7 @@ test('an excluded entity is left out, and its files are never evaluated', async 
     assert.deepEqual(await validateAll(p.root, ctx, new MemoryStore()), []);
     await desiredBundleChecksum(p.root, ctx);
     const tree = await readTree(p.root, ctx);
-    assert.deepEqual(tree.excluded, { credentials: ['dev-cred'], prompts: [], promptContents: [], workflows: ['dev-tools'] });
+    assert.deepEqual(tree.excluded, { credentials: ['dev-cred'], dataTables: [], prompts: [], promptContents: [], workflows: ['dev-tools'] });
     // Without the overlay (another environment) both are read, and fail.
     await assert.rejects(buildDocs(workflow, p.root, ctxFor('staging')), /workflows\/dev-tools: evaluated/);
   } finally { p.done(); }

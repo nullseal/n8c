@@ -109,6 +109,18 @@ test("rollback takes the last upgrade's backup, reinstalls its n8n and restores 
   }
 });
 
+test("a rollback needs neither backup.schedule nor backup.keep", async () => {
+  const r = (await upgraded()).byHand();
+  const res = await rollback(r);
+  assert(
+    res.lines.includes(`rollback complete: n8n ${FROM} from ${NAME}`),
+    res.lines.join("\n"),
+  );
+  assertEquals(r.installed(), FROM);
+  assertEquals(ctxOn(r).cfg.backup, { directory: DIR });
+  assert(!r.calls.some((c) => c.line.includes("n8nctl-backup")));
+});
+
 test("rollback BACKUP of the installed version only restores the data", async () => {
   const r = await new UpgradeHost(FROM).withVerifier();
   r.files.set(`${F}/manifest.json`, manifestOf(FROM));

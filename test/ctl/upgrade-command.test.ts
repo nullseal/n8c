@@ -6,7 +6,9 @@ import type { ActionWatch } from "../../src/ctl/core/action.ts";
 import { STATE_PATH } from "../../src/ctl/core/state.ts";
 import type { Step } from "../../src/ctl/core/step.ts";
 import { hostProblems, runUpgrade, upgradePreflight } from "../../src/ctl/commands/upgrade.ts";
+import { backupTimerInstallSteps } from "../../src/ctl/modules/backup.ts";
 import { npmVersionUrl } from "../../src/ctl/modules/system.ts";
+import { addHandQdrant, HAND_QDRANT, handUnit } from "./helpers/helpers.ts";
 import {
   BIN,
   ctxOn,
@@ -117,6 +119,23 @@ test("an upgrade stops n8n, backs up, records, installs, writes the config, star
   noSecrets(r, res.lines);
 });
 
+test("an upgrade needs neither backup.schedule nor backup.keep, and prunes nothing", async () => {
+  const r = new UpgradeHost().byHand();
+  const old = `${DIR}/20261101T023000Z_${FROM}/manifest.json`;
+  r.files.set(old, "{");
+  const ctx = ctxOn(r);
+  assertEquals(ctx.cfg.backup, { directory: DIR });
+  const res = await upgrade(r, { steps: backupTimerInstallSteps(ctx) });
+  assertStringIncludes(
+    upToStatus(res.lines).at(-1)!,
+    `upgrade complete: n8n ${TO} (was ${FROM}); backup ${NAME}`,
+  );
+  assertEquals(r.lastUpgrade()!.backup, NAME);
+  assertEquals(ctxOn(r).cfg.backup, { directory: DIR });
+  assert(r.files.has(old));
+  assert(!r.calls.some((c) => c.line.includes("n8nctl-backup")));
+});
+
 test("an upgrade brings Node.js to the newest release of its major when n8n needs it", async () => {
   const r = new UpgradeHost();
   r.responses.set(npmVersionUrl(TO), registryAnswer(TO, ">=24.5.0"));
@@ -164,6 +183,31 @@ test("a dry run checks everything, prints the plan and changes nothing", async (
   assertEquals(r.files, before);
   assertEquals(r.changes(), []);
   assert(r.fetchLog.some((f) => f.url === npmVersionUrl(TO)), "the registry is asked");
+});
+
+test("an upgrade warns of a backup.qdrant that restore would refuse, and goes on", async () => {
+  const yaml = yamlAt(FROM, YAML_NO_QDRANT).replace(
+    /^backup:\n/m,
+    "backup:\n  qdrant:\n    unit: vector-db.service\n    httpPort: 6333\n" +
+      `    storagePath: ${HAND_QDRANT.storagePath}\n    snapshotsPath: ${HAND_QDRANT.snapshotsPath}\n`,
+  );
+  const r = new UpgradeHost(FROM, yaml);
+  // As on a host of n8c's, but with no qdrant of n8c's.
+  const state = JSON.parse(r.files.get(STATE_PATH)!);
+  delete state.components.qdrant;
+  r.files.set(STATE_PATH, JSON.stringify(state));
+  addHandQdrant(r);
+  r.on(/^systemctl show vector-db\.service /, { stdout: handUnit({ DynamicUser: "yes" }) });
+  const res = await upgrade(r, { dryRun: true });
+  assertEquals(res.code, 0, res.lines.join("\n"));
+  assert(res.lines.includes("would qdrant (vector-db.service): qdrant.snapshot"), res.lines.join("\n"));
+  assert(
+    res.lines.some((l) =>
+      l.startsWith("WARN the backup can be taken, but restore would refuse this qdrant: ") &&
+      l.includes("DynamicUser=")
+    ),
+    res.lines.join("\n"),
+  );
 });
 
 /** Runs an upgrade that the preflight must refuse; returns the ERROR preflight lines. */

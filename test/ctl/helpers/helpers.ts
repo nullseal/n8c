@@ -13,10 +13,16 @@ import { OPERATOR_SECRETS_PATH } from "../../../src/ctl/core/secrets.ts";
 import { openState } from "../../../src/ctl/core/state.ts";
 import { npmVersionUrl } from "../../../src/ctl/modules/system.ts";
 
-export const EXAMPLE_YAML = readFileSync(
+/** docs/ctl/example.yaml as it is: `backup.keep` and `backup.schedule` are commented out. */
+export const SHIPPED_EXAMPLE_YAML = readFileSync(
   new URL("../../../docs/ctl/example.yaml", import.meta.url),
   "utf8",
 );
+
+/** The example config with its two optional backup keys, as an operator uncomments them. */
+export const EXAMPLE_YAML = SHIPPED_EXAMPLE_YAML
+  .replace("  # keep: 7\n", "  keep: 7\n")
+  .replace('  # schedule: "*-*-* 02:30:00"\n', '  schedule: "*-*-* 02:30:00"\n');
 
 export function exampleConfig(): Config & { qdrant: QdrantConfig } {
   const cfg = parseConfig(EXAMPLE_YAML);
@@ -30,6 +36,17 @@ export function exampleYamlWith(edit: (raw: RawConfig) => void): string {
   const raw = parse(EXAMPLE_YAML) as RawConfig;
   edit(raw);
   return stringify(raw);
+}
+
+/** Takes the two optional backup keys out of a parsed config. */
+export function withoutBackupDefaults(raw: { backup: Record<string, unknown> }): void {
+  delete raw.backup.keep;
+  delete raw.backup.schedule;
+}
+
+/** The example config without `backup.keep` and `backup.schedule`. */
+export function byHandConfig(): Config {
+  return parseConfig(SHIPPED_EXAMPLE_YAML);
 }
 
 /** The private address of the server in the no-nginx examples. */

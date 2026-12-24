@@ -6,6 +6,9 @@ import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
 import { configTemplate, scalar } from "../../src/ctl/templates/config.ts";
 import { nginxVhost } from "../../src/ctl/templates/nginx.ts";
 import { NotADirectoryError } from "../../src/ctl/core/errors.ts";
+import { STATE_PATH } from "../../src/ctl/core/state.ts";
+import { qdrantUnit } from "../../src/ctl/templates/qdrant.ts";
+import { HAND_QDRANT, handUnit } from "./helpers/helpers.ts";
 
 const NOW = new Date("2026-12-21T10:00:00Z");
 const META = { version: "0.5.0", now: NOW };
@@ -111,9 +114,78 @@ function n8nctlHost(): FakeRunner {
       ipv6: true,
     }),
   });
+  r.files.set("/proc/1020/cgroup", "0::/system.slice/qdrant.service\n");
+  r.files.set("/etc/systemd/system/qdrant.service", qdrantUnit());
+  r.files.set(
+    STATE_PATH,
+    JSON.stringify({ components: { n8n: { installedAt: "x" }, qdrant: { installedAt: "x" } } }),
+  );
   r.responses.set("http://127.0.0.1:6333/", { status: 200, body: qdrantRoot("1.18.1") });
   return r;
 }
+
+const QDRANT_KEY = "qdrant-key-SECRET";
+
+/**
+ * An n8n under systemd, and beside it a qdrant that the operator installed: vector-db.service, its
+ * config in /etc/vector-db, its folders relative to its working folder /srv/vector-db.
+ */
+function handQdrantHost(over: {
+  config?: string | null;
+  env?: Record<string, string>;
+  args?: string[];
+  unit?: Record<string, string>;
+} = {}): FakeRunner {
+  const r = n8nctlHost();
+  const argv = ["/opt/vector-db/qdrant", ...over.args ?? ["--config-path", "/etc/vector-db/config.yaml"]];
+  r.files.delete(STATE_PATH);
+  r.files.delete("/etc/systemd/system/qdrant.service");
+  r.on("ps -eo pid=,args=", { stdout: lines("    812 n8n start", `     77 ${argv.join(" ")}`) });
+  r.on("ss -Htlnp", {
+    stdout: lines(
+      listen("127.0.0.1", 5678, 812),
+      listen("127.0.0.1", 6333, 77, "qdrant"),
+      listen("127.0.0.1", 6334, 77, "qdrant"),
+    ),
+  });
+  r.files.set("/proc/77/cgroup", "0::/system.slice/vector-db.service\n");
+  r.on("readlink /proc/77/cwd", { stdout: "/srv/vector-db\n" });
+  r.files.set("/proc/77/cmdline", argv.map((a) => `${a}\0`).join(""));
+  r.files.set(
+    "/proc/77/environ",
+    environ({ QDRANT__SERVICE__API_KEY: QDRANT_KEY, ...over.env }),
+  );
+  const config = over.config === undefined
+    ? "storage:\n  storage_path: ./data\n  snapshots_path: /srv/snapshots\nservice:\n" +
+      `  api_key: ${QDRANT_KEY}\n`
+    : over.config;
+  if (config !== null) r.files.set("/proc/77/root/etc/vector-db/config.yaml", config);
+  for (const at of ["/srv/vector-db/data", "/srv/vector-db/storage", "/srv/other"]) {
+    r.dirs.set(`${at}/collections`, {});
+  }
+  for (const at of ["/srv/snapshots", "/srv/vector-db/snapshots", "/srv/other-snapshots"]) {
+    r.dirs.set(at, {});
+  }
+  const start = `{ path=${argv[0]} ; argv[]=${argv.join(" ")} ; ignore_errors=no ; pid=77 }`;
+  r.on(/^systemctl show vector-db\.service /, { stdout: handUnit({ ExecStart: start, ...over.unit }) });
+  // qdrant sees the host's own folders.
+  r.on(/^stat -L -c %d:%i /, { stdout: "64768:11\n64768:11\n" });
+  r.on(/^df -Pk /, {
+    stdout: "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 9 1 8 9% /\n",
+  });
+  r.responses.set("http://127.0.0.1:6333/readyz", { status: 200, body: "ready" });
+  r.responses.set("http://127.0.0.1:6333/collections", { status: 200, body: "{}" });
+  return r;
+}
+
+/** The two folders discover wrote, after a look at the host with these settings. */
+async function handFolders(r: FakeRunner) {
+  const hand = (await discover(r)).backup.qdrant!;
+  return [hand.storagePath, hand.snapshotsPath];
+}
+
+/** The comment lines as running text. */
+const prose = (text: string) => text.replace(/^[ #]*#/gm, "").replace(/\s+/g, " ");
 
 /** n8n set up by hand: pm2 under systemd, node from nvm, a .env file, nginx with an upstream. */
 function foreignHost(): FakeRunner {
@@ -290,7 +362,7 @@ test("on a host n8c installed, discover finds every value of its config", async 
       clientMaxBodySize: "16m",
     },
     system: { swapSize: 0 },
-    backup: { directory: "/var/backups/n8n", keep: 7, schedule: "*-*-* 02:30:00" },
+    backup: { directory: "/var/backups/n8n" },
   });
   assertStringIncludes(text, "# - n8n 2.49.9 runs as the systemd unit n8n.service (pid 812).\n");
   assertStringIncludes(
@@ -1821,4 +1893,368 @@ test("n8n sends mail when N8N_SMTP_HOST is set, unless N8N_EMAIL_MODE is empty",
   const none = await smtp({});
   assertEquals(none.smtp, null);
   assertStringIncludes(none.smtpNote, "n8n sends no mail over SMTP here (N8N_SMTP_HOST is not set)");
+});
+
+// --- backup.qdrant: a qdrant that n8c did not install -----------------------------------------------
+
+test("a qdrant that n8c did not install is offered as backup.qdrant, and its own block is a comment", async () => {
+  const r = handQdrantHost();
+  const draft = await discover(r);
+  assertEquals(draft.backup.qdrant, {
+    unit: { state: "found", value: "vector-db.service", from: "the systemd unit that runs qdrant (pid 77)" },
+    httpPort: { state: "found", value: 6333, from: "the port that answered as qdrant's HTTP API" },
+    storagePath: {
+      state: "found",
+      value: "/srv/vector-db/data",
+      from: "storage.storage_path in /etc/vector-db/config.yaml: ./data in the working folder /srv/vector-db",
+    },
+    snapshotsPath: {
+      state: "found",
+      value: "/srv/snapshots",
+      from: "storage.snapshots_path in /etc/vector-db/config.yaml",
+    },
+  });
+  assertEquals(draft.qdrantNote, "");
+  assertEquals(openPaths(draft), []);
+  const text = configTemplate(draft, META);
+  const cfg = parseConfig(text);
+  assertEquals(cfg.qdrant, undefined);
+  assertEquals(cfg.backup.qdrant, {
+    unit: "vector-db.service",
+    httpPort: 6333,
+    storagePath: "/srv/vector-db/data",
+    snapshotsPath: "/srv/snapshots",
+  });
+  assertStringIncludes(
+    prose(text),
+    "qdrant 1.18.1 answers on port 6333. - This qdrant runs as the systemd unit vector-db.service (pid 77), which n8c did not install.",
+  );
+});
+
+test("with backup.qdrant discover stays read-only, and a qdrant key shows up nowhere", async () => {
+  const r = handQdrantHost();
+  const draft = await discover(r);
+  assert(!configTemplate(draft, META).includes(QDRANT_KEY));
+  assert(!JSON.stringify(draft).includes(QDRANT_KEY));
+  assertEquals(r.fileOptions.size, 0);
+  assert(r.calls.every((c) => ["uname", "ps", "ss", "readlink", "systemctl", "nginx", "df", "stat"].includes(c.cmd)));
+  assert(r.calls.every((c) => c.cmd !== "systemctl" || c.args[0] === "show"));
+  assert(r.calls.every((c) => c.opts.timeoutMs === 10_000), "a command without a timeout");
+  assert(r.fetchLog.every((f) => f.method === "GET"));
+});
+
+test("a qdrant that n8c installed is written as before: by the state file, or by its unit's header", async () => {
+  const without = (path: string) => {
+    const r = n8nctlHost();
+    r.files.delete(path);
+    return r;
+  };
+  const before = configTemplate(await discover(n8nctlHost()), META);
+  assert(!before.includes("backup.qdrant"), before);
+  for (const path of [STATE_PATH, "/etc/systemd/system/qdrant.service"]) {
+    const draft = await discover(without(path));
+    assertEquals(draft.backup.qdrant, null);
+    assertEquals(configTemplate(draft, META), before);
+  }
+  // A qdrant.service of the operator's own is theirs.
+  const r = without(STATE_PATH);
+  r.files.set("/etc/systemd/system/qdrant.service", "[Service]\nExecStart=/usr/local/bin/qdrant\n");
+  assertEquals((await discover(r)).backup.qdrant!.unit.state, "found");
+});
+
+test("qdrant's folders: the environment wins over --config-path, that over the files of the working folder", async () => {
+  const at = "/proc/77/cwd/config";
+  const yaml = (n: string) => `storage:\n  storage_path: /srv/${n}\n`;
+  const r = handQdrantHost({ config: "log_level: INFO\n" });
+  const storage = async () => {
+    const [field] = await handFolders(r);
+    return field.state === "found" ? [field.value, field.from] : field;
+  };
+  for (const n of ["main", "dev", "local", "path", "env"]) r.dirs.set(`/srv/${n}/collections`, {});
+  assertEquals(await storage(), [
+    "/srv/vector-db/storage",
+    "qdrant's default: ./storage in the working folder /srv/vector-db",
+  ]);
+  r.files.set(`${at}/config.yaml`, yaml("main"));
+  assertEquals(await storage(), ["/srv/main", "storage.storage_path in /srv/vector-db/config/config.yaml"]);
+  // production.yaml is read only with RUN_MODE=production; without RUN_MODE it is development.yaml.
+  r.files.set(`${at}/production.yaml`, yaml("prod"));
+  assertEquals((await storage() as string[])[0], "/srv/main");
+  r.files.set(`${at}/development.yml`, yaml("dev"));
+  assertEquals(await storage(), ["/srv/dev", "storage.storage_path in /srv/vector-db/config/development.yml"]);
+  r.files.set(`${at}/local.yaml`, yaml("local"));
+  assertEquals((await storage() as string[])[0], "/srv/local");
+  r.files.set("/proc/77/root/etc/vector-db/config.yaml", yaml("path"));
+  assertEquals((await storage() as string[])[0], "/srv/path");
+  r.files.set("/proc/77/environ", environ({ qdrant__storage__STORAGE_PATH: "/srv/env" }));
+  assertEquals(await storage(), [
+    "/srv/env",
+    "qdrant__storage__STORAGE_PATH in the environment of vector-db.service",
+  ]);
+});
+
+test("qdrant's folders: RUN_MODE names the second file, and an empty one names none", async () => {
+  const r = handQdrantHost({ config: null, args: [], env: { RUN_MODE: "production" } });
+  r.files.set("/proc/77/cwd/config/production.yaml", "storage: { storage_path: /srv/other }\n");
+  assertEquals((await handFolders(r))[0].state, "found");
+  assertEquals((await discover(r)).backup.qdrant!.storagePath, {
+    state: "found",
+    value: "/srv/other",
+    from: "storage.storage_path in /srv/vector-db/config/production.yaml",
+  });
+  r.files.set("/proc/77/environ", environ({ RUN_MODE: "" }));
+  r.files.set("/proc/77/cwd/config/development.yaml", "storage: { storage_path: /srv/other }\n");
+  assertStringIncludes(JSON.stringify((await handFolders(r))[0]), "qdrant's default: ./storage");
+});
+
+test("qdrant's folders: --config-path as qdrant takes it", async () => {
+  const yaml = "storage: { storage_path: /srv/other, snapshots_path: /srv/other-snapshots }\n";
+  // Joined with =, relative to the working folder, and without the extension.
+  for (const args of [["--config-path=my.yaml"], ["--config-path", "my"], ["--config-path", "./my.yaml"]]) {
+    const r = handQdrantHost({ config: null, args });
+    r.files.set("/proc/77/cwd/my.yaml", yaml);
+    r.files.set("/proc/77/cwd/./my.yaml", yaml);
+    assertEquals((await handFolders(r)).map((f) => f.state === "found" && f.value), [
+      "/srv/other",
+      "/srv/other-snapshots",
+    ]);
+  }
+  // qdrant takes a file of another kind for no file, and starts with what is left.
+  const r = handQdrantHost({ config: null, args: ["--config-path", "/etc/vector-db/qdrant.conf"] });
+  r.files.set("/proc/77/root/etc/vector-db/qdrant.conf", yaml);
+  assertEquals((await handFolders(r)).map((f) => f.state === "found" && f.value), [
+    "/srv/vector-db/storage",
+    "/srv/vector-db/snapshots",
+  ]);
+});
+
+test("a folder of qdrant that discover cannot establish is an open field that says why", async () => {
+  const open = async (r: FakeRunner, storage: string | null, snapshots: string | null) => {
+    const fields = await handFolders(r);
+    for (const [i, want] of [storage, snapshots].entries()) {
+      if (want === null) assertEquals(fields[i].state, "found");
+      else {
+        assertEquals(fields[i].state, "open", want);
+        assertStringIncludes((fields[i] as { why: string }).why, want);
+        assertStringIncludes((fields[i] as { why: string }).why, "put the absolute path of that folder here");
+      }
+    }
+    assert(!JSON.stringify(fields).includes(QDRANT_KEY));
+  };
+  const CONFIG = "/etc/vector-db/config.yaml";
+  const config = (text: string) => handQdrantHost({ config: text });
+  await open(handQdrantHost({ config: null }), `${CONFIG}, its --config-path, is not there`, "is not there");
+  await open(config(`storage: [ ${QDRANT_KEY}\n`), `${CONFIG} is not valid YAML`, "is not valid YAML");
+  await open(config("storage:\n"), `storage in ${CONFIG} is not a block`, "is not a block");
+  await open(config("- a\n"), `${CONFIG} is not a list of settings`, "is not a list of settings");
+  await open(
+    config("storage:\n  storage_path: 12\n  snapshots_path: ''\n"),
+    `storage.storage_path in ${CONFIG} is not text`,
+    `storage.snapshots_path in ${CONFIG} is empty`,
+  );
+  await open(config("storage.storage_path: /srv/other\n"), "a name with a dot", "a name with a dot");
+  const link = handQdrantHost();
+  link.kinds.set(`/proc/77/root${CONFIG}`, "symlink");
+  await open(link, `${CONFIG} is a symbolic link`, "is a symbolic link");
+  const denied = handQdrantHost();
+  denied.denied.add(`/proc/77/root${CONFIG}`);
+  await open(denied, `${CONFIG} could not be read (PermissionDenied)`, "could not be read");
+  // The environment decides, whatever the file is.
+  await open(
+    handQdrantHost({ config: "storage:\n", env: { QDRANT__STORAGE__STORAGE_PATH: "/srv/other" } }),
+    null,
+    "is not a block",
+  );
+  const noEnv = handQdrantHost();
+  noEnv.files.delete("/proc/77/environ");
+  await open(noEnv, "its environment could not be read", "its environment could not be read");
+  const noArgs = handQdrantHost();
+  noArgs.files.delete("/proc/77/cmdline");
+  await open(noArgs, "its command line could not be read", "its command line could not be read");
+  const noCwd = handQdrantHost();
+  noCwd.on("readlink /proc/77/cwd", { code: 1 });
+  await open(noCwd, "its working folder could not be read", null);
+  await open(
+    config("storage: { storage_path: /srv/none, snapshots_path: /srv/gone }\n"),
+    'found "/srv/none" (storage.storage_path in /etc/vector-db/config.yaml), but it has no folder collections',
+    'found "/srv/gone" (storage.snapshots_path in /etc/vector-db/config.yaml), but it is not a folder',
+  );
+  await open(
+    handQdrantHost({ env: { QDRANT__STORAGE__SNAPSHOTS_CONFIG__SNAPSHOTS_STORAGE: "s3" } }),
+    null,
+    "it keeps its snapshots in S3",
+  );
+});
+
+test("values of backup.qdrant that the config refuses are open fields with the reason", async () => {
+  const r = handQdrantHost({
+    config: "storage: { storage_path: ./data, snapshots_path: ./data/snapshots }\n",
+  });
+  r.dirs.set("/srv/vector-db/data/snapshots", {});
+  const [storage, snapshots] = await handFolders(r);
+  assertEquals(storage.state, "found");
+  assertEquals(snapshots.state, "open");
+  assertStringIncludes(
+    (snapshots as { why: string }).why,
+    'which n8c does not take: must not be in storagePath, which a restore replaces',
+  );
+  assertEquals(openPaths(await discover(r)), ["backup.qdrant.snapshotsPath"]);
+
+  const spaced = handQdrantHost({ config: "storage: { storage_path: '/srv/my data' }\n" });
+  spaced.dirs.set("/srv/my data/collections", {});
+  assertStringIncludes(JSON.stringify((await handFolders(spaced))[0]), "which n8c does not take: must be an absolute");
+
+  const escaped = handQdrantHost();
+  escaped.files.set("/proc/77/cgroup", "0::/system.slice/vector\\x2ddb.service\n");
+  escaped.on(/^systemctl show vector\\x2ddb\.service /, { stdout: handUnit() });
+  const draft = await discover(escaped);
+  assertEquals(draft.backup.qdrant!.unit.state, "open");
+  assertEquals(draft.qdrantNote, "");
+});
+
+test("a qdrant that does not answer on 127.0.0.1 leaves backup.qdrant.httpPort open", async () => {
+  const r = handQdrantHost();
+  r.on("ss -Htlnp", { stdout: lines(listen("192.0.2.5", 6333, 77, "qdrant")) });
+  r.responses.clear();
+  r.responses.set("http://192.0.2.5:6333/", { status: 200, body: qdrantRoot("1.18.1") });
+  const { httpPort } = (await discover(r)).backup.qdrant!;
+  assertEquals(httpPort.state, "open");
+  assertStringIncludes((httpPort as { why: string }).why, "found 6333 on 192.0.2.5, but n8c asks qdrant on 127.0.0.1");
+});
+
+test("a unit that restore would refuse is offered with the reason in a comment", async () => {
+  const draft = await discover(handQdrantHost({ unit: { Environment: `K=${QDRANT_KEY}` } }));
+  const reason = "`n8c ctl restore` and `rollback` would refuse this qdrant as it is now: vector-db.service " +
+    "cannot be restored: it sets Environment=, which may hold a secret and would show on a command line";
+  assertStringIncludes(draft.qdrantNote, reason);
+  assert(!draft.qdrantNote.includes("`n8c ctl backup` would stop"), draft.qdrantNote);
+  const text = configTemplate(draft, META);
+  assertStringIncludes(prose(text), reason);
+  assert(!text.includes(QDRANT_KEY));
+  parseConfig(text);
+  // Also when a folder is open, so that only the unit can be looked at.
+  const open = await discover(handQdrantHost({ config: null, unit: { DynamicUser: "yes" } }));
+  assertStringIncludes(open.qdrantNote, "it has DynamicUser=");
+  assert(!open.qdrantNote.includes("is not a folder"), open.qdrantNote);
+});
+
+test("a qdrant that needs a key says where it goes, as the backup would stop too", async () => {
+  const r = handQdrantHost();
+  r.responses.set("http://127.0.0.1:6333/collections", { status: 401, body: "" });
+  const note = (await discover(r)).qdrantNote;
+  assertStringIncludes(
+    note,
+    "`n8c ctl backup` would stop at this qdrant as it is now, so there would be no backup of n8n " +
+      "either: qdrant (vector-db.service) answers HTTP 401 to GET /collections; its API key goes into " +
+      "/etc/n8nctl/secrets.yaml as qdrantApiKey",
+  );
+  // The same reason is not told twice.
+  assertEquals(note.split("HTTP 401").length, 2);
+});
+
+test("when the checks of the unit fail, the comment says that they did", async () => {
+  const r = handQdrantHost();
+  r.on(/^systemctl show vector-db\.service /, { code: 1, stderr: "no bus" });
+  const note = (await discover(r)).qdrantNote;
+  assertStringIncludes(note, "discover could not check whether `n8c ctl restore` takes this qdrant (");
+  assertStringIncludes(note, "no bus");
+  const state = handQdrantHost();
+  state.files.set(STATE_PATH, "{");
+  const draft = await discover(state);
+  assertEquals(draft.backup.qdrant!.unit.state, "found");
+  assertStringIncludes(draft.qdrantNote, "is not valid JSON");
+});
+
+test("a qdrant outside systemd gets no backup.qdrant, and a comment says why", async () => {
+  const left = async (r: FakeRunner, why: string) => {
+    const draft = await discover(r);
+    assertEquals(draft.backup.qdrant, null);
+    const text = configTemplate(draft, META);
+    assertStringIncludes(prose(text), `backup.qdrant is left out: ${why}`);
+    assertEquals(parseConfig(fillIn(text)).qdrant!.httpPort, 6333);
+    assertEquals(parseConfig(fillIn(text)).backup.qdrant, undefined);
+  };
+  const shell = handQdrantHost();
+  shell.files.set("/proc/77/cgroup", "0::/user.slice/user-1000.slice/session-3.scope\n");
+  await left(shell, "this qdrant runs as process 77, outside a systemd service");
+  // tmux and `systemctl --user` run below the user's own systemd, which n8c does not ask.
+  for (const below of ["tmux-spawn-1.scope", "app.slice/vector-db.service"]) {
+    shell.files.set("/proc/77/cgroup", `0::/user.slice/user-1000.slice/user@1000.service/${below}\n`);
+    await left(shell, "this qdrant runs as process 77, outside a systemd service");
+  }
+  const hostNetwork = handQdrantHost();
+  hostNetwork.files.set("/proc/77/cgroup", "0::/system.slice/docker-3f2a9c.scope\n");
+  await left(hostNetwork, "this qdrant runs in a container");
+  const published = dockerHost();
+  published.files.set("/proc/5100/cgroup", "0::/system.slice/docker-77aa.scope\n");
+  await left(published, "this qdrant runs in a container");
+  const unseen = bareHost();
+  unseen.responses.set("http://127.0.0.1:6333/", { status: 200, body: qdrantRoot("1.18.1") });
+  await left(unseen, "discover could not see which process answers on port 6333");
+});
+
+test("a qdrant program with a version in its name is found by the port it holds", async () => {
+  const r = handQdrantHost();
+  r.on("ps -eo pid=,args=", { stdout: lines("     77 /opt/vector-db/qdrant-1.18.1") });
+  assertEquals((await discover(r)).backup.qdrant!.unit.state, "found");
+  // Also on another port than 6333, which discover asks without a process to go by.
+  r.on("ss -Htlnp", { stdout: lines(listen("127.0.0.1", 6433, 77, "qdrant-1.18.1")) });
+  r.responses.clear();
+  r.responses.set("http://127.0.0.1:6433/", { status: 200, body: qdrantRoot("1.18.1") });
+  assertEquals((await discover(r)).backup.qdrant!.httpPort, {
+    state: "found",
+    value: 6433,
+    from: "the port that answered as qdrant's HTTP API",
+  });
+});
+
+test("a folder that qdrant sees another one under is an open field", async () => {
+  // PrivateTmp= and BindPaths= give a unit another folder under the name that the host has.
+  for (const other of [{ stdout: "64768:11\n64768:12\n" }, { code: 1 }]) {
+    const r = handQdrantHost();
+    r.on("stat -L -c %d:%i /srv/snapshots /proc/77/root/srv/snapshots", other);
+    const [storage, snapshots] = await handFolders(r);
+    assertEquals(storage.state, "found");
+    assertStringIncludes(
+      (snapshots as { why: string }).why,
+      "but its unit gives qdrant another folder under that name",
+    );
+  }
+});
+
+test("a config file that is not read may keep the snapshots in S3, so their folder is open", async () => {
+  const r = handQdrantHost({
+    env: {
+      QDRANT__STORAGE__STORAGE_PATH: "/srv/other",
+      QDRANT__STORAGE__SNAPSHOTS_PATH: "/srv/other-snapshots",
+    },
+  });
+  r.kinds.set("/proc/77/root/etc/vector-db/config.yaml", "symlink");
+  const [storage, snapshots] = await handFolders(r);
+  assertEquals(storage.state, "found");
+  assertStringIncludes((snapshots as { why: string }).why, "config.yaml is a symbolic link");
+});
+
+test("a check of restore that fails does not hide what backup says", async () => {
+  const r = handQdrantHost();
+  r.responses.set("http://127.0.0.1:6333/collections", { status: 401, body: "" });
+  r.on(/^df -Pk /, { code: 1, stderr: "stale" });
+  const note = (await discover(r)).qdrantNote;
+  assertStringIncludes(note, "its API key goes into /etc/n8nctl/secrets.yaml as qdrantApiKey.");
+  assertStringIncludes(note, "discover could not check whether `n8c ctl restore` takes this qdrant (");
+});
+
+test("without a running qdrant the file says nothing about backup.qdrant", async () => {
+  const draft = await discover(bareHost());
+  assertEquals([draft.backup.qdrant, draft.qdrantNote], [null, ""]);
+  assert(!configTemplate(draft, META).includes("backup.qdrant"));
+});
+
+test("the web UI of a qdrant that n8c did not install is noted for a clean host only", async () => {
+  const r = handQdrantHost();
+  r.responses.set("http://127.0.0.1:6333/dashboard/", { status: 200, body: "<html>" });
+  assertStringIncludes(
+    prose(configTemplate(await discover(r), META)),
+    "to keep one on a clean host, uncomment the webUi block with the qdrant block",
+  );
 });

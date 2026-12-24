@@ -6,12 +6,14 @@ import { basename, join } from 'node:path';
 import { listEntityIds } from '../layout.ts';
 import { isExcluded, type EnvOverlay } from '../overlay.ts';
 import { readTree, refOptionsFor } from './apply.ts';
-import { resolveRefs, toTokens } from './refs.ts';
+import { resolveRefs, tablesToTokens, toTokens } from './refs.ts';
+import { tablesRefused, type Refused } from './data-tables.ts';
 import { readCurrent, refForm, sourceWorkflow, type RefForm } from './transfer.ts';
 
 // count: what n8n (or, for a kind only the DB holds, the DB) has. docs: that, and the
 // documents kept for what the overlay excludes.
-export interface PullResult { kind: string; count: number; checksum: string; docs: Doc[]; }
+// refused: why n8n gave none of this kind, so that what is stored stays; status: its answer.
+export interface PullResult { kind: string; count: number; checksum: string; docs: Doc[]; refused?: Refused['refused']; status?: number; }
 
 // Live docs and n8n IDs are saved as a whole set per kind, and n8n may not list what
 // this environment's overlay excludes (it is in another project, say). Dropping its
@@ -72,6 +74,19 @@ async function withCredentialData(store: Store, docs: Doc[], root: string, ctx: 
   }));
 }
 
+// The data tables of the files: the name each has here → localId. One that cannot be
+// evaluated is left out: the export reports it. An excluded one counts, so that n8n's table
+// gets no second folder.
+async function tableNames(root: string, ctx: EntityContext, overlay: EnvOverlay | undefined): Promise<Map<string, string>> {
+  const names = new Map<string, string>();
+  const folders = listEntityIds(root, 'dataTables');
+  for (const localId of [...folders.filter((id) => !isExcluded(overlay, id)), ...folders.filter((id) => isExcluded(overlay, id))]) {
+    const { body } = await readCurrent(root, 'dataTables', localId, ctx, overlay);
+    if (typeof body?.name === 'string' && !names.has(body.name)) names.set(body.name, localId);
+  }
+  return names;
+}
+
 // Fetch one kind's current reality — from the n8n server for server-backed kinds,
 // else from the DB live docs. Records the per-env localId→n8nId mapping (ids stay
 // stable across envs/re-pulls) but writes NO version: versioning is generation-wide
@@ -84,7 +99,17 @@ export async function pullEntity(
   const before = await ctx.getDefinitions(desc.kind);
   const defMapping: Record<string, unknown> = {};
   if (desc.hasServer && ctx.n8n && desc.pullFromServer) {
-    const pulled = await desc.pullFromServer(ctx);
+    let pulled: Awaited<ReturnType<typeof desc.pullFromServer>>;
+    if (desc.kind !== 'dataTables') pulled = await desc.pullFromServer(ctx);
+    else {
+      const folders = new Set(listEntityIds(root, desc.kind));
+      const named = await tableNames(root, ctx, overlay);
+      try { pulled = await desc.pullFromServer(ctx, { folders, named }); }
+      catch (e) {
+        docs = await store.getLive(desc.kind);
+        return { kind: desc.kind, count: 0, checksum: checksum(docs.map((d) => d.checksum).sort()), docs, ...tablesRefused(e, !docs.length && !folders.size) };
+      }
+    }
     docs = pulled.map((p) => ({ localId: p.localId, name: p.name, body: p.body, checksum: checksum(p.body) }));
     for (const p of pulled) {
       const v = p.defValue ?? p.serverId;
@@ -104,10 +129,12 @@ export async function pullEntity(
   }
   // A stored token still names the right workflow after that one is created again
   // with another ID, and a release holds what its files did.
-  if (desc.kind === 'workflows' && form === 'token') {
+  if (desc.kind === 'workflows') {
     const localIds = new Map(Object.entries(defMapping).map(([localId, value]) => [n8nIdOf(value), localId]));
+    const { tables } = await refOptionsFor(ctx);
     docs = docs.map((d) => {
-      const body = toTokens(d.body, (id) => localIds.get(id));
+      // Tables get a token whatever the form: no list says which table a raw ID means elsewhere.
+      const body = tablesToTokens(form === 'token' ? toTokens(d.body, (id) => localIds.get(id)) : d.body, tables.localIdOf);
       return { ...d, body, checksum: checksum(body) };
     });
   }

@@ -25,9 +25,12 @@ function refused(what: string, res: FetchResult): Error {
   );
 }
 
-/** The names of qdrant's collections, sorted. */
-export async function qdrantCollections(runner: Runner, cfg: Config): Promise<string[]> {
-  const res = await qdrantApi(runner, targetOf(cfg), "GET", "/collections");
+/** The names of the collections of the config's qdrant, sorted. */
+export const qdrantCollections = (runner: Runner, cfg: Config): Promise<string[]> =>
+  collectionsOf(runner, targetOf(cfg));
+
+export async function collectionsOf(runner: Runner, q: QdrantTarget): Promise<string[]> {
+  const res = await qdrantApi(runner, q, "GET", "/collections");
   if (res.status !== 200) throw refused("GET /collections", res);
   const names = (JSON.parse(res.body)?.result?.collections ?? []).map(
     (c: { name?: unknown }) => String(c.name),
@@ -37,19 +40,25 @@ export async function qdrantCollections(runner: Runner, cfg: Config): Promise<st
 
 const SNAPSHOT_NAME = /^full-snapshot-([0-9-]+)\.snapshot$/;
 
+/** `takeSnapshot` of the config's qdrant. */
+export const snapshotQdrant = (
+  runner: Runner,
+  cfg: Config,
+  file: string,
+): Promise<{ collections: string[] }> => takeSnapshot(runner, targetOf(cfg), file);
+
 /**
  * A full snapshot of every collection, taken through the API, moved into `file` (root:root 600)
  * and checked against the sha256 qdrant reports. A failure after qdrant wrote the snapshot asks
  * qdrant to delete it, so nothing is left in its snapshots folder. The small checksum files qdrant
  * leaves beside the full snapshot and the per-collection ones are removed too.
  */
-export async function snapshotQdrant(
+export async function takeSnapshot(
   runner: Runner,
-  cfg: Config,
+  q: QdrantTarget,
   file: string,
 ): Promise<{ collections: string[] }> {
-  const q = targetOf(cfg);
-  const collections = await qdrantCollections(runner, cfg);
+  const collections = await collectionsOf(runner, q);
   const res = await qdrantApi(runner, q, "POST", "/snapshots?wait=true", LONG_TIMEOUT_MS);
   if (res.status !== 200) throw refused("POST /snapshots", res);
   const { name, checksum } = JSON.parse(res.body)?.result ?? {};
@@ -57,11 +66,7 @@ export async function snapshotQdrant(
   if (stamp === undefined) throw new Error(`qdrant gave an unexpected snapshot name ${name}`);
   try {
     if (q.foreign && !(await runner.exists(`${q.snapshots}/${name}`))) {
-      throw new Error(
-        `qdrant wrote ${name}, but it is not in ${q.snapshots}; set backup.qdrant.snapshotsPath to ` +
-          "the folder that qdrant keeps its snapshots in (snapshots_path in its config; a relative " +
-          "one starts at the unit's WorkingDirectory=)",
-      );
+      throw new Error(`qdrant wrote ${name}, but it is not in ${q.snapshots}; ${q.wrongSnapshots}`);
     }
     await runChecked(runner, "mv", [`${q.snapshots}/${name}`, file], {
       timeoutMs: LONG_TIMEOUT_MS,
@@ -110,6 +115,73 @@ const sameList = (a: string[], b: string[]) =>
 const listed = (have: string[], want: string[]) =>
   `lists ${have.join(", ") || "no collections"}, want ${want.join(", ") || "none"}`;
 
+/** Stops a transient unit and forgets it, so that its name is free again. */
+export async function stopTransient(runner: Runner, unit: string): Promise<void> {
+  await runner.run("systemctl", ["stop", unit]);
+  await runner.run("systemctl", ["reset-failed", unit]);
+}
+
+/** The shell lines for what a kill in the middle of `loadSnapshot` leaves. */
+const loadLeftovers = (copy: string) => [
+  // A pattern, so that a unit that is not there is no error.
+  `systemctl stop '${RESTORE_UNIT}*'; systemctl reset-failed '${RESTORE_UNIT}*'`,
+  `rm -f ${copy}`,
+];
+
+/**
+ * Loads the full snapshot `file` into the empty storage of `q`, whose own unit is stopped: a transient unit
+ * runs qdrant with `--storage-snapshot` until it lists exactly the collections in `want` (sorted). qdrant's
+ * user cannot read the backup folder, so it reads `copy`, a path in its snapshots folder.
+ */
+export async function loadSnapshot(
+  runner: Runner,
+  q: QdrantTarget,
+  file: string,
+  want: string[],
+  copy: string,
+  t: { timeoutMs: number; intervalMs: number },
+): Promise<void> {
+  await runChecked(runner, "cp", [file, copy], { timeoutMs: LONG_TIMEOUT_MS });
+  try {
+    const loader = await q.loader(runner);
+    await runChecked(runner, "chown", [loader.owner, copy]);
+    await runChecked(runner, "chmod", ["600", copy]);
+    await runChecked(runner, "systemd-run", [
+      `--unit=${RESTORE_UNIT}`,
+      ...loader.args,
+      "--storage-snapshot",
+      copy,
+    ]);
+    let have: string[] = [];
+    let failed = false;
+    const loaded = await waitReady(async () => {
+      if ((await qdrantReadyz(runner, q)).status !== 200) {
+        // It ended by itself: waiting longer brings nothing.
+        failed = await hasFailed(runner, RESTORE_UNIT);
+        return failed;
+      }
+      have = await collectionsOf(runner, q);
+      return sameList(have, want);
+    }, t);
+    if (failed) throw new Error(`the qdrant that loads the snapshot failed; see journalctl -u ${RESTORE_UNIT}`);
+    if (!loaded) {
+      throw new Error(
+        `qdrant did not load the snapshot within ${Math.round(t.timeoutMs / 1000)} s: it ` +
+          `${listed(have, want)}; see journalctl -u ${RESTORE_UNIT}`,
+      );
+    }
+  } finally {
+    await stopTransient(runner, RESTORE_UNIT);
+    await runner.remove(copy).catch(() => {});
+  }
+}
+
+/** Whether a unit ended with an error. */
+export async function hasFailed(runner: Runner, unit: string): Promise<boolean> {
+  const { stdout } = await runner.run("systemctl", ["show", unit, "--property=ActiveState"]);
+  return stdout.trim() === "ActiveState=failed";
+}
+
 /**
  * The qdrant part of `restore`: stop qdrant; rename the storage folder aside and start from an
  * empty one; load the full snapshot through a transient unit that runs qdrant with
@@ -132,11 +204,6 @@ export function restoreQdrantActions(
   const copy = `${q.snapshots}/n8nctl-restore-${ts}.snapshot`;
   const ready = async () => (await qdrantReadyz(runner, q)).status === 200;
   const want = [...collections].sort();
-
-  const stopTransient = async () => {
-    await runner.run("systemctl", ["stop", RESTORE_UNIT]);
-    await runner.run("systemctl", ["reset-failed", RESTORE_UNIT]);
-  };
 
   const keepStorage: Action = {
     name: `${label}: keep ${storage} as ${aside}, start from an empty one`,
@@ -173,40 +240,8 @@ export function restoreQdrantActions(
     keepStorage,
     {
       name: `${label}: load qdrant.snapshot`,
-      // A pattern, so that a unit that is not there is no error.
-      undoIfKilled: [
-        `systemctl stop '${RESTORE_UNIT}*'; systemctl reset-failed '${RESTORE_UNIT}*'`,
-        `rm -f ${copy}`,
-      ],
-      async run() {
-        await runChecked(runner, "cp", [file, copy], { timeoutMs: LONG_TIMEOUT_MS });
-        try {
-          const loader = await q.loader(runner);
-          await runChecked(runner, "chown", [loader.owner, copy]);
-          await runChecked(runner, "chmod", ["600", copy]);
-          await runChecked(runner, "systemd-run", [
-            `--unit=${RESTORE_UNIT}`,
-            ...loader.args,
-            "--storage-snapshot",
-            copy,
-          ]);
-          let have: string[] = [];
-          const loaded = await waitReady(async () => {
-            if (!(await ready())) return false;
-            have = await qdrantCollections(runner, cfg);
-            return sameList(have, want);
-          }, t);
-          if (!loaded) {
-            throw new Error(
-              `qdrant did not load the snapshot within ${Math.round(t.timeoutMs / 1000)} s: it ` +
-                `${listed(have, want)}; see journalctl -u ${RESTORE_UNIT}`,
-            );
-          }
-        } finally {
-          await stopTransient();
-          await runner.remove(copy).catch(() => {});
-        }
-      },
+      undoIfKilled: loadLeftovers(copy),
+      run: () => loadSnapshot(runner, q, file, want, copy, t),
     },
     {
       name: `${label}: start`,

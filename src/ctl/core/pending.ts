@@ -8,13 +8,13 @@ import { STATE_PATH } from "./state.ts";
  * that dies in between (crash, Ctrl-C, a failed later step) leaves the debt on
  * disk, and the next run's check sees it, although the file itself is current.
  *
- * Two are debts of another kind: `restore`, the end of a restore or rollback (see `unfinished.ts`),
- * and `adopt`, the end of an adoption (see `adoption.ts`).
+ * Three are debts of another kind: `restore`, the end of a restore or rollback (see `unfinished.ts`),
+ * and `adopt` and `adopt-qdrant`, the end of an adoption (see `adoption.ts`).
  */
-export type Owed = "n8n-restart" | "qdrant-restart" | "nginx-reload" | "restore" | "adopt";
+export type Owed = "n8n-restart" | "qdrant-restart" | "nginx-reload" | "restore" | "adopt" | "adopt-qdrant";
 
 const STATE_DIR = STATE_PATH.slice(0, STATE_PATH.lastIndexOf("/"));
-/** One marker file per debt (folder root 700, files root 600), empty but for `restore` and `adopt`. */
+/** One marker file per debt (folder root 700, files root 600), empty but for those three. */
 export const PENDING_DIR = `${STATE_DIR}/pending`;
 
 const marker = (what: Owed) => `${PENDING_DIR}/${what}`;

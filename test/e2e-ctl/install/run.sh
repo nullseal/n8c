@@ -289,9 +289,10 @@ x "$main" sh -c '! grep -hE "systemctl (restart|reload|enable)" "$(ls -t /var/lo
   fail "second install ran a restart, reload or enable"
 
 # --- k. discover on the installed host ----------------------------------------------------------
-# The template discover writes from what runs here is this host's config: install with it has
-# nothing to do. Docker Desktop's VM has swap, which a container sees in /proc/swaps but cannot
-# use (see swap below): then swapSize is set back to 0 for the dry run.
+# The template discover writes from what runs here is this host's config, but for the schedule and
+# keep, which it has commented out: with them uncommented install has nothing to do. Docker
+# Desktop's VM has swap, which a container sees in /proc/swaps but cannot use (see swap below):
+# then swapSize is set back to 0 for the dry run.
 phase "k. discover on the installed host: its own config, nothing open, nothing changed"
 before="$(snapshot "$main")"
 ctl "$main" k-print discover
@@ -320,12 +321,17 @@ has "discover as a user" "discover must run as root (use sudo)"
 [ "$(snapshot "$main")" = "$before" ] || fail "discover changed the host"
 x "$main" /usr/local/sbin/e2e-inspect secrets || fail "a secret is in discover's output"
 
-phase "k. install --dry-run with the discovered config has nothing to do"
+phase "k. install --dry-run with the discovered config: only the timer goes; uncommented, nothing"
 x "$main" cp /root/discovered.yaml /etc/n8nctl/config.yaml
 if [ -n "$(x "$main" awk 'NR > 1' /proc/swaps)" ]; then
   echo "NOTE the Docker VM has swap; swapSize set back to 0 for the dry run"
   x "$main" sed -i 's/^  swapSize: .*/  swapSize: 0/' /etc/n8nctl/config.yaml
 fi
+ctl "$main" k-dry-off install --dry-run
+expect_code "dry run without a schedule" 0
+has "dry run without a schedule" "would backup timer off: "
+has "dry run without a schedule" "dry run: 1 steps would run, 30 already done"
+x "$main" sed -i 's/^  # \(schedule\|keep\): /  \1: /' /etc/n8nctl/config.yaml
 ctl "$main" k-dry install --dry-run
 expect_code "dry run with the discovered config" 0
 has "dry run with the discovered config" "dry run: 0 steps would run, 32 already done"
@@ -562,6 +568,8 @@ done
 swap=0
 [ -z "$(x "$hand" awk 'NR > 1' /proc/swaps)" ] || swap=VM
 values="$(sed -e '/^ *#/d' -e '/^$/d' -e 's/ *#.*$//' -e "s/^  swapSize: .*/  swapSize: $swap/" <<<"$template")"
+# This qdrant is not n8c's, so its values are in backup.qdrant and the qdrant block is a comment. The
+# folders are qdrant's defaults in the unit's WorkingDirectory=.
 want="$(
   cat <<EOF
 n8n:
@@ -580,11 +588,6 @@ n8n:
 postgres:
   database: n8n_prod
   user: "FILL IN"
-qdrant:
-  version: 1.18.1
-  sha256: $(qdrant_sum "$arch")
-  httpPort: 6433
-  grpcPort: 6434
 nginx:
   certificate: /etc/ssl/certs/n8n-e2e.crt
   certificateKey: /etc/ssl/private/n8n-e2e.key
@@ -593,8 +596,11 @@ system:
   swapSize: $swap
 backup:
   directory: /var/backups/n8n
-  keep: 7
-  schedule: "*-*-* 02:30:00"
+  qdrant:
+    unit: vectors.service
+    httpPort: 6433
+    storagePath: /srv/vectors/storage
+    snapshotsPath: /srv/vectors/snapshots
 EOF
 )"
 [ "$values" = "$want" ] || {
@@ -602,6 +608,18 @@ EOF
   fail "the hand stack's template has other values"
 }
 echo "  ok   every value as the hand stack has it"
+prose="$(sed 's/^[ #]*#//' <<<"$template" | tr -s ' \n' ' ')"
+grep -qF "would refuse this qdrant as it is now: vectors.service cannot be restored: it sets Environment=" \
+  <<<"$prose" || fail "the template does not say that a restore refuses vectors.service"
+# The two edits that the comment names for a clean host give the qdrant block, with this qdrant's values.
+swapped="$(sed -e '/^# qdrant:$/,/^$/s/^# //' -e '/^  qdrant:$/,$d' <<<"$template" |
+  sed -n '/^qdrant:$/,/^$/p' | sed -e '/^ *#/d' -e '/^$/d')"
+[ "$swapped" = "qdrant:
+  version: 1.18.1
+  sha256: $(qdrant_sum "$arch")
+  httpPort: 6433
+  grpcPort: 6434" ] || fail "the commented qdrant block has other values: $swapped"
+echo "  ok   a unit that a restore refuses is named, and the qdrant block is there for a clean host"
 
 phase "k2. n8c ctl refuses the template until the FILL IN is filled in"
 ctl "$hand" k2-status status --config /root/discovered.yaml

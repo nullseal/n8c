@@ -2,6 +2,7 @@ import { packageVersion } from "../package-version.ts";
 import { runAdopt, runAdoptUndo } from "./commands/adopt.ts";
 import { runBackup } from "./commands/backup.ts";
 import { runDiscover } from "./commands/discover.ts";
+import { DEFAULT_OUTPUT, runExport } from "./commands/export.ts";
 import { runInstall } from "./commands/install.ts";
 import { runRestore } from "./commands/restore.ts";
 import { runRollback } from "./commands/rollback.ts";
@@ -44,19 +45,24 @@ Usage:
                                                     backup (default: the last upgrade's)
   n8c ctl discover [--output PATH]                  write a config template from the n8n stack
                                                     already on this host; changes nothing
+  n8c ctl export [--dry-run] [--output FOLDER]      write a backup of an n8n that somebody set up
+                                                    by hand on this host, for restore on a host
+                                                    that n8c ctl installed; changes nothing else
   n8c ctl adopt [--undo] [--dry-run] [-y] [--config PATH]
                                                     take over an n8n that a systemd unit runs
                                                     and its Postgres on this host, both set up
-                                                    by hand; --undo goes back to the old n8n
+                                                    by hand; with the qdrant block also a
+                                                    qdrant; --undo goes back to the old one
 
 Options:
   --config PATH   host config (default ${DEFAULT_CONFIG_PATH})
-  --output PATH   write the discover template to PATH, which must not exist (default: print
-                  it)
+  --output PATH   discover: write the config to PATH, which must not exist (default: print it);
+                  export: the folder in which it makes the backup's own folder (default
+                  ${DEFAULT_OUTPUT})
   --dry-run       show what the command would change, change nothing
   -y, --yes       do not ask before changing the host (install, restore, upgrade,
                   rollback, adopt)
-  --undo          put back the n8n that adopt took over
+  --undo          put back the n8n or the qdrant that adopt took over last
   --db-only       restore only the database; files and qdrant stay as they are
   --allow-major   let upgrade move to another major version of n8n
   --json          print the status report as JSON
@@ -74,6 +80,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   upgrade: ["dry-run", "yes", "allow-major"],
   rollback: ["dry-run", "yes"],
   discover: [],
+  export: ["dry-run"],
   adopt: ["dry-run", "yes", "undo"],
 };
 const BOOLEAN_FLAGS = ["json", "dry-run", "yes", "db-only", "allow-major", "undo"] as const;
@@ -375,8 +382,8 @@ async function run(
       return 2;
     }
   }
-  // discover writes a config; it reads none. Only discover writes a file of its own.
-  const wrong = command === "discover" ? "config" : "output";
+  // discover and export run on a host with no config yet, and write where they are told.
+  const wrong = command === "discover" || command === "export" ? "config" : "output";
   if (args[wrong] !== undefined) {
     out(`${command} does not take --${wrong}`);
     return 2;
@@ -410,6 +417,13 @@ async function run(
   if (command === "discover") {
     // Read-only, and run on a host with no config yet: no config, lock or run log.
     return await runDiscover(runner, { output: args.output, version: VERSION, now: now() }, out);
+  }
+  if (command === "export") {
+    // It changes nothing but the folder it writes: no lock and no run log on somebody else's host.
+    return await runExport(
+      { runner, log: new ConsoleLogger(out), now },
+      { dryRun: args["dry-run"], output: absolute(args.output ?? DEFAULT_OUTPUT), version: VERSION },
+    );
   }
   const configFile = args.config ?? DEFAULT_CONFIG_PATH;
   let cfg: Config;

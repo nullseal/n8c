@@ -37,6 +37,8 @@ export interface RefOptions {
 const EXECUTE_WORKFLOW = 'n8n-nodes-base.executeWorkflow';
 // Nodes whose parameters.workflowId names a workflow of the same n8n.
 const WORKFLOW_ID_NODES = new Set([EXECUTE_WORKFLOW, '@n8n/n8n-nodes-langchain.toolWorkflow', '@n8n/n8n-nodes-langchain.retrieverWorkflow']);
+// Nodes whose parameters.dataTableId names a data table of the same n8n.
+const DATA_TABLE_NODES = new Set(['n8n-nodes-base.dataTable', 'n8n-nodes-base.dataTableTool', 'n8n-nodes-base.evaluation', 'n8n-nodes-base.evaluationTrigger']);
 // The n8n API node talks to whichever n8n its credential points to, so an ID in
 // it may belong to another instance entirely: its IDs stay, with notices.
 const N8N_API_NODE = 'n8n-nodes-base.n8n';
@@ -76,6 +78,8 @@ interface Visitor {
   // cachedResultUrl. drop: a callerIds entry to leave out.
   id(value: string | number, at: Site): { value: string; dropCache: boolean; drop?: true };
   text(value: string, at: Site): string;
+  // The data table a node names by its ID, or by a token in its place.
+  table?(value: string, at: Site): { value: string; dropCache: boolean };
   // Every locator in an ID field loses its cached fields, whatever its value.
   dropsCaches: boolean;
 }
@@ -224,6 +228,53 @@ export function toTokens<T>(body: T, localIdOf: (n8nId: string) => string | unde
 }
 
 const TOKENABLE = /^[^\s{}]+$/;
+
+// ---- data tables ----
+//
+// A node names a data table in one field, so its token, {{n8c:dataTable:<localId>}}, is
+// read there and nowhere else, in passes of their own.
+
+// unknown-table: no ID here and none to come. ref: the token as written.
+export interface TableProblem { path: string; node?: string; ref: string; kind: 'malformed-token' | 'unknown-table'; }
+export interface TableRefs {
+  uses: string[];     // the localIds of the tables the tokens name
+  pending: string[];  // those with no ID yet that this plan makes
+  raw: { id: string; path: string; node?: string }[]; // IDs written as they are
+  problems: TableProblem[];
+}
+const EXACT_TABLE_TOKEN = /^\{\{n8c:dataTable:([^\s{}]+)\}\}$/;
+const tableWalk = <T>(body: T, table: NonNullable<Visitor['table']>): T =>
+  walkBody(body, newWalk({ dropsCaches: false, id: (raw) => ({ value: String(raw), dropCache: false }), text: (value) => value, table }), false);
+
+export function resolveTables<T>(body: T, opts: { idOf(localId: string): string | undefined; willExist(localId: string): boolean }): TableRefs & { body: T } {
+  const uses = new Set<string>();
+  const pending = new Set<string>();
+  const raw: TableRefs['raw'] = [];
+  const problems: TableProblem[] = [];
+  const out = tableWalk(body, (value, at) => {
+    const place = spot(at.path, at.node);
+    if (!TOKEN_START.test(value)) { raw.push({ id: value, ...place }); return { value, dropCache: false }; }
+    const localId = EXACT_TABLE_TOKEN.exec(value)?.[1];
+    if (localId === undefined) { problems.push({ ...place, ref: value, kind: 'malformed-token' }); return { value, dropCache: true }; }
+    uses.add(localId);
+    const id = opts.idOf(localId);
+    if (id === undefined) {
+      if (opts.willExist(localId)) pending.add(localId);
+      else problems.push({ ...place, ref: value, kind: 'unknown-table' });
+    }
+    return { value: id ?? value, dropCache: true };
+  });
+  return { body: out, uses: [...uses], pending: [...pending], raw, problems };
+}
+
+// The opposite direction: every ID localIdOf knows becomes a token, without what the
+// editor cached next to it.
+export function tablesToTokens<T>(body: T, localIdOf: (n8nId: string) => string | undefined): T {
+  return tableWalk(body, (value) => {
+    const localId = localIdOf(value);
+    return localId !== undefined && TOKENABLE.test(localId) ? { value: `{{n8c:dataTable:${localId}}}`, dropCache: true } : { value, dropCache: false };
+  });
+}
 // Every whole word long enough to be a raw ID in text. n8n IDs are letters and
 // digits, so a whole word is exactly a run of them.
 const ANY_TEXT_ID = `${WORD_EDGE_BEFORE}[\\p{L}\\p{N}]{${MIN_TEXT_ID},}`;
@@ -384,6 +435,7 @@ function walkParams(type: unknown, params: Record<string, unknown>, at: Site, w:
   // name a workflow by ID.
   const special: Record<string, Handler> = {};
   if (WORKFLOW_ID_NODES.has(type as string) && !OTHER_SOURCES.has(params.source)) special.workflowId = (x, p) => idField(x, p, w);
+  if (DATA_TABLE_NODES.has(type as string)) special.dataTableId = (x, p) => tableField(x, p, w);
   // n8n checks no inline agent when publishing.
   if (AGENT_NODES.has(type as string)) special.inlineAgent = (x, p) => inlineAgent(x, { ...p, blocks: false }, w);
   return walkRecord(params, at, w, special);
@@ -474,6 +526,19 @@ function idField(x: unknown, at: Site, w: Walk): unknown {
     }
     return [[k, walk(y, childPath(at.path, k), at.node, w)]];
   }));
+}
+
+// The locator of a data table: { mode: 'list' | 'id' | 'name', value, cached… }. A name
+// and an expression are ordinary text. Workflow references leave the field alone.
+function tableField(x: unknown, at: Site, w: Walk): unknown {
+  if (!isRecord(x) || x.mode === 'name' || typeof x.value !== 'string') return walk(x, at.path, at.node, w);
+  // "=ID", an expression whose value is that ID, holds a token as "={{n8c:dataTable:…}}".
+  const constant = x.value.startsWith('={{n8c:') ? x.value.slice(1) : constantId(x.value);
+  if (constant === undefined && !isIdValue(x.value)) return walk(x, at.path, at.node, w);
+  if (!w.v.table) return structuredClone(x);
+  const r = w.v.table(constant ?? x.value, { ...at, path: childPath(at.path, 'value') });
+  const { cachedResultName: _name, cachedResultUrl: _url, ...bare } = x;
+  return { ...(r.dropCache ? bare : structuredClone(x)), value: `${constant === undefined ? '' : '='}${r.value}` };
 }
 
 // An ID field's value mapped, or undefined when it names no fixed workflow.

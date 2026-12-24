@@ -8,14 +8,15 @@
 //  - <prefix>definitions      — per-env localId→n8nId mappings.
 //  - <prefix>prompt_contents  — runtime-facing live prompt content {key, content|blocks}
 //                               (what the n8n `load_prompts` node reads).
-export const COLLECTION_KEYS = ['workflows', 'prompts', 'credentials', 'definitions', 'manifests', 'promptContents'] as const;
+//  - <prefix>data_tables     — definitions (name, columns) of n8n data tables, never rows.
+export const COLLECTION_KEYS = ['workflows', 'prompts', 'credentials', 'definitions', 'manifests', 'promptContents', 'dataTables'] as const;
 export type CollectionKey = (typeof COLLECTION_KEYS)[number];
 export type Collections = Record<CollectionKey, string>;
 
-const KINDS = new Set(['workflows', 'prompts', 'credentials', 'promptContents']);
+const KINDS = new Set(['workflows', 'prompts', 'credentials', 'promptContents', 'dataTables']);
 const SUFFIX: Collections = {
   workflows: 'workflows', prompts: 'prompts', credentials: 'credentials',
-  definitions: 'definitions', manifests: 'manifests', promptContents: 'prompt_contents',
+  definitions: 'definitions', manifests: 'manifests', promptContents: 'prompt_contents', dataTables: 'data_tables',
 };
 
 // Resolve ALL collection names from config: prefix + suffix, unless a per-name

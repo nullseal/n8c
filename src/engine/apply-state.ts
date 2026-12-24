@@ -7,9 +7,11 @@ import { overlayPath } from '../overlay.ts';
 import { buildSources } from './build.ts';
 import { entityByKind } from '../entities/index.ts';
 import { pushCredential } from '../entities/credential.ts';
-import { buildDocs, readTree, refOptionsFor, hostLines } from './apply.ts';
+import { buildDocs, readTree, refOptionsFor, hostLines, type Tree } from './apply.ts';
 import { ApplyRun, NOUN, type ApplyOptions } from './apply-run.ts';
-import { createShells, deleteWorkflows, gone, readWorkflows, sendWorkflows, stillNamedBy, type Item } from './apply-workflows.ts';
+import { tagsOf } from '../entities/workflow-tags.ts';
+import { createShells, deleteWorkflows, recordTags, gone, readWorkflows, sendWorkflows, stillNamedBy, type Item } from './apply-workflows.ts';
+import { forbiddenInTables, recordTables, sendTable } from './data-tables.ts';
 import { activeKinds, forbiddenInCredentials, pendingRows, resolvePromptDocs, type State, type Resource } from './state.ts';
 
 export type { ApplyOptions } from './apply-run.ts';
@@ -24,7 +26,7 @@ export type { ApplyOptions } from './apply-run.ts';
 // same plan again: rows that are done (`appliedAt`) are skipped, and a create whose
 // answer was lost (`startedAt`) is looked up on n8n instead of sent again.
 //
-// The order: credentials, the prompts that need no new ID, a shell for every new
+// The order: credentials, data tables, the prompts that need no new ID, a shell for every new
 // workflow, the other prompts, then the workflows (see apply-workflows.ts), and the
 // deletes last, when nothing names them any more.
 //
@@ -45,7 +47,7 @@ export async function applyFromState(store: Store, root: string, ctx: EntityCont
   if (!ctx.n8n) {
     const serverRows = rows.filter((r) => entityByKind[r.kind].hasServer);
     if (serverRows.length) {
-      const names = [...new Set(serverRows.map((r) => r.kind))].join(' and ');
+      const names = [...new Set(serverRows.map((r) => `${NOUN[r.kind]}s`))].join(' and ');
       throw new Error(`apply needs an n8n connection (set N8N_BASE + N8N_API_KEY): ${serverRows.length} change(s) to ${names} must be deployed to n8n. Nothing was applied.`);
     }
   }
@@ -55,7 +57,13 @@ export async function applyFromState(store: Store, root: string, ctx: EntityCont
   // A release that an earlier run was writing when it stopped.
   if (state.release?.versionId) await writeRelease(run, kinds);
   if (work) await carryOut(run, work);
-  if (state.release) await writeRelease(run, kinds);
+  if (state.release) {
+    // A run that goes on after the last row of a stopped one read no files yet.
+    const tree = work?.tree ?? await readTree(root, run.ctx, {}, ['workflows', 'dataTables']);
+    await recordTags(run, new Map(tree.entries.workflows.map((e) => [e.localId, tagsOf(e.body)])));
+    await recordTables(run, tree, await buildDocs(entityByKind.dataTables, root, run.ctx, {}, tree));
+    await writeRelease(run, kinds);
+  }
   return state;
 }
 
@@ -65,6 +73,7 @@ interface Work {
   items: Map<string, Item>;
   listed: Map<string, any>;         // n8n's workflows by ID
   waiting: Map<string, string[]>;   // "kind localId" of a prompt → the new workflows it names
+  tree: Tree;
 }
 
 // What the rows send, with every reason not to start. Reads only.
@@ -92,9 +101,11 @@ async function readWork(run: ApplyRun, root: string, rows: Resource[]): Promise<
   const listed = new Map<string, any>();
   if (docs.workflows) for (const w of await run.n8n.listWorkflows()) listed.set(String(w.id), w);
   const items = docs.workflows ? await readWorkflows(run, of('workflows', 'create', 'update'), docs.workflows, listed, problems) : new Map<string, Item>();
+  const newTables = new Set(of('dataTables', 'create', 'update').map((r) => r.localId));
   const newCredentials = new Set(of('credentials', 'create').map((r) => r.localId));
   for (const i of items.values()) {
     needs(`workflow "${i.row.localId}"`, i.prepared.pending);
+    for (const t of i.prepared.newTables) if (!newTables.has(t)) problems.push(`workflow "${i.row.localId}" uses data table "${t}", which has no n8n ID in this environment, and this plan does not create it`);
     for (const c of i.credentials) if (!run.mapping.credentials[c] && !newCredentials.has(c)) problems.push(`workflow "${i.row.localId}" uses credential "${c}", which has no n8n ID in this environment, and this plan does not create it`);
   }
   for (const kind of ['prompts', 'promptContents']) {
@@ -105,13 +116,13 @@ async function readWork(run: ApplyRun, root: string, rows: Resource[]): Promise<
     for (const [localId, pending] of r.pending) { needs(`${NOUN[kind]} "${localId}"`, pending); waiting.set(`${kind} ${localId}`, pending); }
   }
   const { forbid } = await refOptionsFor(ctx);
-  problems.push(...hostLines(ctx, forbid), ...forbiddenInCredentials(ctx, tree, forbid));
+  problems.push(...hostLines(ctx, forbid), ...forbiddenInCredentials(ctx, tree, forbid), ...forbiddenInTables(ctx, tree, forbid));
   const all = [...new Set(problems)];
   if (all.length) throw new Error(`this plan cannot be applied (${all.length}), and nothing was changed — correct it and run \`n8c plan\` again:\n` + all.map((p) => `  • ${p}`).join('\n'));
-  return { of, docs, items, listed, waiting };
+  return { of, docs, items, listed, waiting, tree };
 }
 
-async function carryOut(run: ApplyRun, { of, docs, items, listed, waiting }: Work): Promise<void> {
+async function carryOut(run: ApplyRun, { of, docs, items, listed, waiting, tree }: Work): Promise<void> {
   const docOf = (r: Resource): Doc => {
     const d = docs[r.kind].get(r.localId);
     if (!d) throw new Error('desired doc missing (files changed?)');
@@ -119,6 +130,10 @@ async function carryOut(run: ApplyRun, { of, docs, items, listed, waiting }: Wor
   };
   for (const r of of('credentials', 'create', 'update')) {
     await run.attempt(r, async () => { await sendCredential(run, r, docOf(r)); await run.done(r, docOf(r)); });
+  }
+  // Updates first: a rename may free the name that a new table takes.
+  for (const r of [...of('dataTables', 'update'), ...of('dataTables', 'create')]) {
+    await run.attempt(r, async () => { await sendTable(run, r, docOf(r), tree); await run.done(r, docOf(r)); });
   }
   const prompts = ['prompts', 'promptContents'].flatMap((kind) => of(kind, 'create', 'update', 'delete'));
   const waits = (r: Resource) => waiting.has(`${r.kind} ${r.localId}`);

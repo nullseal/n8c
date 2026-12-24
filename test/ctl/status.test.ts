@@ -5,6 +5,7 @@ import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
 import { UNFINISHED_PATH } from "../../src/ctl/core/unfinished.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
 import {
+  byHandConfig,
   addHandQdrant,
   exampleConfig,
   handQdrantConfig,
@@ -117,6 +118,20 @@ test("not root: an unreadable backup folder fails only newest backup; 24 checks"
     { name: "newest backup", ok: false, detail: "cannot check: permission denied" },
   ]);
   assertEquals(doc.checks.at(-1), { name: "backup timer", ok: true, detail: "enabled" });
+});
+
+test("without backup.schedule a host without a backup passes, right after install and later", async () => {
+  const r = healthyRunner();
+  r.files.delete("/var/backups/n8n/20261213T023000Z_2.49.9/manifest.json");
+  r.dirs.set("/var/backups/n8n", { mode: 0o700 });
+  for (const afterInstall of [true, false]) {
+    const lines: string[] = [];
+    const opts = { json: false, now: NOW, afterInstall };
+    assertEquals(await runStatus(r, byHandConfig(), opts, (l) => lines.push(l)), 0, lines.join("\n"));
+    assert(lines.includes("OK   newest backup              no backups; backup.schedule is not set"));
+    assert(!lines.some((l) => l.includes("timer")), lines.join("\n"));
+    assertEquals(lines.at(-1), "all checks passed");
+  }
 });
 
 test("right after install, no backup yet is a warning, not a failure", async () => {
@@ -386,14 +401,23 @@ test("without qdrant: no qdrant check and no check of its ports, whatever runs t
   assert(!r.fetchLog.some((f) => f.url.includes(":6333")));
 });
 
-test("backup.qdrant: status says whether its unit is active and qdrant ready, and no more", async () => {
+/** A healthy host with the operator's qdrant; df says on which mount its storage is. */
+function handHost(): FakeRunner {
+  const r = healthyRunner().on("df -Pk /opt/vector-db/storage", {
+    stdout: "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 9 1 8 9% /\n",
+  });
+  addHandQdrant(r);
+  return r;
+}
+
+test("backup.qdrant: status says whether its unit is active, qdrant ready and restorable", async () => {
   const about = async (r: FakeRunner) =>
     (await collectStatus(r, handQdrantConfig(), NOW)).filter((c) => /qdrant|vector|633/.test(c.name));
-  const r = healthyRunner();
-  addHandQdrant(r);
+  const r = handHost();
   assertEquals(await about(r), [
     { name: "service vector-db.service", ok: true, detail: "active" },
     { name: "qdrant readiness", ok: true, detail: "ready" },
+    { name: "qdrant restore", ok: true, detail: "the unit and folders allow it" },
   ]);
   assert(!r.calls.some((c) => c.line === "qdrant --version"));
   r.on(/^systemctl show vector-db\.service /, { stdout: handUnit({ ActiveState: "failed" }) });
@@ -402,7 +426,49 @@ test("backup.qdrant: status says whether its unit is active and qdrant ready, an
   assertEquals(await about(r), [
     { name: "service vector-db.service", ok: false, detail: "not active" },
     { name: "qdrant readiness", ok: false, detail: "no answer" },
+    { name: "qdrant restore", ok: true, detail: "the unit and folders allow it" },
   ]);
   r.on(/^systemctl show vector-db\.service /, { stdout: "LoadState=not-found\n" });
   assertEquals((await about(r))[0].detail, "not installed");
+});
+
+test("backup.qdrant: a unit that restore would refuse is a warning of status, not a failure", async () => {
+  const run = async (r: FakeRunner, json = false) => {
+    const lines: string[] = [];
+    const code = await runStatus(r, handQdrantConfig(), { json, now: NOW }, (l) => lines.push(l));
+    return { code, lines };
+  };
+  const healthy = await run(handHost());
+  const r = handHost();
+  r.on(/^systemctl show vector-db\.service /, { stdout: handUnit({ DynamicUser: "yes" }) });
+  r.dirs.delete("/opt/vector-db/snapshots");
+  const why = "vector-db.service cannot be restored: it has DynamicUser=, so its data belongs to a " +
+    "user that only it has; /opt/vector-db/snapshots (backup.qdrant.snapshotsPath) is not a folder";
+  const res = await run(r);
+  assertEquals([healthy.code, res.code], [0, 0], res.lines.join("\n"));
+  assert(res.lines.includes(`WARN ${"qdrant restore".padEnd(26)} ${why}`), res.lines.join("\n"));
+  assertEquals(res.lines.filter((l) => l.startsWith("FAIL")), healthy.lines.filter((l) => l.startsWith("FAIL")));
+  assert(res.lines.at(-1)!.includes("1 warning"), res.lines.at(-1));
+  const json = JSON.parse((await run(r, true)).lines[0]);
+  assertEquals(json.ok, true);
+  assertEquals(json.checks.find((c: { name: string }) => c.name === "qdrant restore"), {
+    name: "qdrant restore",
+    ok: false,
+    detail: why,
+    warning: true,
+  });
+});
+
+test("backup.qdrant: status without the rights to look says so, and keeps the other lines", async () => {
+  const r = handHost();
+  const stat = r.stat.bind(r);
+  r.stat = (p) =>
+    p.startsWith("/opt/vector-db/") ? Promise.reject(new PermissionDeniedError("denied")) : stat(p);
+  const about = (await collectStatus(r, handQdrantConfig(), NOW)).filter((c) => /qdrant|vector/.test(c.name));
+  assertEquals(about.map((c) => c.name), [
+    "service vector-db.service",
+    "qdrant readiness",
+    "qdrant restore",
+  ]);
+  assertEquals(about[2], { name: "qdrant restore", ok: false, detail: "cannot check: denied", warning: true });
 });

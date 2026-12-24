@@ -66,8 +66,13 @@ system:
 
 backup:
   directory: /var/backups/n8n
-  keep: 7
-  schedule: "*-*-* 02:30:00" # systemd OnCalendar value
+  # Optional. Without the two keys below n8c takes backups only when asked and keeps all of them.
+  # schedule is a systemd OnCalendar value, here every night at 02:30: install sets up a timer that
+  # runs `n8c ctl backup` then. Uncomment to have it.
+  # schedule: "*-*-* 02:30:00"
+  # keep is how many complete backups stay: each new backup deletes the older ones. Uncomment to
+  # have that.
+  # keep: 7
   # Optional, and only without the qdrant block above: a qdrant that you installed on this server
   # yourself, as a systemd unit. backup puts its data into the backups, restore and rollback put it
   # back; nothing else of n8c ctl changes it. An API key goes into /etc/n8nctl/secrets.yaml as

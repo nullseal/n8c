@@ -24,7 +24,7 @@ async function group(name: string, checks: () => Promise<CheckItem[]>): Promise<
  * Every check of the host, in report order. Read-only. Without the `nginx` block there are
  * no nginx checks and no checks of ports 80 and 443: an nginx on another host is in front.
  * Without the `qdrant` block there are no qdrant checks and no checks of its ports;
- * `backup.qdrant` adds whether that qdrant runs and is ready.
+ * `backup.qdrant` adds whether that qdrant runs, is ready and can be restored.
  */
 export async function collectStatus(runner: Runner, cfg: Config, now: Date): Promise<CheckItem[]> {
   const ports: PortSpec[] = [
@@ -98,7 +98,8 @@ export async function runStatus(
   out: (line: string) => void,
 ): Promise<number> {
   const checks = await collectStatus(runner, cfg, opts.now);
-  const warn = (c: CheckItem) => !c.ok && opts.afterInstall === true && noBackupYet(c);
+  const early = (c: CheckItem) => opts.afterInstall === true && noBackupYet(c);
+  const warn = (c: CheckItem) => !c.ok && (c.warning === true || early(c));
   const failed = checks.filter((c) => !c.ok && !warn(c)).length;
   const notes = configWarnings(cfg);
   const warnings = checks.filter(warn).length + notes.length;
@@ -106,8 +107,8 @@ export async function runStatus(
     out(JSON.stringify({ ok: failed === 0, checks, warnings: notes }, null, 2));
   } else {
     for (const c of checks) {
-      if (warn(c)) out(`WARN ${c.name.padEnd(26)} no backups yet; the backup timer has not run`);
-      else out(`${c.ok ? "OK  " : "FAIL"} ${c.name.padEnd(26)} ${c.detail}`);
+      const detail = !c.ok && early(c) ? "no backups yet; the backup timer has not run" : c.detail;
+      out(`${warn(c) ? "WARN" : c.ok ? "OK  " : "FAIL"} ${c.name.padEnd(26)} ${detail}`);
     }
     for (const n of notes) out(`WARN ${"n8n listen address".padEnd(26)} ${n}`);
     const note = warnings > 0 ? `, ${warnings} warning${warnings > 1 ? "s" : ""}` : "";

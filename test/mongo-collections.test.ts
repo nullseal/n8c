@@ -6,9 +6,9 @@ test('resolveCollections: defaults use the n8c_ prefix for every collection', ()
   const c = resolveCollections();
   assert.deepEqual(c, {
     workflows: 'n8c_workflows', prompts: 'n8c_prompts', credentials: 'n8c_credentials',
-    definitions: 'n8c_definitions', manifests: 'n8c_manifests', promptContents: 'n8c_prompt_contents',
+    definitions: 'n8c_definitions', manifests: 'n8c_manifests', promptContents: 'n8c_prompt_contents', dataTables: 'n8c_data_tables',
   });
-  assert.equal(COLLECTION_KEYS.length, 6);
+  assert.equal(COLLECTION_KEYS.length, 7);
 });
 
 test('resolveCollections: a custom prefix renames ALL collections', () => {

@@ -31,7 +31,8 @@ export const SUPPORTED = ["22.04", "24.04"];
 
 /**
  * Every install step in spec order: system (swap, Node.js), postgres, n8n, qdrant (only with
- * the `qdrant` block), nginx (only with the `nginx` block), backup timer.
+ * the `qdrant` block), nginx (only with the `nginx` block), backups (the timer only with
+ * `backup.schedule`).
  */
 export function installSteps(ctx: InstallContext): Step[] {
   return [

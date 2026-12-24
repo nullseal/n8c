@@ -368,22 +368,38 @@ value n8n "port: 5678"
 value postgres "database: n8n"
 value postgres "user: n8n_user"
 echo "  ok   discover found n8n $N8N_VERSION on port 5678, database n8n, user n8n_user"
+# The qdrant is not n8c's: its data is offered for the backups, and the qdrant block is a comment. Its
+# config names no folders, so they are ./storage and ./snapshots below the unit's WorkingDirectory=.
+grep -q '^qdrant:' <<<"$template" && fail "discover wrote a qdrant block for a qdrant that is not n8c's"
+grep -qx '# qdrant:' <<<"$template" || fail "the qdrant block is not there as a comment"
+[ "$(block backup | sed -n '/^  qdrant:$/,$p' | grep -v '^ *#')" = "  qdrant:
+    unit: vector-db.service
+    httpPort: 6333
+    storagePath: /srv/vector-db/storage
+    snapshotsPath: /srv/vector-db/snapshots" ] || fail "discover: another backup.qdrant than the host has"
+tr -s '# \n' ' ' <<<"$template" | grep -qE 'would (stop|refuse)|could not check' &&
+  fail "discover doubts a qdrant that backup and restore take"
+echo "  ok   discover offers vector-db.service as backup.qdrant, with the folders it uses"
 grep -qE "^# - n8n $N8N_VERSION runs as the systemd unit n8n\\.service \\(pid [0-9]+\\)\\.\$" \
   <<<"$template" || fail "the template does not name n8n's unit"
 
 data_check
 
 # --- 7. the config, completed ---------------------------------------------------------------------
-phase "7. the config without the qdrant and nginx blocks; the secret setting into secrets.yaml"
-# Without their blocks n8c leaves the qdrant and the nginx of this host alone.
+phase "7. the config without the nginx block and backup.qdrant; the secret setting into secrets.yaml"
+# Without them n8c leaves the qdrant and the nginx of this host alone. backup.qdrant has a phase of its
+# own (12c), with the block that discover wrote.
+# discover leaves schedule and keep commented out; the phases below need the timer and pruning.
 sh_in "install -d -m 700 /etc/n8nctl
-  awk '/^(qdrant|nginx):/ { skip = 1; next } /^[^ #]/ { skip = 0 } !skip' /root/discovered.yaml \
-    >/etc/n8nctl/config.yaml
+  awk '/^(nginx|  qdrant):/ { skip = 1; next } /^[^ #]/ { skip = 0 } !skip' /root/discovered.yaml |
+    sed 's/^  # \(schedule\|keep\): /  \1: /' >/etc/n8nctl/config.yaml
   printf \"n8nEnv:\\n  N8N_RUNNERS_AUTH_TOKEN: '%s'\\n\" \"\$(sed -n 's/^token=//p' /root/e2e/markers)\" \
     >/etc/n8nctl/secrets.yaml
   chmod 600 /etc/n8nctl/config.yaml /etc/n8nctl/secrets.yaml"
-x "$c" grep -qE '^(qdrant|nginx):|FILL IN"$' /etc/n8nctl/config.yaml &&
+x "$c" grep -qE '^( *qdrant|nginx):|^[^#]*FILL IN"$' /etc/n8nctl/config.yaml &&
   fail "the completed config still has a qdrant or nginx block, or a FILL IN"
+[ "$(x "$c" grep -cE '^  (schedule|keep): ' /etc/n8nctl/config.yaml)" = 2 ] ||
+  fail "the completed config lacks the schedule or keep"
 
 # --- helpers for adopt ----------------------------------------------------------------------------
 old_unit="$(x "$c" sha256sum /etc/systemd/system/n8n.service)"
@@ -536,8 +552,11 @@ variant version "s/version: $N8N_VERSION/version: 2.49.8/"
 refused other-version "n8n $N8N_VERSION runs here, and n8n.version in the config is 2.49.8" --config /root/e2e/version.yaml
 variant user 's/user: n8n_user/user: someone_else/'
 refused other-user "n8n's database user is n8n_user, and postgres.user in the config is someone_else" --config /root/e2e/user.yaml
-sh_in "awk '/^nginx:/ { skip = 1; next } /^[^ #]/ { skip = 0 } !skip' /root/discovered.yaml >/root/e2e/qdrant.yaml"
-refused qdrant-block "port 6333 (qdrant) is in use, but n8c did not install qdrant" --config /root/e2e/qdrant.yaml
+# The two edits that the comment names. With the block adopt takes a qdrant over
+# (test/e2e-ctl/adopt-qdrant), but only on the port it has.
+sh_in "awk '/^nginx:/ { skip = 1; next } /^[^ #]/ { skip = 0 } !skip' /root/discovered.yaml |
+  sed -e '/^# qdrant:\$/,/^\$/s/^# //' -e '/^  qdrant:\$/,\$d' -e 's/httpPort: 6333/httpPort: 6335/' >/root/e2e/qdrant.yaml"
+refused qdrant-block "qdrant listens on port 6333, 6334, and qdrant.httpPort in the config is 6335" --config /root/e2e/qdrant.yaml
 variant path 's#^  env:$#  env:\n    N8N_BINARY_DATA_STORAGE_PATH: /home/n8n/.n8n/storage#'
 refused path-setting "N8N_BINARY_DATA_STORAGE_PATH in n8n.env of the config or n8nEnv of /etc/n8nctl/secrets.yaml points into n8n's old folder" \
   --config /root/e2e/path.yaml
@@ -705,12 +724,10 @@ no_leftovers "adopt --undo on a full disk"
 
 # --- 12c. backup.qdrant ------------------------------------------------------------------------------
 phase "12c. backup.qdrant: vector-db.service into a backup, and its data back from it"
-# Its config names no folders, so they are ./storage and ./snapshots below the unit's WorkingDirectory=.
-hand_qdrant() {
-  variant "$1" "s#^backup:\$#backup:\n  qdrant:\n    unit: vector-db.service\n    httpPort: 6333\n    storagePath: /srv/vector-db/storage\n    snapshotsPath: $2#"
-}
-hand_qdrant hand-qdrant /srv/vector-db/snapshots
-hand_qdrant hand-qdrant-wrong /srv/vector-db
+# The block that discover wrote (phase 6), put at the end of the adopted host's config.
+sh_in "{ cat /etc/n8nctl/config.yaml; sed -n '/^  qdrant:\$/,\$p' /root/discovered.yaml; } >/root/e2e/hand-qdrant.yaml
+  sed 's#^    snapshotsPath: .*#    snapshotsPath: /srv/vector-db#' /root/e2e/hand-qdrant.yaml \
+    >/root/e2e/hand-qdrant-wrong.yaml"
 points() {
   q 'curl -sSf --max-time 20 -H "content-type: application/json" -d "{\"exact\":true}" \
     http://127.0.0.1:6333/collections/hand/points/count | sed -n "s/.*\"count\":\([0-9]*\).*/\1/p"'
@@ -731,6 +748,7 @@ q '! ls /srv/vector-db/snapshots | grep -q "^full-snapshot.*snapshot\$"' ||
 sleep 1
 ctl hand-qdrant-backup backup --config /root/e2e/hand-qdrant.yaml
 expect_code "backup with backup.qdrant" 0
+lacks "backup with backup.qdrant" "restore would refuse"
 b="$(newest_backup)"
 q "test -s /var/backups/n8n/$b/qdrant.snapshot &&
   grep -qF '\"qdrantVersion\": \"1.18.1\"' /var/backups/n8n/$b/manifest.json" ||
@@ -743,6 +761,14 @@ q 'curl -sSf --max-time 20 -o /dev/null -H "content-type: application/json" -X P
   -d "{\"points\":[{\"id\":2,\"vector\":[1,1,1,1],\"payload\":{\"k\":\"later\"}}]}"' ||
   fail "adding a second point"
 [ "$(points)" = 2 ] || fail "the hand qdrant does not hold two points"
+# A unit that restore would refuse: the backup says so. A drop-in, so the unit file stays as it is.
+sh_in "mkdir /etc/systemd/system/vector-db.service.d
+  printf '[Service]\nEnvironment=E2E=1\n' >/etc/systemd/system/vector-db.service.d/e2e.conf; systemctl daemon-reload"
+ctl hand-qdrant-warn backup --config /root/e2e/hand-qdrant.yaml --dry-run
+expect_code "backup of a unit that cannot be restored" 0
+has "backup of a unit that cannot be restored" \
+  "WARN the backup can be taken, but restore would refuse this qdrant: vector-db.service cannot be restored: it sets Environment="
+sh_in 'rm -r /etc/systemd/system/vector-db.service.d; systemctl daemon-reload'
 owner="$(q 'stat -c "%U:%G %a" /srv/vector-db/storage')"
 ctl hand-qdrant-dry restore "$b" --config /root/e2e/hand-qdrant.yaml --dry-run
 expect_code "restore --dry-run with backup.qdrant" 0
@@ -752,6 +778,7 @@ grep -E '^(run|ERROR|restore|kept|FAIL|OK .*(vector-db|qdrant)|all checks)' <<<"
 expect_code "restore with backup.qdrant" 0
 has "restore with backup.qdrant" "run   qdrant (vector-db.service): load qdrant.snapshot"
 grep -qE '^OK +service vector-db.service +active$' <<<"$out" || fail "status does not show vector-db.service"
+grep -qE '^OK +qdrant restore ' <<<"$out" || fail "status does not say that vector-db can be restored"
 [ "$(points)" = 1 ] || fail "the restored collection does not hold one point"
 [ "$(hand_files)" = "$hand_before" ] || fail "the restore changed qdrant's unit file, binary or config"
 [ "$(q 'stat -c "%U:%G %a" /srv/vector-db/storage')" = "$owner" ] || fail "the new storage has another owner or mode"

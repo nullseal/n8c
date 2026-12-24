@@ -378,7 +378,7 @@ export class AdoptHost extends FakeRunner {
     if (u) u.active = false;
   }
 
-  private change(line: string): Promise<never> | null {
+  protected change(line: string): Promise<never> | null {
     if (this.changes.length >= this.dieAt) return Promise.reject(new Killed("killed"));
     this.changes.push(line);
     if (this.failing?.test(line) && this.failTimes-- > 0) return Promise.reject(new Error("the disk is broken"));
@@ -468,7 +468,7 @@ export class AdoptHost extends FakeRunner {
     return !reads && this.changes.length === this.lateAt ? { ...res, code: 1, timedOut: true } : res;
   }
 
-  private listeners(): string {
+  protected listeners(): string {
     const out = ['LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=400,fd=3))',
       'LISTEN 0 244 127.0.0.1:5432 0.0.0.0:* users:(("postgres",pid=500,fd=6))'];
     const who = this.running();
@@ -476,7 +476,7 @@ export class AdoptHost extends FakeRunner {
     return `${out.join("\n")}\n${this.otherListeners}`;
   }
 
-  private play(cmd: string, args: string[], line: string, opts: RunOptions): Partial<RunResult> {
+  protected play(cmd: string, args: string[], line: string, opts: RunOptions): Partial<RunResult> {
     const last = args.at(-1)!;
     switch (cmd) {
       case "id":

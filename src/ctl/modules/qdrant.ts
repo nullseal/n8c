@@ -33,7 +33,8 @@ import { webUiChecks, webUiSteps } from "./qdrant-web-ui.ts";
 import { serviceCheck, serviceState, versionCheck } from "./system.ts";
 import { NotFoundError } from "../core/errors.ts";
 
-const UNIT = "qdrant.service";
+export const QDRANT_UNIT = "qdrant.service";
+const UNIT = QDRANT_UNIT;
 const RELEASES = "https://github.com/qdrant/qdrant/releases/download";
 
 /**
@@ -71,7 +72,7 @@ export const QDRANT_SHA256: Record<string, Record<string, string>> = {
 /** The qdrant version n8c's example config installs, and the one `discover` proposes. */
 export const QDRANT_DEFAULT_VERSION = "1.18.1";
 
-const KEY_FILE: FileOptions = { mode: 0o640, owner: "root:qdrant" };
+export const KEY_FILE: FileOptions = { mode: 0o640, owner: "root:qdrant" };
 const ENV_FILE: FileOptions = { mode: 0o600, owner: "root:root" };
 const CONFIG_FILE: FileOptions = { mode: 0o640, owner: "root:qdrant" };
 // The two folders in QDRANT_HOME stand where the qdrant user can put a link: followed, it would

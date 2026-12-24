@@ -12,7 +12,7 @@ import type { InstallContext } from "../core/context.ts";
 import { DB_PASSWORD_KEY, N8N_ENV_PATH } from "../core/db-password.ts";
 import { usedKb } from "../core/disk.ts";
 import { lastLines } from "../core/exec.ts";
-import { looksSecret } from "../core/extra-env.ts";
+import { looksSecret, nameProblem, withoutAdvice } from "../core/extra-env.ts";
 import { parseDotenv, parseEnviron, parsePs, parseSsProcesses, type Proc } from "../core/host-probe.ts";
 import type { FileOptions, Runner } from "../core/runner.ts";
 import { OPERATOR_SECRETS_PATH, readOperatorSecrets } from "../core/secrets.ts";
@@ -33,7 +33,7 @@ import {
 } from "../modules/n8n.ts";
 import { type PostgresFacts, postgresFacts, sqlIdent } from "../modules/postgres.ts";
 import { installedNode, parseProperties, SWAP_FILE, swapListed } from "../modules/system.ts";
-import { n8nEnv, templateSetting, webhookUrlName } from "../templates/n8n.ts";
+import { type EnvConfig, n8nEnv, templateSetting, webhookUrlName } from "../templates/n8n.ts";
 import { isRoot, spaceProblems } from "./backup.ts";
 import {
   ALL,
@@ -51,7 +51,11 @@ export const CTL_UNIT = "n8n.service";
 export const CTL_UNIT_PATH = `${UNIT_DIR}/${CTL_UNIT}`;
 /** What this version takes over, for the refusals of anything else. */
 const SCOPE = "this version takes over an n8n from npm that a systemd unit runs";
-const MOVE = "docs/ctl/discover.md, section 4, has the steps to move the data instead";
+const MOVE = "`n8c ctl export` moves the data to a clean host instead (docs/ctl/export.md)";
+const BY_HAND = "docs/ctl/discover.md, section 4, says what can be moved by hand";
+
+/** The commands that read an n8n of somebody else's; the messages of the shared checks name the one that runs. */
+export type Reader = "adopt" | "export";
 
 export interface OldSecrets {
   key: string;
@@ -227,20 +231,25 @@ const noPath = (name: string) => name.startsWith("N8N_ENDPOINT_") || name === "N
  * as JSON, or options such as `--require=<path>`.
  */
 export async function pathSettings(ctx: InstallContext): Promise<PathSetting[]> {
+  return await pathsIn(ctx.runner, (await extraOf(ctx)).all);
+}
+
+/** The same for any settings. */
+export async function pathsIn(runner: Runner, extra: Record<string, string>): Promise<PathSetting[]> {
   const out: PathSetting[] = [];
-  for (const [name, value] of Object.entries((await extraOf(ctx)).all)) {
+  for (const [name, value] of Object.entries(extra)) {
     if (noPath(name)) continue;
     for (const p of new Set([...value.split(/[\s;,:]+/), ...value.split(/[\s;,:="'`()[\]{}\\]+/)])) {
       if (!/^\/[^/]/.test(p)) continue;
       const path = posix.normalize(p);
-      out.push({ name, path }, { name, path: await real(ctx.runner, path) });
+      out.push({ name, path }, { name, path: await real(runner, path) });
     }
   }
   return out;
 }
 
 /** The names of the extra settings with a path that counts from n8n's working folder, `./x` or `../x`. */
-const relativeSettings = (extra: Record<string, string>) =>
+export const relativeSettings = (extra: Record<string, string>) =>
   Object.keys(extra).filter((name) =>
     !noPath(name) && extra[name].split(/[\s;,:="'`()[\]{}\\]+/).some((p) => /^\.\.?\//.test(p))
   );
@@ -275,16 +284,24 @@ function oldFolderProblems(
 }
 
 /** Whether `text` holds the path `folder` or one below it, and not a longer name that only has it inside. */
-function mentions(text: string, folder: string): boolean {
+const mentions = (text: string, folder: string) => movePath(text, folder, "") !== text;
+
+/** `text` with the path `to` for every `from` that `mentions` finds. */
+export function movePath(text: string, from: string, to: string): string {
   const partOfName = /[\w.~-]/;
-  for (let i = text.indexOf(folder); i !== -1; i = text.indexOf(folder, i + 1)) {
-    if (!partOfName.test(text[i - 1] ?? " ") && !partOfName.test(text[i + folder.length] ?? " ")) return true;
+  let out = "";
+  let at = 0;
+  for (let i = text.indexOf(from); i !== -1; i = text.indexOf(from, i + 1)) {
+    if (partOfName.test(text[i - 1] ?? " ") || partOfName.test(text[i + from.length] ?? " ")) continue;
+    out += text.slice(at, i) + to;
+    at = i + from.length;
   }
-  return false;
+  return out + text.slice(at);
 }
 
 /** What the old n8n is, as far as it could be read; the parts fill it in one after the other. */
-interface Old {
+export interface Old {
+  reader: Reader;
   facts: N8nFacts;
   pid: number;
   procs: Proc[];
@@ -305,7 +322,7 @@ async function freshPlan(ctx: InstallContext, mark: Adoption | null): Promise<Ad
   // What an adoption left that was undone, or that this run goes on with, is adopt's own.
   const ours = mark !== null ||
     await ctx.state.adoptionUndoneAt().catch(() => null) !== null; // installProblems says why
-  const found = await readOld(ctx, problems);
+  const found = await readOld(runner, "adopt", problems);
   if (found === null) {
     problems.push(...await installProblems(ctx));
     return { problems };
@@ -315,7 +332,7 @@ async function freshPlan(ctx: InstallContext, mark: Adoption | null): Promise<Ad
 
   const unit = await unitFacts(runner, old, problems);
   settingsProblems(ctx, old, extra.all, problems);
-  const password = passwordOf(get, problems);
+  const password = passwordOf(old, problems);
   const postgres = await postgresFacts(
     runner,
     cfg,
@@ -329,7 +346,8 @@ async function freshPlan(ctx: InstallContext, mark: Adoption | null): Promise<Ad
   if (folder && !folder.inPlace) {
     problems.push(...oldFolderProblems(paths, extra.all, folder.path, folder.source));
   }
-  const key = folder === null ? null : await keyOf(runner, get, folder.source, problems);
+  const key = folder === null ? null : await keyOf(runner, old, folder.source, problems);
+  if (key !== null) problems.push(...await keyFileProblems(runner, key));
   const oldHome = await userProblems(runner, old, unit?.name ?? null, problems);
   problems.push(...await packageProblems(ctx, facts));
   problems.push(...await installProblems(ctx));
@@ -416,7 +434,10 @@ async function freshPlan(ctx: InstallContext, mark: Adoption | null): Promise<Ad
       secrets,
       settingsFiles,
       contents,
-      settings: await settingsPlan(ctx, old, folder!.path, runsAs!.home, secrets, extra),
+      settings: await settingsPlan(runner, cfg, old, folder!.path, runsAs!.home, {
+        ...secrets,
+        smtpPassword: (await readOperatorSecrets(runner)).smtpPassword,
+      }, extra),
       pathSettings: [...new Set([...paths.map((p) => p.name), ...relativeSettings(extra.all)])],
       memory: memoryLine(unit!, { memoryHigh: cfg.n8n.memoryHigh, memoryMax: cfg.n8n.memoryMax }),
       postgres,
@@ -462,30 +483,33 @@ async function markProblems(
 
 // ------------------------------------------------------------------ the running n8n
 
-async function readOld(
-  ctx: InstallContext,
+/** Null, with the reason in `problems`, when there is no one n8n on this host to read. */
+export async function readOld(
+  runner: Runner,
+  reader: Reader,
   problems: string[],
 ): Promise<{ old: Old; dotenv: string | null } | null> {
-  const { runner } = ctx;
   const ps = await runner.run("ps", ["-eo", "pid=,args="]);
   const ss = await runner.run("ss", ["-Htlnp"]);
   const procs = ps.code === 0 && !ps.timedOut ? parsePs(ps.stdout) : null;
   const mains = (procs ?? []).filter((p) => n8nRole(p.args) === "main");
   if (procs === null) {
-    problems.push("could not see whether n8n runs, as `ps` gave no answer; run adopt again");
+    problems.push("could not see whether n8n runs, as `ps` gave no answer; run " +
+      `${reader} again`);
     return null;
   }
   if (mains.length === 0) {
     problems.push(
-      "no running n8n was found; adopt reads n8n's settings from the running process, so start it and " +
-        "run adopt again",
+      `no running n8n was found; ${reader} reads n8n's settings from the running process, so start it and ` +
+        `run ${reader} again`,
     );
     return null;
   }
   if (mains.length > 1) {
     problems.push(
-      `${mains.length} n8n processes run here (pids ${mains.map((p) => p.pid).join(", ")}); adopt ` +
-        "takes over the only n8n of a host: stop and disable the others first",
+      `${mains.length} n8n processes run here (pids ${mains.map((p) => p.pid).join(", ")}); ${
+        reader === "adopt" ? "adopt takes over" : "export takes"
+      } the only n8n of a host: stop and disable the others first`,
     );
     return null;
   }
@@ -493,13 +517,15 @@ async function readOld(
   const facts = await readN8n(runner, procs, parseSsProcesses(ss.stdout), []);
   const pid = mains[0].pid;
   if (facts.container) {
-    problems.push(`n8n (pid ${pid}) runs in a container; ${SCOPE}. ${MOVE}`);
+    problems.push(`n8n (pid ${pid}) runs in a container; ${
+      reader === "adopt" ? SCOPE : "export takes an n8n from npm that runs on the host itself"
+    }. ${BY_HAND}`);
     return null;
   }
 
   const environ = parseEnviron(await runner.readFile(`/proc/${pid}/environ`).catch(() => ""));
   if (environ.size === 0) {
-    problems.push(`the environment of n8n (pid ${pid}) could not be read; run adopt again`);
+    problems.push(`the environment of n8n (pid ${pid}) could not be read; run ${reader} again`);
     return null;
   }
   const dotenv = await readOwnedFile(runner, `/proc/${pid}/cwd/.env`);
@@ -508,13 +534,13 @@ async function readOld(
       `${await dotenvPath(runner, pid)}, which n8n reads at start, could not be read (${
         dotenv.kind === "unreadable" ? dotenv.error : dotenv.kind
       }), so n8n's settings are not known for sure; make it a regular file of at most 1 MiB, restart ` +
-        "n8n and run adopt again",
+        `n8n and run ${reader} again`,
     );
   }
   const text = dotenv.kind === "file" ? dotenv.text : null;
   const settings = new Map([...parseDotenv(text ?? ""), ...environ]);
   const get = (name: string) => settings.get(name) || undefined;
-  return { old: { facts, pid, procs, settings, get }, dotenv: text };
+  return { old: { reader, facts, pid, procs, settings, get }, dotenv: text };
 }
 
 async function dotenvPath(runner: Runner, pid: number): Promise<string> {
@@ -557,6 +583,76 @@ function timespan(text: string): number | null {
     ms += Number(m[1]) * SPAN[m[2]];
   }
   return ms;
+}
+
+/** The settings files a unit names, in its order: what `systemctl show` prints of `EnvironmentFiles`. */
+export function environmentFiles(shown: string): { path: string; optional: boolean }[] {
+  // One line per file, so `parseProperties` would keep only the last. A pattern names no one file.
+  return [...shown.matchAll(/^EnvironmentFiles=(\/.*) \(ignore_errors=(yes|no)\)$/gm)]
+    .map((m) => ({ path: m[1], optional: m[2] === "yes" }))
+    .filter((f) => !/[*?[]/.test(f.path));
+}
+
+/** The unit's own file, then its drop-ins; `p` holds its FragmentPath and DropInPaths. */
+export async function unitFiles(runner: Runner, p: Record<string, string>): Promise<UnitFacts["files"]> {
+  const files: UnitFacts["files"] = [];
+  for (const path of [p.FragmentPath, ...(p.DropInPaths ?? "").split(/\s+/).filter((d) => d !== "")]) {
+    const st = await runner.stat(path);
+    if (st?.isFile) files.push({ path, mode: st.mode, owner: `${st.owner}:${st.group}` });
+  }
+  return files;
+}
+
+/**
+ * Why a unit could not be stopped, kept from starting, and started again as it was. `p` holds its
+ * UnitFileState, FragmentPath and time limits, `program` is what it runs, and `two` says what a start
+ * beside `n8c ctl`'s own unit would mean.
+ */
+export async function unitFileProblems(
+  runner: Runner,
+  name: string,
+  p: Record<string, string>,
+  { program, two }: { program: string; two: string },
+): Promise<{ problems: string[]; stopMs: number; startMs: number }> {
+  const problems: string[] = [];
+  if (p.FragmentPath.startsWith("/run/")) {
+    problems.push(
+      `the unit file of ${name} is ${p.FragmentPath}, which systemd made itself and deletes (a unit of ` +
+        "systemd-run, or one for a script in /etc/init.d), so the way back would have nothing to start. " +
+        `Write a unit file in ${UNIT_DIR}, run ${program} from it, and run adopt again`,
+    );
+  }
+  if (p.UnitFileState?.endsWith("-runtime")) {
+    // Measured: a plain `disable` leaves the link under /run, and exits 0.
+    problems.push(
+      `${name} is ${p.UnitFileState}, only until the next reboot, and systemctl disable would leave it so; make ` +
+        `it a plain enabled unit: \`sudo systemctl disable --runtime ${name}\`, ${
+          p.UnitFileState === "linked-runtime" ? `put its file itself in ${UNIT_DIR}, ` : ""
+        }\`sudo systemctl enable ${name}\`, and run adopt again`,
+    );
+  }
+  const stopMs = timespan(p.TimeoutStopUSec ?? SYSTEMD_DEFAULT);
+  if (stopMs === null) {
+    problems.push(
+      `${name} may take for ever to stop: its TimeoutStopSec= is infinity, so adopt could hang while ${program} is ` +
+        "down. Set it to a time, such as TimeoutStopSec=90, run systemctl daemon-reload, and run adopt again",
+    );
+  }
+  problems.push(...await starterProblems(runner, name, two));
+  const link = await runner.run("readlink", [p.FragmentPath]);
+  if (link.code === 0) {
+    problems.push(
+      `${p.FragmentPath} is a symbolic link to ${link.stdout.trim()}; systemctl disable would remove ` +
+        "the link, and the way back with it. Put the file itself there, run systemctl daemon-reload, " +
+        "and run adopt again",
+    );
+  }
+  return {
+    problems,
+    stopMs: stopMs ?? 0,
+    // A start without a limit fails by adopt's own, and the program then goes back to where it ran.
+    startMs: timespan(p.TimeoutStartUSec ?? SYSTEMD_DEFAULT) ?? 15 * 60_000,
+  };
 }
 
 /** The unit that runs n8n, with the files the way back needs. */
@@ -606,38 +702,12 @@ async function unitFacts(
         `may run more than n8n; ${SCOPE}. Give n8n a unit of its own first`,
     );
   }
-  if (p.FragmentPath.startsWith("/run/")) {
-    problems.push(
-      `the unit file of ${name} is ${p.FragmentPath}, which systemd made itself and deletes (a unit of ` +
-        "systemd-run, or one for a script in /etc/init.d), so the way back would have nothing to start. " +
-        `Write a unit file in ${UNIT_DIR}, run n8n from it, and run adopt again`,
-    );
-  }
-  if (p.UnitFileState?.endsWith("-runtime")) {
-    // Measured: a plain `disable` leaves the link under /run, and exits 0.
-    problems.push(
-      `${name} is ${p.UnitFileState}, only until the next reboot, and systemctl disable would leave it so; make ` +
-        `it a plain enabled unit: \`sudo systemctl disable --runtime ${name}\`, ${
-          p.UnitFileState === "linked-runtime" ? `put its file itself in ${UNIT_DIR}, ` : ""
-        }\`sudo systemctl enable ${name}\`, and run adopt again`,
-    );
-  }
-  const stopMs = timespan(p.TimeoutStopUSec ?? SYSTEMD_DEFAULT);
-  if (stopMs === null) {
-    problems.push(
-      `${name} may take for ever to stop: its TimeoutStopSec= is infinity, so adopt could hang while n8n is ` +
-        "down. Set it to a time, such as TimeoutStopSec=90, run systemctl daemon-reload, and run adopt again",
-    );
-  }
-  problems.push(...await starterProblems(runner, name));
-  const link = await runner.run("readlink", [p.FragmentPath]);
-  if (link.code === 0) {
-    problems.push(
-      `${p.FragmentPath} is a symbolic link to ${link.stdout.trim()}; systemctl disable would remove ` +
-        "the link, and the way back with it. Put the file itself there, run systemctl daemon-reload, " +
-        "and run adopt again",
-    );
-  }
+  const shared = await unitFileProblems(runner, name, p, {
+    program: "n8n",
+    two: "two n8n would run on one database",
+  });
+  problems.push(...shared.problems);
+  const { stopMs } = shared;
   const dropIns = (p.DropInPaths ?? "").split(/\s+/).filter((d) => d !== "");
   if (name === CTL_UNIT) {
     // Drop-ins of this very name would change ctl's unit too, so adopt takes them away.
@@ -663,24 +733,16 @@ async function unitFacts(
       );
     }
   }
-  const files: UnitFacts["files"] = [];
-  for (const path of [p.FragmentPath, ...dropIns]) {
-    const st = await runner.stat(path);
-    if (st?.isFile) files.push({ path, mode: st.mode, owner: `${st.owner}:${st.group}` });
-  }
-  // One line per file, so `parseProperties` would keep only the last. A pattern names no one file.
-  const envFiles = [...show.stdout.matchAll(/^EnvironmentFiles=(\/.*) \(ignore_errors=(yes|no)\)$/gm)]
-    .map((m) => ({ path: m[1], optional: m[2] === "yes" }))
-    .filter((f) => !/[*?[]/.test(f.path));
+  const files = await unitFiles(runner, p);
+  const envFiles = environmentFiles(show.stdout);
   return {
     name,
     enabled: p.UnitFileState === "enabled",
     envFiles,
     memoryHigh: p.MemoryHigh ?? "",
     memoryMax: p.MemoryMax ?? "",
-    stopMs: stopMs ?? 0,
-    // A start without a limit fails by adopt's own, and n8n then goes back to where it ran.
-    startMs: timespan(p.TimeoutStartUSec ?? SYSTEMD_DEFAULT) ?? 15 * 60_000,
+    stopMs,
+    startMs: shared.startMs,
     files,
   };
 }
@@ -710,7 +772,7 @@ async function linkedIn(runner: Runner, target: string, kind: string, name: stri
  * starts ctl's; only a timer, path or socket is in the way there, as it may start n8n at any moment,
  * also while its files are copied.
  */
-async function starterProblems(runner: Runner, name: string): Promise<string[]> {
+async function starterProblems(runner: Runner, name: string, two: string): Promise<string[]> {
   const reasons = name === CTL_UNIT
     ? ["TriggeredBy"]
     : ["TriggeredBy", "WantedBy", "RequiredBy", "UpheldBy", "BoundBy", "OnFailureOf", "OnSuccessOf"];
@@ -732,8 +794,8 @@ async function starterProblems(runner: Runner, name: string): Promise<string[]> 
     }
   }
   return found.size === 0 ? [] : [
-    `${[...found].join(", ")} would start ${name} again after adopt disabled it, and two n8n would run on ` +
-    `one database; take ${name} out of ${found.size > 1 ? "those units" : "that unit"} (Wants=, ` +
+    `${[...found].join(", ")} would start ${name} again after adopt disabled it, and ${two}; ` +
+    `take ${name} out of ${found.size > 1 ? "those units" : "that unit"} (Wants=, ` +
     "Requires=, BindsTo=, Unit= and the like; disable a timer, path or socket), run systemctl " +
     "daemon-reload, and run adopt again",
   ];
@@ -798,14 +860,9 @@ function shown(name: string, value: string): string {
   return hasUserInfo(name, value) ? "an address with a user or password" : JSON.stringify(value);
 }
 
-function settingsProblems(
-  ctx: InstallContext,
-  old: Old,
-  extra: Record<string, string>,
-  problems: string[],
-): void {
-  const { cfg } = ctx;
-  const { get, facts, settings } = old;
+/** Ways to run n8n that n8c does not have, or whose settings are not in n8n's environment. */
+export function modeProblems(old: Old, problems: string[]): void {
+  const { get, settings, reader } = old;
   const queue = [
     ...(get("EXECUTIONS_MODE") === "queue" ? ["EXECUTIONS_MODE is queue"] : []),
     ...(old.procs.some((p) => n8nRole(p.args) === "queue") ? ["worker or webhook processes run"] : []),
@@ -813,42 +870,91 @@ function settingsProblems(
   if (queue.length > 0) {
     problems.push(
       `n8n runs in queue mode here (${queue.join("; ")}), and n8c ctl runs n8n as one process; let ` +
-        "every queued execution finish, change n8n to the regular mode, and run adopt again",
+        `every queued execution finish, change n8n to the regular mode, and run ${reader} again`,
     );
   }
   if (get("N8N_CONFIG_FILES")) {
     problems.push(
-      "n8n reads settings from the files of N8N_CONFIG_FILES, which adopt does not read; move them into " +
-        "n8n's environment, restart n8n and run adopt again",
+      `n8n reads settings from the files of N8N_CONFIG_FILES, which ${reader} does not read; move them into ` +
+        `n8n's environment, restart n8n and run ${reader} again`,
     );
   }
   const files = [...settings.keys()].filter((n) => N8N_PREFIX.test(n) && n.endsWith("_FILE")).sort();
   if (files.length > 0) {
     problems.push(
-      `n8n reads ${files.join(", ")} from files, which adopt does not read; set the values without ` +
-        "_FILE, restart n8n and run adopt again",
+      `n8n reads ${files.join(", ")} from files, which ${reader} does not read; set the values without ` +
+        `_FILE, restart n8n and run ${reader} again`,
     );
   }
+}
 
+/** Whether n8n's database is in the Postgres of this host, on port 5432. False when it is no Postgres. */
+export function databasePlaceProblems(old: Old, problems: string[]): boolean {
+  const { get, reader } = old;
   const db = get("DB_TYPE") ?? "sqlite";
   if (db !== "postgresdb") {
-    problems.push(`n8n's database is ${db}, and n8c ctl runs n8n on Postgres only; ${MOVE}`);
-  } else {
-    const host = get("DB_POSTGRESDB_HOST");
-    if (host !== undefined && !["127.0.0.1", "localhost", "::1"].includes(host)) {
-      problems.push(
-        `n8n's Postgres is on ${JSON.stringify(host)}${
-          host.startsWith("/") ? ", a socket of this host" : ""
-        }; adopt takes over one on this host only, where n8c ctl's n8n logs in at 127.0.0.1 with a ` +
-          `password. ${host.startsWith("/") ? "Set" : "When that is this host, set"} ` +
-          "DB_POSTGRESDB_HOST to 127.0.0.1 in n8n's settings, give the role a password if it has " +
-          "none, restart n8n and run adopt again",
-      );
-    }
-    const port = get("DB_POSTGRESDB_PORT");
-    if (port !== undefined && port !== "5432") {
-      problems.push(`n8n's Postgres listens on port ${JSON.stringify(port)}; n8c ctl uses 5432 only`);
-    }
+    problems.push(`n8n's database is ${db}, and n8c ctl runs n8n on Postgres only; ${BY_HAND}`);
+    return false;
+  }
+  const host = get("DB_POSTGRESDB_HOST");
+  if (host !== undefined && !["127.0.0.1", "localhost", "::1"].includes(host)) {
+    problems.push(
+      `n8n's Postgres is on ${JSON.stringify(host)}${
+        host.startsWith("/") ? ", a socket of this host" : ""
+      }; ${reader === "adopt" ? "adopt takes over" : "export takes"} one on this host only, where n8c ctl's ` +
+        `${reader === "adopt" ? "n8n logs in" : "pg_dump logs in"} at 127.0.0.1 with a ` +
+        `password. ${host.startsWith("/") ? "Set" : "When that is this host, set"} ` +
+        "DB_POSTGRESDB_HOST to 127.0.0.1 in n8n's settings, give the role a password if it has " +
+        `none, restart n8n and run ${reader} again`,
+    );
+  }
+  const port = get("DB_POSTGRESDB_PORT");
+  if (port !== undefined && port !== "5432") {
+    problems.push(`n8n's Postgres listens on port ${JSON.stringify(port)}; n8c ctl uses 5432 only`);
+  }
+  return true;
+}
+
+/** Whether it is known which n8n runs, and that it is up: its version, or null, and its address. */
+export function runningProblems(old: Old, problems: string[]): string | null {
+  const { facts, reader } = old;
+  const { version } = facts;
+  const runs = version.state === "found" ? String(version.value) : null;
+  const execStart = `${facts.unit === null ? "run it from a systemd unit with" : "give its unit"} an ` +
+    "ExecStart= with the full path of n8n, run systemctl daemon-reload, restart n8n " +
+    `and run ${reader} again`;
+  if (runs === null && facts.packages.length > 0) {
+    problems.push(
+      `nothing names the script that n8n (pid ${old.pid}) runs, neither its command line nor its unit, so ` +
+        `${reader} does not know which n8n it is; found here: ` +
+        `${facts.packages.map((p) => `${p.version} in ${p.path}`).join(", ")}; ${execStart}`,
+    );
+  } else if (runs === null) {
+    problems.push(
+      `the version of the running n8n (pid ${old.pid}) could not be read: its command line and its unit ` +
+        `lead to no package of n8n, and there is none in ${facts.candidates.join(", ")}` +
+        `${reader === "adopt" ? `; ${SCOPE}` : ""}. When it is one from npm, ${execStart}`,
+    );
+  }
+  if (facts.listenAddress === null) {
+    problems.push(
+      `${reader} could not see the address on which n8n (pid ${old.pid}) listens on port ${facts.port}; ` +
+        `wait until n8n is ready and run ${reader} again`,
+    );
+  }
+  return runs;
+}
+
+function settingsProblems(
+  ctx: InstallContext,
+  old: Old,
+  extra: Record<string, string>,
+  problems: string[],
+): void {
+  const { cfg } = ctx;
+  const { get, facts } = old;
+  modeProblems(old, problems);
+  if (databasePlaceProblems(old, problems)) {
     const names = [
       ["database", get("DB_POSTGRESDB_DATABASE") ?? "n8n", cfg.postgres.database],
       ["user", get("DB_POSTGRESDB_USER") ?? "postgres", cfg.postgres.user],
@@ -876,23 +982,8 @@ function settingsProblems(
     }
   }
 
-  const { version } = facts;
-  const runs = version.state === "found" ? String(version.value) : null;
-  const execStart = "ExecStart= with the full path of n8n, run systemctl daemon-reload, restart n8n " +
-    "and run adopt again";
-  if (runs === null && facts.packages.length > 0) {
-    problems.push(
-      `nothing names the script that n8n (pid ${old.pid}) runs, neither its command line nor its unit, so ` +
-        "adopt does not know which n8n it is; found here: " +
-        `${facts.packages.map((p) => `${p.version} in ${p.path}`).join(", ")}; give its unit an ${execStart}`,
-    );
-  } else if (runs === null) {
-    problems.push(
-      `the version of the running n8n (pid ${old.pid}) could not be read: its command line and its unit ` +
-        `lead to no package of n8n, and there is none in ${facts.candidates.join(", ")}; ${SCOPE}. When ` +
-        `it is one from npm, give its unit an ${execStart}`,
-    );
-  } else if (runs !== cfg.n8n.version) {
+  const runs = runningProblems(old, problems);
+  if (runs !== null && runs !== cfg.n8n.version) {
     problems.push(
       `n8n ${runs} runs here, and n8n.version in the config is ${cfg.n8n.version}; adopt never changes ` +
         `the version: set n8n.version to ${runs}, and move on later with \`n8c ctl upgrade\``,
@@ -905,12 +996,7 @@ function settingsProblems(
     );
   }
   const listens = facts.listenAddress;
-  if (listens === null) {
-    problems.push(
-      `adopt could not see the address on which n8n (pid ${old.pid}) listens on port ${facts.port}; ` +
-        "wait until n8n is ready and run adopt again",
-    );
-  } else if ((ALL.has(listens) ? ALL_INTERFACES : listens) !== cfg.n8n.listenAddress) {
+  if (listens !== null && (ALL.has(listens) ? ALL_INTERFACES : listens) !== cfg.n8n.listenAddress) {
     problems.push(
       `n8n listens on ${listens}${ALL.has(listens) ? ` (all interfaces, ${ALL_INTERFACES})` : ""}, and ` +
         `n8n.listenAddress in the config is ${cfg.n8n.listenAddress}; make the two equal: in the ` +
@@ -930,7 +1016,7 @@ function addressProblems(
   old: Old,
   problems: string[],
 ): void {
-  const { get, facts } = old;
+  const { get } = old;
   const want = `https://${domain}/`;
   const protocol = get("N8N_PROTOCOL") ?? "http";
   if (protocol === "https" && get("N8N_SSL_KEY") && get("N8N_SSL_CERT")) {
@@ -946,6 +1032,20 @@ function addressProblems(
         `address ${want} without a path; serve n8n at the root of its domain first`,
     );
   }
+  for (const { what, is, name } of addressChanges(domain, old)) {
+    problems.push(
+      `n8n's ${what} address is ${is} (${name}), and with n8n.domain ${domain} it would be ${want}; make ` +
+        "the two equal: in the config, or in n8n's settings and a restart",
+    );
+  }
+}
+
+/** The addresses n8n gives out that `domain` changes: what for, what it is now, and the setting that says so. */
+export function addressChanges(domain: string, old: Old): { what: string; is: string; name: string }[] {
+  const { get, facts } = old;
+  const want = `https://${domain}/`;
+  const protocol = get("N8N_PROTOCOL") ?? "http";
+  const prefix = get("N8N_PATH") ?? "/";
   // n8n before 2.30.0 reads only WEBHOOK_URL; later ones prefer the new name.
   const names = facts.version.state === "found" ? [webhookUrlName(String(facts.version.value))] : [];
   const webhookName = [...names, "WEBHOOK_URL"].find((n) => get(n) !== undefined);
@@ -956,23 +1056,19 @@ function addressProblems(
   const from = webhookName ?? "N8N_PROTOCOL, N8N_HOST and N8N_PORT, as WEBHOOK_URL is not set";
   const addresses: [string, string, string][] = [["webhook", webhook, from]];
   if (editor !== undefined) addresses.push(["editor", editor, "N8N_EDITOR_BASE_URL"]);
-  for (const [what, value, name] of addresses) {
-    const is = address(value);
-    if (is === want) continue;
-    problems.push(
-      `n8n's ${what} address is ${
-        hasUserInfo(name, value)
-          ? "an address with a user or password"
-          : is ?? "not an http:// or https:// address"
-      } (${name}), and with n8n.domain ${domain} it would be ${want}; make the two equal: in the ` +
-        "config, or in n8n's settings and a restart",
-    );
-  }
+  return addresses.filter(([, value]) => address(value) !== want).map(([what, value, name]) => ({
+    what,
+    is: hasUserInfo(name, value)
+      ? "an address with a user or password"
+      : address(value) ?? "not an http:// or https:// address",
+    name,
+  }));
 }
 
 /** Letters and digits always arrive; the rest is decided by every place the password passes. */
-const SAFE_PASSWORD = "give the role a password of letters and digits (sudo -u postgres psql, then " +
-  "\\password <role>), put it in n8n's settings, restart n8n and run adopt again";
+const safePassword = (reader: Reader) =>
+  "give the role a password of letters and digits (sudo -u postgres psql, then \\password <role>), put it " +
+  `in n8n's settings, restart n8n and run ${reader} again`;
 
 /**
  * The passwords that reach n8n, Postgres and `readDbPassword` unchanged through the unquoted line of the
@@ -980,16 +1076,16 @@ const SAFE_PASSWORD = "give the role a password of letters and digits (sudo -u p
  * drops it), no quote at the start (systemd and `readDbPassword` take a pair off), and no `'` anywhere,
  * because `rolePasswordLine` puts the password between two of them.
  */
-function passwordOf(get: Old["get"], problems: string[]): string | null {
+export function passwordOf({ get, reader }: Old, problems: string[]): string | null {
   const password = get(DB_PASSWORD_KEY);
   if (password === undefined) {
-    problems.push(`n8n's database password (${DB_PASSWORD_KEY}) is not set; ${SAFE_PASSWORD}`);
+    problems.push(`n8n's database password (${DB_PASSWORD_KEY}) is not set; ${safePassword(reader)}`);
     return null;
   }
   if (/^(?!")[\x21-\x7e]+$/.test(password) && !/[\\']/.test(password)) return password;
   problems.push(
     "n8n's database password has a character (a space, a quote, a backslash or one that is not ASCII) " +
-      `with which it would not reach n8n unchanged through ${N8N_ENV_PATH}; ${SAFE_PASSWORD}`,
+      `with which it would not reach n8n unchanged through ${N8N_ENV_PATH}; ${safePassword(reader)}`,
   );
   return null;
 }
@@ -1022,16 +1118,16 @@ export function parseEnvFile(text: string): Map<string, string> {
 }
 
 /** Compares the old n8n's settings with the env file that install will write. */
-async function settingsPlan(
-  ctx: InstallContext,
+export async function settingsPlan(
+  runner: Runner,
+  cfg: EnvConfig,
   old: Old,
   userFolder: string,
   passwdHome: string,
-  secrets: OldSecrets,
+  secrets: OldSecrets & { smtpPassword?: string },
   extra: { all: Record<string, string>; secret: Record<string, string> },
 ): Promise<SettingsPlan> {
-  const { cfg, runner } = ctx;
-  const { smtpPassword } = await readOperatorSecrets(runner);
+  const { smtpPassword } = secrets;
   const next = parseEnvFile(n8nEnv(cfg, {
     dbPassword: secrets.password,
     encryptionKey: secrets.key,
@@ -1069,6 +1165,17 @@ async function settingsPlan(
     .filter((n) => !next.has(n) && !webhook(n) && !noSetting(n, now)).sort();
   plan.changed.push(...await homeChanges(runner, old, passwdHome, plan.carried, extra));
   return plan;
+}
+
+/** One line per lost setting that the config refuses under n8n.env: the advice to put one there does not fit. */
+export function notKept(dropped: string[]): string[] {
+  return dropped.flatMap((n) => {
+    const own = templateSetting(n);
+    // One that n8c ctl writes itself, from a key of the config that is not set, such as n8n.smtp.
+    if (own) return [`  ${n}: ${own.set ? `to keep it, ${own.set}` : `n8c ctl writes ${own.name} itself`}`];
+    const why = nameProblem(n);
+    return why === null ? [] : [`  ${n} cannot be kept: the config refuses it (${withoutAdvice(why)})`];
+  });
 }
 
 /**
@@ -1119,13 +1226,13 @@ async function homeChanges(
 
 // ------------------------------------------------------------------ users, folders, key, package
 
-interface User {
+export interface User {
   name: string;
   home: string;
 }
 
 /** The user a process runs as; null when its uid or that user cannot be read. */
-async function userOf(runner: Runner, pid: number): Promise<User | null> {
+export async function userOf(runner: Runner, pid: number): Promise<User | null> {
   const status = await runner.readFile(`/proc/${pid}/status`).catch(() => "");
   const uid = /^Uid:\s+(\d+)/m.exec(status)?.[1];
   return uid === undefined ? null : await lookUp(runner, uid);
@@ -1144,7 +1251,7 @@ interface FolderFacts {
   inPlace: boolean;
 }
 
-const real = async (runner: Runner, path: string) => {
+export const real = async (runner: Runner, path: string) => {
   const res = await runner.run("readlink", ["-f", path]);
   return res.code === 0 ? res.stdout.trim() : path;
 };
@@ -1164,38 +1271,10 @@ async function folderFacts(
         "n8n and run adopt again",
     );
   }
-  if (user === null) {
-    problems.push("the user that n8n runs as could not be read; run adopt again");
-    return null;
-  }
-  const { settings, facts } = old;
-  const path = n8nUserFolder((name) => settings.get(name), facts.cwd);
-  const inCwd = !(settings.get("N8N_USER_FOLDER") ?? settings.get("HOME"));
-  if (path === null) {
-    problems.push(
-      `neither N8N_USER_FOLDER nor HOME is set for n8n (pid ${old.pid}), so its files are in its working ` +
-        "folder, which could not be read; run adopt again",
-    );
-    return null;
-  }
-  if (path !== "" && !path.startsWith("/")) {
-    problems.push(
-      `n8n's user folder is ${JSON.stringify(path)}; make N8N_USER_FOLDER an absolute path, restart ` +
-        "n8n and run adopt again",
-    );
-    return null;
-  }
-  const source = await real(runner, `${path}/.n8n`);
+  const data = await dataFolder(runner, old, user, problems);
+  if (user === null || data === null) return null;
+  const { path, source } = data;
   const inPlace = source === await real(runner, `${N8N_HOME}/.n8n`);
-  if (!(await runner.stat(source))?.isDirectory) {
-    problems.push(
-      `n8n's folder ${path}/.n8n does not exist on this host, so there are no files to take over; ` + (inCwd
-          ? "neither N8N_USER_FOLDER nor HOME is set for n8n, so it is the .n8n in its working folder: look " +
-            "where n8n has its files, and why"
-          : "check N8N_USER_FOLDER and HOME in n8n's environment"),
-    );
-    return null;
-  }
   const st = await runner.stat(N8N_HOME);
   if (st !== null && !st.isDirectory) {
     problems.push(`${N8N_HOME} exists and is not a folder; n8c ctl keeps n8n's files there: move it`);
@@ -1216,10 +1295,51 @@ async function folderFacts(
   return { path, source, inPlace };
 }
 
-/** The encryption key n8n uses: its environment's, else the one in its own config file. */
-async function keyOf(
+/** n8n's user folder and the `.n8n` in it; null, with the reason in `problems`, when it is not known or there. */
+export async function dataFolder(
   runner: Runner,
-  get: Old["get"],
+  old: Old,
+  user: User | null,
+  problems: string[],
+): Promise<{ path: string; source: string } | null> {
+  const { settings, facts, reader } = old;
+  if (user === null) {
+    problems.push(`the user that n8n runs as could not be read; run ${reader} again`);
+    return null;
+  }
+  const path = n8nUserFolder((name) => settings.get(name), facts.cwd);
+  const inCwd = !(settings.get("N8N_USER_FOLDER") ?? settings.get("HOME"));
+  if (path === null) {
+    problems.push(
+      `neither N8N_USER_FOLDER nor HOME is set for n8n (pid ${old.pid}), so its files are in its working ` +
+        `folder, which could not be read; run ${reader} again`,
+    );
+    return null;
+  }
+  if (path !== "" && !path.startsWith("/")) {
+    problems.push(
+      `n8n's user folder is ${JSON.stringify(path)}; make N8N_USER_FOLDER an absolute path, restart ` +
+        `n8n and run ${reader} again`,
+    );
+    return null;
+  }
+  const source = await real(runner, `${path}/.n8n`);
+  if (!(await runner.stat(source))?.isDirectory) {
+    problems.push(
+      `n8n's folder ${path}/.n8n does not exist on this host, so there are no files to ${reader === "adopt" ? "take over" : "export"}; ` + (inCwd
+          ? "neither N8N_USER_FOLDER nor HOME is set for n8n, so it is the .n8n in its working folder: look " +
+            "where n8n has its files, and why"
+          : "check N8N_USER_FOLDER and HOME in n8n's environment"),
+    );
+    return null;
+  }
+  return { path, source };
+}
+
+/** The encryption key n8n uses: its environment's, else the one in its own config file. */
+export async function keyOf(
+  runner: Runner,
+  { get }: Old,
   source: string,
   problems: string[],
 ): Promise<string | null> {
@@ -1266,13 +1386,16 @@ async function keyOf(
         "docs/ctl/discover.md, section 4",
     );
   }
-  if (await runner.exists(N8N_KEY_PATH) && (await runner.readFile(N8N_KEY_PATH)).trim() !== key) {
-    problems.push(
-      `${N8N_KEY_PATH} holds another key than n8n uses; move it away when no other n8n needs it, and run ` +
-        "adopt again",
-    );
-  }
   return key;
+}
+
+/** Whether ctl's place for the key is free, or holds this one. */
+async function keyFileProblems(runner: Runner, key: string): Promise<string[]> {
+  if (!(await runner.exists(N8N_KEY_PATH)) || (await runner.readFile(N8N_KEY_PATH)).trim() === key) return [];
+  return [
+    `${N8N_KEY_PATH} holds another key than n8n uses; move it away when no other n8n needs it, and run ` +
+    "adopt again",
+  ];
 }
 
 /** The home the user n8n has, when adopt must change it (null: no such user, or the right home). */

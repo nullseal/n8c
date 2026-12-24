@@ -9,8 +9,8 @@ The config is for one of two things:
 - **`n8c ctl adopt` on this host**, when n8n is from npm, a systemd unit runs it, and its database is
   in a Postgres from Ubuntu packages on the same host. The data stays where it is:
   [adopt.md](adopt.md).
-- **`n8c ctl install` on a clean host**, for every other stack. Section 4 lists the steps to move the
-  data by hand.
+- **`n8c ctl install` on a clean host.** `n8c ctl export` moves the data there: [export.md](export.md).
+  Section 4 says what is left for the stacks that it refuses.
 
 `discover` itself takes nothing over, copies no secret and moves no data. `install` still refuses
 Postgres, nginx, qdrant, n8n or ports it did not install.
@@ -77,10 +77,11 @@ Where each value comes from:
 | `n8n.smtp` | `N8N_SMTP_HOST`, `N8N_SMTP_PORT`, `N8N_SMTP_USER`, `N8N_SMTP_SENDER` and `N8N_SMTP_SSL`. Left out when `N8N_EMAIL_MODE` is empty, or when neither it nor `N8N_SMTP_HOST` is set: n8n's default mode is `smtp`, so a host alone is enough |
 | `n8n.env` | Every other setting of n8n's `.env` that `n8c ctl` does not write itself, and from the process environment those n8n reads (below). Left out when there are none |
 | `postgres.database`, `user` | `DB_POSTGRESDB_DATABASE` and `DB_POSTGRESDB_USER`, else n8n's defaults (`n8n`, `postgres`). On SQLite: `n8c ctl`'s defaults, with a `check` |
-| `qdrant` | The running qdrant's answer to `GET /` (its version; no API key needed) and its ports. `sha256` comes from n8c's own list of digests (qdrant 1.18.1). For another version the comment gives the download URL whose sha256 to put there. When no qdrant answers: version 1.18.1 and ports 6333 and 6334, with a `check`. The block is always written, under this comment: delete the qdrant block to leave qdrant alone; n8c then neither installs, checks nor backs up a qdrant |
+| `qdrant` | The running qdrant's answer to `GET /` (its version; no API key needed) and its ports. `sha256` comes from n8c's own list of digests (qdrant 1.18.1). For another version the comment gives the download URL whose sha256 to put there. When no qdrant answers: version 1.18.1 and ports 6333 and 6334, with a `check`. The block is always written, under a comment with the two ways: delete the qdrant block to leave qdrant alone; n8c then neither installs, checks nor backs up a qdrant. Or keep it, and `adopt` takes the qdrant that runs here over, with its data ([adopt.md](adopt.md), section 8) |
+| `backup.qdrant` | Written when a systemd unit runs a qdrant that n8c did not install. `unit`: the unit of the process that holds the port. `httpPort`: as above. `storagePath` and `snapshotsPath`: where this qdrant keeps its data and writes its snapshots (below) |
 | `nginx` | The server that proxies to n8n's port: `ssl_certificate`, `ssl_certificate_key` and `client_max_body_size` (from the server, else from the http block). When several servers proxy to n8n, the one named like n8n's domain. Left out, with a comment, when no nginx proxies to n8n |
 | `system.swapSize` | The active swap (`/proc/swaps`) |
-| `backup` | `n8c ctl`'s defaults, with a `check` |
+| The rest of `backup` | `directory`: `n8c ctl`'s default, with a `check`. `schedule` and `keep` are commented out, with an example each: without them n8c takes backups only when asked and keeps all of them ([backup-restore.md](backup-restore.md), sections 2 and 3). On a host that has n8c's backup timer, uncomment them, or `install` with this config removes the timer |
 
 n8n's settings are read from the environment of the running process (`/proc/<pid>/environ`) and
 from the `.env` file in its working folder, which n8n reads at start. The environment wins when both
@@ -107,14 +108,52 @@ and the header names each:
 The check for secrets reads names and addresses only. Look through `n8n.env` for a secret under
 another name before you share the file.
 
-Every command discover runs (`id`, `uname`, `ps`, `ss`, `readlink`, `nginx -T`, `systemctl show`)
-is stopped after 10 seconds, and so is a read of the `.env` or `package.json`. `systemctl show` runs
-only when n8n runs in a systemd unit. qdrant gets 3 seconds to answer. discover goes on without that
-answer and names what it missed in the header. Only a stuck `id -u` stops discover, with exit 1.
+### A qdrant that n8c did not install
+
+The config has two places for a qdrant, and only one of them may be in use. The `qdrant` block means that
+n8c installs qdrant and runs it. `backup.qdrant` means that you run it, and that n8c puts its data into the
+backups ([backup-restore.md](backup-restore.md), section 1a). When the qdrant on this host is yours,
+discover writes `backup.qdrant` and turns the `qdrant` block into a comment. The file is then right for
+`n8c ctl adopt` on this host. For an install on a clean host, swap the two (section 3, step 5).
+
+A qdrant is n8c's own when n8c's state file has it, or when its unit is `qdrant.service` with n8c's first
+line in it. The file then has the `qdrant` block and no `backup.qdrant`. A qdrant in a container, or one
+started from a shell or by a user's own systemd, gets no `backup.qdrant` either, and a comment in the
+`backup` block says why.
+
+qdrant puts its settings together from several places. discover reads the same ones, of which the later
+one wins (measured with qdrant 1.18.1):
+
+1. qdrant's defaults, `./storage` and `./snapshots`.
+2. `config/config.yaml`, then `config/development.yaml`, then `config/local.yaml` in its working folder.
+   With `RUN_MODE` in its environment the second is `config/<RUN_MODE>.yaml`, so `config/production.yaml`
+   counts only with `RUN_MODE=production`. The files are read also when `--config-path` is given.
+3. The file of `--config-path`.
+4. `QDRANT__STORAGE__STORAGE_PATH` and `QDRANT__STORAGE__SNAPSHOTS_PATH` in its environment.
+
+A relative path starts at the working folder of the process. qdrant takes only files that end in `.yaml`
+or `.yml`, and ignores any other. discover reads each file as it reads n8n's `.env`: a link or a file over
+1 MiB is not read. `storagePath` counts as found only when the folder has a folder `collections` in it, and
+`snapshotsPath` only when it is a folder. Both must be the same folder for qdrant and for the host. Everything else is `FILL IN`, with the reason (section 5).
+A qdrant API key is a secret: discover never writes it.
+
+discover also runs the checks that `backup` and `restore` make of this qdrant. When one of them would
+stop, a comment above `backup.qdrant` gives the reason, for example `Environment=` in the unit, or an API key
+that is not in `/etc/n8nctl/secrets.yaml`. The checks ask qdrant for `/readyz` and `/collections`, with the
+key from `secrets.yaml` when there is one, and change nothing.
+
+Every command discover runs (`id`, `uname`, `ps`, `ss`, `readlink`, `nginx -T`, `systemctl show`, `stat`,
+`df`)
+is stopped after 10 seconds, and so is a read of the `.env`, `package.json` or a config file of qdrant.
+`systemctl show` runs only for the units of n8n and of a qdrant that n8c did not install, and `stat` and
+`df` only for the folders of that qdrant. qdrant gets 3 seconds to answer, and up to 30 seconds to list its collections.
+discover goes on without that answer and names what it missed in the header. Only a stuck `id -u` stops
+discover, with exit 1.
 
 ## 3. Complete the config and use it
 
-1. Replace every `"FILL IN"`, and look at every `check` comment.
+1. Replace every `"FILL IN"`, and look at every `check` comment. A `"FILL IN"` in the commented `qdrant`
+   block counts only when you uncomment the block.
 2. If the config has an `n8n.smtp` block, `n8c ctl` needs the SMTP password in
    `/etc/n8nctl/secrets.yaml` (root, mode 600), as in section 3 of [install.md](install.md). Put the
    settings the header lists as secrets there too, under `n8nEnv`. Look at each `n8n.env` value:
@@ -132,101 +171,66 @@ config: postgres.user: still FILL IN; put the value in (the comment above it say
 Once every value is in, the same command runs the checks. On a host with the old stack they fail,
 because `n8c ctl` did not install that stack. Any `config: …` line names a value to fix.
 
-4. To take over the n8n on this host, delete the `qdrant` and `nginx` blocks unless n8c installed those,
-   copy the file to `/etc/n8nctl/config.yaml` and follow [adopt.md](adopt.md) from section 1, step 4.
+4. To take over the n8n on this host, delete the `nginx` block unless n8c installed that nginx. Then
+   look at qdrant:
+   - The file has `backup.qdrant`: nothing to edit if your qdrant is to stay as it is. Its data goes
+     into the backups. Read the comment above the block: `restore` and `rollback` then replace all data
+     in this qdrant. Delete the block to leave this qdrant out of the backups.
+   - To have `adopt` take that qdrant over too, swap the two blocks as the comment in the file says
+     (the `# ` off the `qdrant` block, `backup.qdrant` deleted), and read
+     [adopt.md](adopt.md), section 8, first.
+   - The file has no `backup.qdrant`: delete the `qdrant` block unless n8c installed that qdrant.
 
-5. Otherwise, on the host for the install, copy the file to `/etc/n8nctl/config.yaml` and follow
+   Copy the file to `/etc/n8nctl/config.yaml` and follow [adopt.md](adopt.md) from section 1, step 4.
+
+   Copy the file to `/etc/n8nctl/config.yaml` and follow [adopt.md](adopt.md) from section 1, step 4.
+
+5. Otherwise the config is for an install. If the file has `backup.qdrant`, which describes the qdrant of
+   the old host, delete it. For a qdrant from n8c on the new host, also take the first `# ` off each line
+   from `# qdrant:` to the next empty line. This does both:
+
+```bash
+sudo sed -i -e '/^# qdrant:$/,/^$/s/^# //' -e '/^  qdrant:$/,$d' /root/n8c-config.yaml
+```
+
+   Then, on the host for the install, copy the file to `/etc/n8nctl/config.yaml` and follow
    [install.md](install.md) from section 3. That can be a clean host, or this host once the old
    stack is removed. To keep n8n's data, read section 4 first.
 
-## 4. Moving the data (not done by `n8c ctl`)
+## 4. Moving the data
 
-For a host that `n8c ctl adopt` can take over, none of this is needed: [adopt.md](adopt.md).
+`discover` moves nothing. Three ways lead from the old n8n to `n8c ctl`:
 
-No test runs these steps. Try them on a copy first. Use the same n8n version on both hosts:
-`n8n.version` from discover is the old host's version. Move to a newer one afterwards with
-`n8c ctl upgrade`.
+- **On this host:** `n8c ctl adopt` ([adopt.md](adopt.md)).
+- **To a clean host:** `n8c ctl export` writes a backup here, and `n8c ctl restore` puts it back there, with
+  the database, the encryption key, the credentials and n8n's files ([export.md](export.md)).
+- **By hand,** for what those two refuse: an n8n in a container, SQLite, a Postgres on another host, and a key
+  that systemd changes. No test runs the steps below. Try them on a copy first, and use the same n8n
+  version on both hosts.
 
-1. **The encryption key, before the install.** Without it, n8n cannot read the credentials it
-   saved. The header says where the key is: `N8N_ENCRYPTION_KEY` in n8n's environment, or the
-   `encryptionKey` value in `.n8n/config` in n8n's user folder. That folder is `N8N_USER_FOLDER`, else
-   `HOME`, else n8n's working folder. On the new host, before
-   `n8c ctl install`, paste it into the file below, then press Enter and Ctrl-D. The key never shows
-   up in a command line:
+**Workflows and credentials with n8n's own CLI.** Run it as the user n8n runs as and with n8n's settings,
+in a container with `docker exec`. On the old host, `n8n export:workflow --backup --output=<folder>` and
+`n8n export:credentials --backup --decrypted --output=<folder>`. The second one's files hold **every
+credential in plain text**. On the new host, after `n8c ctl install`,
+`n8n import:workflow --separate --input=<folder>` and
+`n8n import:credentials --separate --input=<folder>`, which encrypts them with the new host's key and
+replaces those of the same ID. Delete the folders on both hosts afterwards. Users, execution history,
+settings and binary data are not carried that way.
 
-```bash
-sudo install -d -m 700 /etc/n8n
-```
+**A key that systemd changes.** n8n gets its encryption key through systemd, which drops every backslash
+and a quote (`'` or `"`) at the start, and a line break ends the key. n8n would run with another key and
+could not read the old credentials. The keys n8n makes itself never hold these characters.
 
-```bash
-sudo sh -c 'umask 077 && cat >/etc/n8n/encryption-key'
-```
+- `adopt` and `export` refuse such a key. `install` refuses one in `/etc/n8n/encryption-key` before it
+  changes anything, with `/etc/n8n/encryption-key holds a backslash, which systemd would change …`.
+- Delete that file, so that `install` makes a new key, and move the credentials decrypted, as above.
+- On a host where n8n already runs with such a key, `install` changes nothing about it, because n8n
+  does not start with another key than its first. It prints a `WARN` line on each run. The key n8n
+  really uses is `encryptionKey` in `/var/lib/n8n/.n8n/config`. Credentials that were saved with the
+  key in the file must be entered again, or moved decrypted as above.
 
-   `install` keeps that key. It sets the file to root:root 600 and the folder to root:n8n 750.
-
-   n8n gets the key through systemd, which changes some keys: it drops every backslash and a quote
-   (`'` or `"`) at the start, and a line break ends the key. n8n would run with another key and could
-   not read the old credentials. `install` refuses such a key before it changes anything, with
-   `/etc/n8n/encryption-key holds a backslash, which systemd would change …`. The keys n8n makes
-   itself never hold these characters. For a key that does:
-
-   - Delete `/etc/n8n/encryption-key`, so that `install` makes a new key.
-   - Do step 2. The credentials then arrive, but n8n cannot read them yet.
-   - Move the credentials decrypted, with n8n's own CLI. On the old host, as the user n8n runs as and
-     with n8n's settings: `n8n export:credentials --backup --decrypted --output=<folder>`. The files
-     hold **every credential in plain text**. On the new host, with its n8n's settings:
-     `n8n import:credentials --separate --input=<folder>`, which replaces the credentials of the same
-     ID and encrypts them with the new key. Delete the folder on both hosts afterwards.
-
-   On a host where n8n already runs with such a key, `install` changes nothing about it, because n8n
-   does not start with another key than its first. It prints a `WARN` line on each run. The key n8n
-   really uses is `encryptionKey` in `/var/lib/n8n/.n8n/config`. Credentials that were saved with the
-   key in the file must be entered again, or moved decrypted as above.
-
-2. **The database, from Postgres to Postgres.** Stop n8n on the old host, so that the dump is one
-   point in time. Dump the old database in custom format:
-
-```bash
-pg_dump -Fc --no-owner --no-acl -h <old db host> -U <old db user> -d <old db name> -f /tmp/n8n.dump
-```
-
-   Copy `/tmp/n8n.dump` to the new host. After `n8c ctl install` has finished there, replace the
-   empty database that n8n created at its first start. `<database>` and `<user>` are the
-   `postgres` values of the config:
-
-```bash
-sudo systemctl stop n8n
-```
-
-```bash
-sudo -u postgres dropdb <database>
-```
-
-```bash
-sudo -u postgres createdb -O <user> <database>
-```
-
-```bash
-sudo -u postgres pg_restore --no-owner --no-acl --role=<user> -d <database> /tmp/n8n.dump
-```
-
-```bash
-sudo systemctl start n8n
-```
-
-   Then run `sudo n8c ctl install --dry-run`: if it lists a step for the new database, run
-   `sudo n8c ctl install` once more. Run `sudo n8c ctl status`, log in with an account of the old
-   host, and run `sudo n8c ctl backup` once the data is in.
-
-3. **SQLite.** `n8c ctl` uses Postgres and does not convert SQLite. n8n's own CLI can export
-   workflows and credentials (`n8n export:workflow --backup --output=<folder>`,
-   `n8n export:credentials --backup --output=<folder>`) and import them on the new host
-   (`n8n import:workflow --separate --input=<folder>`,
-   `n8n import:credentials --separate --input=<folder>`). It must run with n8n's settings there,
-   and with the same encryption key. Users, execution history and settings are not carried that
-   way.
-4. **Other files in n8n's user folder** are not covered here: binary data kept on disk and
-   community nodes. qdrant's collections can move with a qdrant snapshot.
+**A key of your own on a new host.** `install` keeps a key that is in `/etc/n8n/encryption-key` before it
+runs (one line, root, mode 600). `restore` replaces it with the one in the backup.
 
 ## 5. If something fails
 
@@ -245,20 +249,30 @@ sudo systemctl start n8n
 | `` `nginx -T` failed (exit <code>): … `` | Run `sudo nginx -t` to see why. Fix nginx's config and run discover again, or add the nginx block by hand |
 | `… proxy_pass <target> names its target with a variable …` in the nginx comment | Find the server that proxies to n8n by hand and add the nginx block from it |
 | `qdrant.sha256` open, with a download URL | The running qdrant is not a version n8c knows. Download that file, run `sha256sum` on it, and put the digest there. Or set `qdrant.version` to 1.18.1 and use the digest in [example.yaml](example.yaml) |
-| `ERROR preflight: /etc/n8n/encryption-key holds a backslash, which systemd would change …` (from `install`, exit 1) | The old key has a character that does not reach n8n as it is. Section 4, step 1 |
+| `backup.qdrant.storagePath` or `snapshotsPath` open, `discover could not tell …` | The reason is in the comment: a config file of qdrant that is a link, is not valid YAML, has a value that is no text or is not there any more, or an environment, command line or working folder that could not be read. Look the folder up in qdrant's config and put its absolute path there |
+| `backup.qdrant.snapshotsPath` open, `it keeps its snapshots in S3` | n8c takes a snapshot from a folder. Set `snapshots_storage: local` in qdrant's config and restart it, or delete `backup.qdrant` |
+| The same two open, `found … but it has no folder collections in it` or `but it is not a folder` | The config may have changed since qdrant started. Restart qdrant and run discover again, or put the right folder there |
+| The same two open, `but its unit gives qdrant another folder under that name` | The unit has `PrivateTmp=`, `BindPaths=` or a like setting over that folder. Keep qdrant's folders where the host sees them, or delete `backup.qdrant` |
+| The same two open, `found …, which n8c does not take: …` | The reason says what is wrong, such as `must not be in storagePath, which a restore replaces`. Set another folder in qdrant's config, restart qdrant and run discover again, or delete `backup.qdrant` |
+| `backup.qdrant.unit` open | The unit's name has a character that n8c does not take. Rename the unit |
+| `backup.qdrant.httpPort` open | qdrant does not listen on 127.0.0.1, where n8c asks it. Have it listen there too |
+| `backup.qdrant is left out: …` in the `backup` block | No systemd unit of this host runs that qdrant. n8c cannot back it up |
+| `` `n8c ctl backup` would stop at this qdrant … `` or `` `n8c ctl restore` and `rollback` would refuse … `` | Do what the reason says ([backup-restore.md](backup-restore.md), section 1a), or delete `backup.qdrant` |
+| `config: backup.qdrant: cannot stand beside the qdrant block, …` (exit 2) | Keep `backup.qdrant` on the host with your qdrant, and the `qdrant` block for an install on a clean host |
+| `ERROR preflight: /etc/n8n/encryption-key holds a backslash, which systemd would change …` (from `install`, exit 1) | The old key has a character that does not reach n8n as it is. Section 4, "A key that systemd changes" |
 | `config: <key>: still FILL IN; …` (exit 2) | Put in the value the comment above `<key>` asks for |
 | `config: n8n.domain: must be a host name, not an IP address` (exit 2) | Put the host name of n8n's editor URL there |
 | `config: <key>: …` (exit 2) | The value is not one `n8c ctl` takes. The message says why |
 
 ## 6. Known limits
 
-- The data is not moved: the config is a config, not a migration (section 4). `adopt` takes over a host
-  that fits ([adopt.md](adopt.md)).
+- The data is not moved: the config is a config, not a migration. `export` and `adopt` do that (section 4).
 - Values n8n reads from `N8N_CONFIG_FILES` or from `_FILE` variables are not read. The header says
   when n8n uses them.
 - A Postgres on another host, queue mode and an IPv6-only listen address have no place in the
   config. The header says so, and the values are left open or set to `n8c ctl`'s.
 - `qdrant.sha256` is known only for the versions in n8c's list (1.18.1).
+- When several qdrants run, the file describes the one that answers on the lowest port.
 - On a host with n8n in Docker, the ports the container publishes are not read.
 - A command stuck in uninterruptible sleep (for example `ps` on a hung NFS mount) cannot be stopped,
   even by SIGKILL. discover then waits for it.

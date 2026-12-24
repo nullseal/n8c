@@ -25,6 +25,8 @@ export interface Action {
    * the run replaces, so only the end or a failure is a good place to stop.
    */
   holds?: boolean;
+  /** With `holds`: what is down meanwhile, for the line that answers a signal. Default n8n. */
+  down?: string;
 }
 
 /**
@@ -63,7 +65,9 @@ export interface ActionWatch {
   /** The name of the signal that asked the run to stop, or null. */
   stopRequested(): string | null;
   /** Called when an action that `holds` begins: a signal no longer stops the run. */
-  hold?(): void;
+  hold?(what?: string): void;
+  /** The host is whole again after a `hold`, and another run follows: a signal may stop that one. */
+  release?(): void;
 }
 
 /**
@@ -90,7 +94,7 @@ export async function runActions(
     opts.watch?.starting(a.name);
     if (a.holds && !held) {
       held = true;
-      opts.watch?.hold?.();
+      opts.watch?.hold?.(a.down);
     }
     opts.log.info(`run   ${a.name}`);
     try {

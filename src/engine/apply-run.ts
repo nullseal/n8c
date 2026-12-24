@@ -18,7 +18,10 @@ export interface ApplyOptions {
 }
 
 const errorText = (e: any): string => String(e?.message ?? e);
-export const NOUN: Record<string, string> = { workflows: 'workflow', credentials: 'credential', prompts: 'prompt', promptContents: 'prompt content' };
+export const NOUN: Record<string, string> = { workflows: 'workflow', credentials: 'credential', prompts: 'prompt', promptContents: 'prompt content', dataTables: 'data table' };
+
+// The kinds whose n8n IDs an apply records.
+export type MappedKind = TouchedKind | 'dataTables';
 
 // n8n may have carried the call out: the connection was lost, it timed out, or a 5xx
 // came back. A failed move of a new item says itself what became of it (see v2.ts).
@@ -38,7 +41,7 @@ const OTHER_VERSION_AFTER = 10_000;
 const AGAIN = '`n8c plan` and `n8c apply` again: the plan lists this workflow until n8n confirms that it runs.';
 
 // The progress could not be saved: ends the apply, where any other error ends one row.
-class ProgressError extends Error {}
+export class ProgressError extends Error {}
 // An error of one row told in other words; one that ends the apply stays as it is.
 export const explained = (e: unknown, text: string): unknown => (e instanceof ProgressError ? e : new Error(text, { cause: e }));
 
@@ -58,7 +61,7 @@ export class ApplyRun {
   readonly store: Store;
   readonly state: State;
   readonly opts: ApplyOptions;
-  readonly mapping: Record<TouchedKind, Record<string, any>>;
+  readonly mapping: Record<MappedKind, Record<string, any>>;
   // The environment with the IDs this run knows: files are read and references resolved
   // through it, so a workflow made a moment ago is found.
   readonly ctx: EntityContext;
@@ -68,6 +71,7 @@ export class ApplyRun {
   static async open(store: Store, ctx: EntityContext, state: State, opts: ApplyOptions): Promise<ApplyRun> {
     return new ApplyRun(store, ctx, state, opts, {
       workflows: { ...(await ctx.getDefinitions('workflows')) }, credentials: { ...(await ctx.getDefinitions('credentials')) },
+      dataTables: { ...(await ctx.getDefinitions('dataTables')) },
     });
   }
   private constructor(store: Store, ctx: EntityContext, state: State, opts: ApplyOptions, mapping: ApplyRun['mapping']) {
@@ -100,7 +104,7 @@ export class ApplyRun {
   }
   hasFailed(row: Resource): boolean { return this.failures.has(`${row.kind} ${row.localId}`); }
   // `workflow "A" and credential "B" failed`, or undefined when none of them did.
-  failedOf(refs: [kind: TouchedKind, localId: string][]): string | undefined {
+  failedOf(refs: [kind: MappedKind, localId: string][]): string | undefined {
     const names = new Set(refs.map(([kind, localId]) => this.failures.get(`${kind} ${localId}`)).filter((n) => n !== undefined));
     return names.size ? `${[...names].join(' and ')} failed` : undefined;
   }
@@ -172,7 +176,7 @@ export class ApplyRun {
   }
 
   // Into the store first: an ID that only this process knows is lost when it stops.
-  async saveId(kind: TouchedKind, localId: string, value: unknown): Promise<void> {
+  async saveId(kind: MappedKind, localId: string, value: unknown): Promise<void> {
     const { [localId]: _old, ...next } = this.mapping[kind];
     if (value !== undefined) next[localId] = value;
     await this.saveDefinitions(kind, next);
@@ -242,6 +246,16 @@ export class ApplyRun {
     await this.store.withTransaction((s) => this.store.upsertLive(row.kind, [doc], s));
     await this.finish(row);
   }
+  // The row fails, and yet n8n has this: the release holds it.
+  async sent(row: Resource, doc: Doc): Promise<void> {
+    await this.store.withTransaction((s) => this.store.upsertLive(row.kind, [doc], s));
+    this.toRelease();
+    await this.save();
+  }
+  private toRelease(): void {
+    this.state.release ??= {};
+    if (this.opts.message !== undefined) this.state.release.message = this.opts.message;
+  }
   async removed(row: Resource): Promise<void> {
     if (Object.hasOwn(this.mapping, row.kind)) await this.saveId(row.kind as TouchedKind, row.localId, undefined);
     const rest = (await this.store.getLive(row.kind)).filter((d) => d.localId !== row.localId);
@@ -252,8 +266,7 @@ export class ApplyRun {
     row.appliedAt = this.applied.at;
     delete row.startedAt;
     this.applied.ok.push(row.localId);
-    this.state.release ??= {};
-    if (this.opts.message !== undefined) this.state.release.message = this.opts.message;
+    this.toRelease();
     await this.save();
   }
 }

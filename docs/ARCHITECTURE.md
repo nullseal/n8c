@@ -10,12 +10,12 @@ re-check those when that code changes. The diagrams use Mermaid 11 syntax, which
 
 | Term | Meaning |
 |---|---|
-| kind | `workflows`, `credentials`, `prompts`, `promptContents` (folder `prompt-contents/`); one descriptor each in `src/entities/` |
+| kind | `workflows`, `credentials`, `dataTables` (folder `data-tables/`), `prompts`, `promptContents` (folder `prompt-contents/`); one descriptor each in `src/entities/` |
 | localId | env-neutral id of an entity: its folder name under `n8c/<kind>/`, never the n8n id |
 | environment | one n8n with its own database, env file and n8n ids, chosen with `-e <name>`; the **default environment** is `defaultEnv` in `n8c.config.json` (`default` when absent). Every environment shares one tree of files |
 | overlay | `n8c.overlay.<env>.ts` next to `n8c.config.json`: what differs in one environment (diagram 16) |
-| token | `{{n8c:workflow:<localId>}}`: how a file names another workflow; replaced by the environment's n8n id when a body is compared or pushed |
-| definitions | per-env mapping localId → n8n id (credentials: `{ id, name, updatedAt }`; workflows: the id string); also three records of what an apply learned about a workflow, each under its own kind: `refusedDescriptions` (a description an n8n refused), `refusedSettings` (a `settings.timeSavedMode` an n8n refused) and `unstartedWorkflows` (a published workflow whose start was not confirmed: `failed` or `unclear`) |
+| token | `{{n8c:workflow:<localId>}}`: how a file names another workflow; replaced by the environment's n8n id when a body is compared or pushed. `{{n8c:dataTable:<localId>}}` does the same for the data table a node names (diagram 20) |
+| definitions | per-env mapping localId → n8n id (credentials: `{ id, name, updatedAt }`; workflows and data tables: the id string); also three records of what an apply learned about a workflow, each under its own kind: `refusedDescriptions` (a description an n8n refused), `refusedSettings` (a `settings.timeSavedMode` an n8n refused) and `unstartedWorkflows` (a published workflow whose start was not confirmed: `failed` or `unclear`) |
 | live doc | the last applied or pulled body of an entity, as stored in the DB |
 | version, generation | a snapshot of one kind's live docs under a `versionId`; one apply or pull snapshots every kind under the same `versionId`, which `n8c list` shows as one generation |
 | state file | `.states/n8c.state.json` (env `default`) or `.states/n8c.state.<env>.json`: the frozen plan, the environment, n8n host and database it was made for (`target`), its server baseline and the apply result; apply rewrites it after every step |
@@ -41,6 +41,7 @@ re-check those when that code changes. The diagrams use Mermaid 11 syntax, which
 17. [Apply: the order of work](#17-apply-the-order-of-work)
 18. [Resuming an apply](#18-resuming-an-apply)
 19. [`n8c ctl`: the server tool](#19-n8c-ctl-the-server-tool)
+20. [Data tables](#20-data-tables)
 
 ## 1. Command and data flow
 
@@ -125,7 +126,7 @@ flowchart TD
     SET --> ACT
     DESC --> ACT
     OTH --> ACT
-    ACT["activeChanged: the file's<br/>active flag differs<br/>from the server's"] --> DEC{"a node not identical,<br/>a field reported,<br/>or activeChanged?"}
+    ACT["tags, where the files name them<br/>and n8n reports them (tagChange).<br/>activeChanged: the file's<br/>active flag differs<br/>from the server's"] --> DEC{"a node not identical,<br/>a field reported,<br/>or activeChanged?"}
     DEC -->|"yes"| CHG["changed: nodes + fields,<br/>setActive = file value<br/>if activeChanged"]
     CHG --> SPL["splitChanges against the version<br/>last applied here (the live doc):<br/>changes in your files / changed on n8n;<br/>no such version: one group"]
     PW --> KEPT["removedFromFiles: what the last applied<br/>version had, the files no longer have<br/>and n8n has. Cleared where n8n lets it be,<br/>else kept: listed, not a change"]
@@ -174,11 +175,16 @@ flowchart TD
   there is nothing to compare. A workflow that `unstartedWorkflows` names, that the files want active and
   that would otherwise be identical is planned as an update with the one part `triggers not started` or
   `start of triggers not confirmed` (diagram 17).
+- Tags are compared by name, as sorted lists, and only where both sides say something: files without `tags`
+  leave n8n's alone, and an n8n with tags turned off answers workflows without any (`tagsUnknown`: one
+  warning). The list `pullFromServer` reads already holds each workflow's tags, so they cost no request.
+  The names an apply adds and removes are on the row (`tags`). A workflow whose tags alone differ and whose
+  last start is not confirmed is planned with both parts, so apply sends it whole.
 - A plan warns about a workflow n8n would refuse to publish: an active workflow whose enabled Execute
   Workflow node calls a workflow that is inactive, or excluded or without a folder here and shown inactive
   by n8n (`unpublishable` in `state.ts`).
 
-**Source:** `src/engine/plan.ts` (`planAgainstServer`, `planDiff`, `splitChanges`, `normalizeCredentials`, `diffPushedFields`), `src/engine/apply.ts` (`readTree`, `buildDocs`), `src/entities/workflow.ts` (`pullFromServer`, `prepareWorkflow`, `removedFromFiles`, `WRITABLE`, `WRITABLE_SETTINGS`), `src/engine/cred-map.ts` (`credIdMap`), `src/layout.ts` (`stripManagedMarker`), `src/checksum.ts`, `src/engine/build.ts` (`buildSources`), `src/engine/state.ts` (`computePlan`, workflows block).
+**Source:** `src/engine/plan.ts` (`planAgainstServer`, `planDiff`, `splitChanges`, `normalizeCredentials`, `diffPushedFields`), `src/engine/apply.ts` (`readTree`, `buildDocs`), `src/entities/workflow-tags.ts` (`tagChange`), `src/entities/workflow.ts` (`pullFromServer`, `prepareWorkflow`, `removedFromFiles`, `WRITABLE`, `WRITABLE_SETTINGS`), `src/engine/cred-map.ts` (`credIdMap`), `src/layout.ts` (`stripManagedMarker`), `src/checksum.ts`, `src/engine/build.ts` (`buildSources`), `src/engine/state.ts` (`computePlan`, workflows block).
 
 ## 3. Apply and destroy
 
@@ -421,7 +427,7 @@ classDiagram
     class MongoStore {
         capabilities promptContents, backup
         collections, PREFIX default n8c_
-        PREFIX workflows, prompts,
+        PREFIX workflows, prompts, data_tables,
         credentials, prompt_contents hold
         live docs, mode live, and version
         docs tagged versionId
@@ -502,7 +508,7 @@ exploded one (a `nodes/` folder) the body is assembled from `metadata.json` and 
 
 ```mermaid
 flowchart TD
-    W1["pull, restore: exportDocs writes flat:<br/>metadata.json with the name and<br/>any description + apply.ts with the<br/>rest, from materializeWorkflowSource"]
+    W1["pull, restore: exportDocs writes flat:<br/>metadata.json with the name, any<br/>description and any tags + apply.ts with<br/>the rest, from materializeWorkflowSource"]
     W2["n8c create workflow: flat scaffold<br/>n8c create node: adds nodes/{uuid}/<br/>with metadata.json, apply.ts and<br/>comment-only code.ts, connection.ts"]
     W1 --> RE
     W2 --> RE
@@ -510,8 +516,9 @@ flowchart TD
     Q -->|"no: flat"| FA["import the apply.ts default<br/>export: a value, or a function<br/>called with { env, vars } and awaited"]
     FA --> FDESC{"body has no description<br/>but metadata.json has one?"}
     FDESC -->|"yes"| FCOPY["copy it into the body"]
-    FDESC -->|"no"| FUNIT
-    FCOPY --> FUNIT{"a node whose id has<br/>codeByNode built code?"}
+    FDESC -->|"no"| FTAGS
+    FCOPY --> FTAGS["tags: metadata.json's, or none.<br/>Those apply.ts returns are dropped"]
+    FTAGS --> FUNIT{"a node whose id has<br/>codeByNode built code?"}
     FUNIT -->|"yes"| FCODE["its parameters.jsCode =<br/>the built code, as in<br/>the exploded layout"]
     FUNIT -->|"no"| FBODY["body = what apply.ts returns<br/>metadata.json supplies<br/>the display name"]
     FCODE --> FBODY
@@ -533,6 +540,11 @@ flowchart TD
   description wins over the `metadata.json` one, so an edit there would otherwise do nothing. A description
   deleted from a flat workflow's files is left as it is on n8n, since `diffPushedFields` skips keys the file
   does not set; `""` clears it.
+- Tags are read from `metadata.json` in both layouts. The export writes those the document names; an empty
+  list only where the files declared tags already, so files that never named any still leave n8n's alone;
+  and where the document says nothing (a release by an older n8c, an n8n with tags turned off) it keeps
+  what the files declare (`tagsForFile`). A difference in tags alone rewrites `metadata.json` and nothing else
+  (the verdict `tags` in `planExport`), whatever the source reads.
 - `codeByNode` (diagram 11) replaces a target node's `jsCode` in both layouts. `pull` and `restore` always write
   the flat one, so a unit must still apply there, or its edits would stop deploying after either.
 - In the exploded layout, a `credentials.ts` replaces the node's `metadata.json` credentials.
@@ -598,6 +610,11 @@ flowchart TD
 - A restored version holds bodies from before references were resolved (tokens), or, in a release made by an
   older n8c, raw ids. Both are read. Files the restore keeps are listed as not restored, and a
   `restore --apply` then stops before it plans, exit 1 (`--force` restores those too).
+- A workflow's document in a release says which tags the workflow had. `recordTags` brings every live
+  document up to date with n8n's list before an apply writes the release, also those of workflows it did not
+  send. Tags the files name are in `tags`; those of a workflow whose files name none are in `tagsOnN8n`,
+  which a restore uses only where the files name tags by now (`storedTags`): so it can take off tags that
+  were added since, and never adds a list to files that had none.
 
 **Source:** `src/engine/apply-state.ts` (`writeRelease`), `src/engine/pull.ts` (`isKindChanged`, `commitPullGeneration`), `src/version.ts` (`nextVersionId`), `src/cli.ts` (`finishApply`, `readGenerations`, `groupByGeneration`, `resolveGenerationRef`, `renderGeneration`, `printUnitOverrides`; list, pull, restore and drop handlers), `src/engine/build.ts` (`buildSources`, `unitOverrides`), `src/engine/list.ts` (`listEntity`), `src/engine/transfer.ts` (`planVersion`, `planExport`, `writeExport`), `src/store/*` (`createSnapshot`, `markActive`, `listVersions`, `getVersion`, `dropVersion`).
 
@@ -667,7 +684,8 @@ sequenceDiagram
 What a stopped apply made is covered too: every n8n answer is recorded as the new baseline
 (`recordFact`), and ids that existed when the plan was made are kept in `state.known`, so what an unclear
 create made is told from what was there before (diagram 18). The baseline is refreshed after every apply, even a partial one, so a retry does not see this apply's
-own writes as drift. `apply --force` plans fresh and skips the gate. The retry skips the rows that
+own writes as drift. n8n leaves a workflow's `updatedAt` as it is when its tags change, so the gate does not see
+that. `apply --force` plans fresh and skips the gate. The retry skips the rows that
 attempt already applied (diagram 3), but the gate still compares their entities with the refreshed
 baseline.
 
@@ -828,6 +846,7 @@ flowchart TD
     ASK -->|"anything but<br/>y or yes"| ABORT["pull aborted,<br/>nothing changed"]
     ASK -->|"y or yes"| W
     subgraph P1["Phase 1: fetch every kind, no version written yet"]
+        DT["data tables: pullEntity<br/>dataTable.pullFromServer (diagram 20)<br/>putDefinitions + putLive. Refused by n8n:<br/>what is stored stays"] --> W
         W["workflows: pullEntity<br/>workflow.pullFromServer<br/>(listWorkflows with descriptions,<br/>one GET per workflow, diagram 15)<br/>putDefinitions + putLive<br/>(what the overlay excludes keeps<br/>its id and document)<br/>workflowRefs token: toTokens"]
         PR["prompts: pullPromptsFromNodes<br/>putLive (diagram 12)"]
         PC["prompt-contents, mongodb only:<br/>pullEntity, no server:<br/>getLive, then putLive"]
@@ -885,6 +904,8 @@ flowchart TD
   imports it (known limit).
 - `--force` writes what pull otherwise keeps, with tokens outside the default environment, and deletes none.
 - Prompt-contents is skipped on sqlite (diagram 12).
+- Data tables are pulled first, because a pulled workflow names them by the localIds that gives. A line is
+  printed only where there are some, or where the API key may not list them.
 - Workflows always export to the flat layout, even when their folder was exploded before; a `src/{unit}`
   still applies to them (diagram 7).
 
@@ -1033,6 +1054,11 @@ flowchart TD
   `X-RateLimit-Reset`, else 10 seconds, each wait kept between 1 second and 2 minutes, and gives up after 5
   waits for one request. Requests that run at the same time share one wait (`pause`), with one line on
   stderr. The wait and the clock can be handed in (`ClientOptions`), which the tests do.
+- Tags have endpoints of their own, the same from n8n 2.0 on: `listTags`, `createTag` and `setWorkflowTags`
+  (`PUT /workflows/{id}/tags`, which replaces the list). A workflow body with `tags` is refused. n8n answers
+  409 "Tag already exists" to every name it cannot create, also one that is empty or longer than 24
+  characters, so `tagProblems` checks the names before anything is sent. An archived workflow takes tags;
+  n8c leaves it as it is, as for every other difference.
 - `publicationStatus` reads `GET /workflows/{id}/publication-status` (n8n 3.7+). It returns nothing when
   this n8n does not report: before 3.7 the path belongs to `GET /workflows/{id}/{versionId}`, which answers
   404 "Version not found", and from 3.7 on n8n answers 404 where it starts triggers before it answers a
@@ -1110,14 +1136,16 @@ may name it. So `carryOut` sends in this order.
 
 ```mermaid
 flowchart TD
-    C1["1. credentials: create or update<br/>(sendCredential; a new one through ApplyRun.create)<br/>its id is saved as soon as n8n returns it"] --> P1
+    C1["1. credentials: create or update<br/>(sendCredential; a new one through ApplyRun.create)<br/>its id is saved as soon as n8n returns it"] --> DT
+    DT["data tables: created, renamed, extended<br/>(sendTable, diagram 20)"] --> P1
     P1["2. prompts and prompt contents that name no<br/>workflow created in this apply: upsertLive,<br/>or removed; their deletes too"] --> SH
     SH["3. createShells: each new workflow is made as an<br/>unpublished shell: name, no nodes, its staticData.<br/>No description: n8n 2.17 to about 2.41 refuse one here.<br/>Its id is saved at once"] --> P2
     P2["4. prompts that name a workflow created in this apply:<br/>resolved with the new ids, then written"] --> S1
     S1["5. send every workflow n8n does not run: its content,<br/>with an errorWorkflow held back until that workflow is<br/>published, and the call that closes a circle disabled"] --> S2
     S2["6. in publish order, called workflows first<br/>(publishOrder): a workflow n8n runs is updated,<br/>a new one is activated (published) if it has an<br/>enabled trigger other than the manual one"] --> CMP
     CMP["complete(): a workflow sent in part is sent again<br/>as soon as everything it waited for is published:<br/>the disabled call of a circle, the held back errorWorkflow.<br/>Run after every workflow of step 6"] --> S3
-    S3["7. workflows that are to be inactive: deactivate<br/>(unpublish), then send their content"] --> D1
+    S3["7. workflows that are to be inactive: deactivate<br/>(unpublish), then send their content"] --> TG
+    TG["workflows whose tags alone change: setWorkflowTags.<br/>Any other workflow gets its tags right after its last<br/>content or publish in steps 5 to 7 (finish)"] --> D1
     D1["8. workflow deletes: unpublish, then archive<br/>(n8n 2.15 and later) or delete for good"] --> D2
     D2["9. credential deletes"] --> REL
     REL["10. one release: every kind snapshotted under one<br/>versionId, written once, at the end"]
@@ -1138,6 +1166,13 @@ flowchart TD
   content once every member of the circle is published. A workflow n8n already runs never needs this.
 - `staticData` is sent only for a workflow this plan created and that never ran; n8n's runtime state of a live
   workflow is never sent back.
+- Tags (`Tags` in `apply-tags.ts`) are found by name in one list per apply, and made when n8n has none of that
+  name; a 409 on a create reads the list once more, because someone else may have made it. A 403, or a 404 on
+  the list, is asked once and told on every row that needs it; a key that may only not create tags still sets
+  those that exist. A workflow whose tags could not be set is deployed all the same, and what calls it goes
+  on: its row fails only at the end, and the release holds what was sent, with the tags n8n has
+  (`ApplyRun.sent`). No tag is ever renamed
+  or deleted.
 - Which references block publishing comes from the plan: `refs.blocksPublish` of each row records the
   workflows an enabled Execute Workflow node calls by fixed id; `refs.errorWorkflow` the one
   `settings.errorWorkflow` names. No body or value is stored.
@@ -1156,7 +1191,7 @@ flowchart TD
   the plan is applied again, is published again (`stopped` in `readWorkflows`): n8n unpublishes a workflow
   whose start it gives up on, and before 2.40 one whose update it refuses.
 
-**Source:** `src/engine/apply-state.ts` (`carryOut`, `sendCredential`), `src/engine/apply-workflows.ts` (`readWorkflows`, `createShells`, `sendWorkflows`, `orderOf`, `deleteWorkflows`, `stillNamedBy`, `markDescription`, `markSetting`, `markStart`), `src/engine/apply-run.ts` (`ApplyRun`: `create`, `call`, `change`, `patiently`, `confirmStarted`, `done`, `removed`), `src/cli.ts` (`unconfirmedWarning`), `src/engine/publish-order.ts` (`publishOrder`), `src/entities/workflow.ts` (`preparePush`), `src/engine/state.ts` (`resolvePromptDocs`), `src/engine/plan.ts` (`refsOf`).
+**Source:** `src/engine/apply-state.ts` (`carryOut`, `sendCredential`), `src/engine/apply-workflows.ts` (`readWorkflows`, `createShells`, `sendWorkflows`, `orderOf`, `deleteWorkflows`, `stillNamedBy`, `markDescription`, `markSetting`, `markStart`), `src/engine/apply-tags.ts` (`Tags`), `src/engine/apply-run.ts` (`ApplyRun`: `create`, `call`, `change`, `patiently`, `confirmStarted`, `done`, `removed`), `src/cli.ts` (`unconfirmedWarning`), `src/engine/publish-order.ts` (`publishOrder`), `src/entities/workflow.ts` (`preparePush`), `src/engine/state.ts` (`resolvePromptDocs`), `src/engine/plan.ts` (`refsOf`).
 
 ## 18. Resuming an apply
 
@@ -1210,8 +1245,10 @@ parser, messages and exit codes (0, 1, 2). The server binary starts from `src/se
   refusal on Node.js (`SERVER_BINARY_ONLY`), and `mutating`, the flow every command that changes the
   host shares: a dry run, or the lock, the plan and the question, the run log, the run.
 - `src/ctl/commands/`: one file per command. `install` runs steps; `backup`, `restore`, `upgrade`,
-  `rollback` and `adopt` run actions; `status` and `discover` only read. `adopt-preflight.ts` holds
-  what `adopt` reads and refuses before it changes anything.
+  `rollback`, `adopt` and `export` run actions; `status` and `discover` only read. `adopt-preflight.ts`
+  holds what `adopt` reads and refuses before it changes anything, and the part of it that `export` shares.
+  `adopt-qdrant.ts` and `adopt-qdrant-preflight.ts` are the same pair for a qdrant, and `adopt-common.ts`
+  has what both use.
 - `src/ctl/core/`, what every command uses:
   - `Runner` (`runner.ts`): every command, file, folder and HTTP request goes through it. Modules never
     touch the system themselves.
@@ -1223,7 +1260,7 @@ parser, messages and exit codes (0, 1, 2). The server binary starts from `src/se
   - The lock (`lock.ts`): an exclusive `flock` on `/run/n8nctl.lock`, taken through util-linux's
     `flock` on a shared descriptor, since Node.js has none of its own.
   - State (`state.ts`): `/var/lib/n8nctl/state.json`, the components and folders `n8c ctl` created, the
-    last upgrade, and an adoption. `pending.ts` keeps the restarts a run still owes a service, and the
+    last upgrade, and an adoption of n8n and one of qdrant. `pending.ts` keeps the restarts a run still owes a service, and the
     record of an unfinished restore or rollback (`unfinished.ts`) and of an unfinished adopt
     (`adoption.ts`).
   - `systemd.ts` writes unit files and reloads systemd, also for one it has not read; `disk.ts` has free
@@ -1254,7 +1291,7 @@ flowchart TD
     PG --> N8N["n8n: user, folders, package (npm install -g),<br/>encryption key, env file, unit, service, readiness"]
     N8N --> QD["qdrant, only with the qdrant block: binary, user, folders,<br/>API key, env file, web ui files, config, unit, service,<br/>readiness, web ui served (web ui: only with qdrant.webUi)"]
     QD --> NG["nginx, only with the nginx block: install nginx,<br/>default site off, vhost n8n, nginx running"]
-    NG --> BK["backup: timer units, backup directory,<br/>backup timer enabled"]
+    NG --> BK["backup: timer units, backup directory, backup timer<br/>enabled; without backup.schedule the directory only,<br/>and the timer of an earlier config is removed"]
     BK --> ST["status report"]
 ```
 
@@ -1268,8 +1305,8 @@ flowchart TD
     D --> T["n8n files: etc-n8n.tar.gz, var-lib-n8n.tar.gz"]
     T --> Q["qdrant, only with the qdrant block:<br/>qdrant.snapshot through the API,<br/>checked against qdrant's sha256"]
     Q --> M["manifest: size and sha256 of each file; flush<br/>them to disk; complete"]
-    M --> P["retention: keep the newest backup.keep complete backups<br/>and the last upgrade's backup; prune the rest<br/>and every incomplete one (only folders<br/>named exactly like a backup)"]
-    F & D & T & Q -->|"a failure"| INC(["exit 1: the backup stays incomplete;<br/>the next good backup prunes it"])
+    M --> P["retention, only with backup.keep: keep the newest backup.keep complete backups<br/>and the last upgrade's backup; prune the rest<br/>and every incomplete one (only folders<br/>named exactly like a backup)"]
+    F & D & T & Q -->|"a failure"| INC(["exit 1: the backup stays incomplete; the next<br/>good backup prunes it, with backup.keep"])
 ```
 
 **Upgrade, and rollback.** Neither is undone by itself: a failure after the package changed prints the
@@ -1348,8 +1385,113 @@ flowchart TD
   adoption that has not finished, only when `n8c ctl`'s unit is in place and enabled and the old unit is
   neither running nor enabled. Otherwise the old folder is copied again, and always after an undo that
   had begun.
-- `adopt` never records a Node.js, qdrant or nginx that was there before: install takes any Node.js of
-  the right major, and the other two are refused by install's own rule when the config has their block.
+- `adopt` never records a Node.js or nginx that was there before: install takes any Node.js of the right
+  major, and an nginx is refused by install's own rule when the config has its block.
   What install's steps install themselves during the take-over, they record as always.
 
-**Source:** `src/ctl/main.ts` (`parseCommandLine`, `run`, `mutating`, `locked`, `runCtl`), `src/server.ts`, `src/cli.ts` (`runCli`), `src/ctl/commands/install.ts` (`installSteps`, `preflight`, `runInstall`), `src/ctl/commands/backup.ts` (`backupPreflight`, `backupActions`, `runBackup`), `src/ctl/commands/upgrade.ts` (`upgradePreflight`, `runUpgrade`), `src/ctl/commands/rollback.ts` (`rollbackPreflight`, `runRollback`), `src/ctl/commands/restore.ts` (`restoreDataActions`, `runRestore`), `src/ctl/commands/adopt.ts` (`adoptActions`, `backActions`, `ctlActions`, `runAdopt`, `runAdoptUndo`), `src/ctl/commands/adopt-preflight.ts` (`adoptPreflight`), `src/ctl/core/adoption.ts`, `src/ctl/core/step.ts` (`runSteps`), `src/ctl/core/action.ts` (`runActions`), `src/ctl/core/interrupt.ts` (`RunGuard`), `src/ctl/core/lock.ts` (`acquireLock`), `src/ctl/core/unfinished.ts`, `src/ctl/core/state.ts`, `src/ctl/core/runner.ts`, `src/ctl/core/real-runner.ts`, `src/ctl/core/fake-runner.ts`, `src/ctl/core/logging-runner.ts`, `src/ctl/modules/*.ts` (`*InstallSteps`), `src/ctl/modules/backup.ts` (`pruneList`).
+**Adopt a qdrant.** With the `qdrant` block in the config and a qdrant on the host that n8c did not install,
+`adopt` takes that over too ([docs/ctl/adopt.md](ctl/adopt.md), section 8). It is a run of its own, with its
+own mark and record, after n8n's; on a host whose n8n is `n8c ctl`'s already it runs alone. The two never
+share a way back: a qdrant that cannot be taken over costs n8n nothing.
+
+```mermaid
+flowchart TD
+    Q{"the qdrant block, a qdrant runs,<br/>and the state has no qdrant?"} -->|"no"| N8N["n8n's run alone, or nothing to adopt"]
+    Q -->|"yes, n8n is by hand too"| BOTH["both preflights; then n8n's run, without the qdrant block"]
+    Q -->|"yes, n8n is n8c ctl's"| PRE
+    BOTH --> PRE["preflight (adopt-qdrant-preflight.ts): the unit, the settings, the address<br/>and ports, the version, the key tried on the running qdrant, free places, disk"]
+    PRE -->|"a problem"| STOP(["exit 1: every problem"])
+    PRE --> SAFE["safety copy backup.directory/adopt-qdrant-&lt;UTC time&gt;: the unit's files;<br/>mark: /var/lib/n8nctl/pending/adopt-qdrant"]
+    SAFE --> READY["the program, the user, the folders, the API key"]
+    READY --> STOPQ["stop and disable the old unit"]
+    STOPQ --> SNAP["n8nctl-qdrant-source: the old qdrant on private ports;<br/>a full snapshot into the safety copy"]
+    SNAP --> LOAD["n8nctl-qdrant-restore loads it into /var/lib/qdrant/storage"]
+    LOAD --> INST["install's qdrant steps: qdrant.service on the old ports"]
+    INST --> FIN(["state gets qdrant and its adoption, the mark goes"])
+    SAFE & READY -->|"a failure"| SAME(["the old qdrant runs as before; exit 1"])
+    STOPQ & SNAP & LOAD & INST -->|"a failure"| BACK["the way back: n8c ctl's qdrant stopped and disabled,<br/>the old unit enabled and started"]
+    BACK --> OLD(["the old qdrant runs again on its own storage; exit 1"])
+    BACK -->|"a failure"| HAND(["the lines to run by hand; the mark stays"])
+```
+
+- The snapshot is taken after the stop, through a transient unit that runs the old program with the old
+  unit's settings and two other ports. One that is taken while clients write would lose what they write
+  between it and the stop. The loader has private ports too, so that half a load never holds a client's data.
+- `loaded` in the mark says that the storage holds the old qdrant's data as of its stop. A run that goes on
+  loads again when the old unit runs, or after an undo that had begun. `loading` tells half a load, which is
+  removed, from data that clients stored, which is set aside as `storage.before-adopt-<UTC time>`.
+- `adopt --undo` takes back the adoption of qdrant first, then n8n's. Over a cut-off undo of a finished
+  adoption, `adopt` stays with `n8c ctl`'s qdrant and loads nothing.
+
+**Export.** `export` writes a backup of an n8n that was installed by hand, for `restore` on another host
+([docs/ctl/export.md](ctl/export.md)). It reads the old host with `adopt`'s own checks and with `discover`,
+and changes nothing there but its folder: no lock, no run log, no config.
+
+- `restore` replaces `/etc/n8n` and `/var/lib/n8n` whole and then sets the role's password to the one in the
+  restored env file. So the export carries the key and the password as a backup does, in
+  `etc-n8n.tar.gz`: the key file, and the env file that `n8nEnv` renders from what `discover` found. Both are
+  made in a `staging` folder below the export, which goes when they are archived.
+- `var-lib-n8n.tar.gz` is n8n's `.n8n`, renamed and given to the user `n8n` by `tar` as it is written.
+- `pg_dump` runs as n8n's own role with the old names; the manifest's `database` is the name it is restored
+  under. `backupFrame` writes the manifest, incomplete first, for `backup` and `export` alike.
+- A failed export is removed, as nothing on that host would ever prune it.
+
+**Source:** `src/ctl/main.ts` (`parseCommandLine`, `run`, `mutating`, `locked`, `runCtl`), `src/server.ts`, `src/cli.ts` (`runCli`), `src/ctl/commands/install.ts` (`installSteps`, `preflight`, `runInstall`), `src/ctl/commands/backup.ts` (`backupPreflight`, `backupFrame`, `backupActions`, `runBackup`), `src/ctl/commands/upgrade.ts` (`upgradePreflight`, `runUpgrade`), `src/ctl/commands/rollback.ts` (`rollbackPreflight`, `runRollback`), `src/ctl/commands/restore.ts` (`restoreDataActions`, `runRestore`), `src/ctl/commands/adopt.ts` (`adoptActions`, `backActions`, `ctlActions`, `runAdopt`, `runAdoptUndo`), `src/ctl/commands/adopt-preflight.ts` (`adoptPreflight`), `src/ctl/commands/export.ts` (`exportPreflight`, `exportActions`, `runExport`), `src/ctl/core/adoption.ts`, `src/ctl/core/step.ts` (`runSteps`), `src/ctl/core/action.ts` (`runActions`), `src/ctl/core/interrupt.ts` (`RunGuard`), `src/ctl/core/lock.ts` (`acquireLock`), `src/ctl/core/unfinished.ts`, `src/ctl/core/state.ts`, `src/ctl/core/runner.ts`, `src/ctl/core/real-runner.ts`, `src/ctl/core/fake-runner.ts`, `src/ctl/core/logging-runner.ts`, `src/ctl/modules/*.ts` (`*InstallSteps`), `src/ctl/modules/backup.ts` (`pruneList`), `src/ctl/commands/adopt-qdrant.ts` (`runQdrantAdopt`, `runQdrantUndo`, `takeActions`, `backActions`, `ownActions`), `src/ctl/commands/adopt-qdrant-preflight.ts` (`handQdrant`, `qdrantPreflight`), `src/ctl/commands/adopt-common.ts`.
+
+## 20. Data tables
+
+n8c keeps the definition of an n8n data table, its name and columns, and never a row. n8n deletes values only
+when a table or a column is deleted, and n8c's client has no call for either, so nothing here can lose one.
+
+```mermaid
+flowchart TD
+    F["n8c/data-tables/{localId}/<br/>apply.ts: name, columns { name, type }<br/>metadata.json: the same name"] --> V{"tableProblems, in validateAll:<br/>names, types, repeats, the two names"}
+    V -->|"a problem"| STOP(["plan refused"])
+    V -->|"ok"| ANY{"any table in the files?"}
+    ANY -->|"no"| NONE(["n8n is asked nothing"])
+    ANY -->|"yes"| L["planTables: listTables<br/>(of n8nProjectId, when set)"]
+    L -->|"403, 404 or 405"| OUT["a warning, no rows. A token for<br/>a table without an id here is<br/>a problem"]
+    L -->|"listed"| FIND{"find: the recorded id is listed?<br/>Else a table of that name<br/>that no other folder has?"}
+    FIND -->|"several"| STOP
+    FIND -->|"none"| CR["create"]
+    FIND -->|"one"| D["tableDiff<br/>(the order of columns aside)"]
+    D -->|"another type, or a name that<br/>differs only in case"| STOP
+    D -->|"a column only n8n has"| KEEP["stays: a warning"]
+    D -->|"another name, a new column,<br/>or found by its name"| UP["update"]
+    D -->|"nothing"| NO["noop"]
+    CR --> AD
+    UP --> AD
+    NO --> AD["adoptTableIds: the ids found, for the<br/>references in this plan's workflows"]
+    AD --> ST["apply, sendTable: n8n's table is read again,<br/>then POST, or PATCH the name, or POST each<br/>missing column. The id is saved at once"]
+    ST --> RT["recordTables, before the release: the live documents<br/>are the definitions of the files that n8n holds"]
+    WF["a workflow node's dataTableId:<br/>{{n8c:dataTable:LOCALID}} or a raw id"] --> RS{"resolveTables,<br/>in prepareWorkflow"}
+    AD --> RS
+    RS -->|"token with an id"| ID["this environment's id"]
+    RS -->|"token of a table<br/>this plan creates"| PEND["pending: sent after the table"]
+    RS -->|"other token"| STOP
+    RS -->|"raw id"| RAW["sent as written; a warning when<br/>n8n does not list it (foreignTables)"]
+```
+
+- The name finds a table once; then its id is recorded, and a new name in the files renames it. A recorded id
+  that n8n no longer lists counts as none: the table is created again, and the workflows that use it are
+  updated in the same apply.
+- `DATA_TABLE_NODES` in `refs.ts` lists the node types whose `dataTableId` is read. Its passes (`resolveTables`,
+  `tablesToTokens`) are apart from the workflow references', which leave that field alone. A locator in the
+  mode `name`, and an expression, are ordinary text.
+- `pull` maps each table to the localId recorded for its id when that has a folder, else to the folder whose
+  definition has its name (an excluded one too), else to the recorded localId or a new UUID. Apply looks for a
+  table the same way: an id recorded for a localId without a folder holds nothing back. Pull turns the ids in
+  workflow nodes into tokens whatever `workflowRefs` says, because no list tells which table a raw id means in
+  another environment; outside the default environment an id it cannot turn into one keeps the workflow from being written.
+- A create whose answer was lost needs no mark in the state file: n8n takes a name once per project, and the
+  next run finds the table by it. n8n before 2.18 ignores `projectId` in a create and makes the table in the
+  API key's personal project; the client sees that in the answer and the row fails, naming the table.
+- Updates go before creates, because a rename may free the name a new table takes. An `update` whose table is
+  gone fails instead of making an empty one. A workflow that uses a table whose create failed is not sent, also
+  where the id n8n lost is still recorded.
+- n8n before 2.19 has no endpoint for columns and answers 404: the row fails, and names the column to add.
+- A table whose folder is gone is no orphan and never a delete row. The next release no longer holds it.
+- `updatedAt` of a table moves with every row that is written, so it is no sign of an edit, and the drift gate
+  (diagram 9) leaves tables out.
+
+**Source:** `src/entities/data-table.ts` (`tableProblems`, `tableDiff`, `tableParts`, `pullFromServer`), `src/engine/data-tables.ts` (`listTables`, `planTables`, `sendTable`, `recordTables`), `src/engine/state.ts` (`computePlan`, `foreignTables`), `src/engine/apply.ts` (`adoptTableIds`, `refOptionsFor`, `tableLines`), `src/engine/refs.ts` (`resolveTables`, `tablesToTokens`), `src/engine/transfer.ts` (`leafParts`, `inForm`), `src/engine/pull.ts` (`tableNames`), `src/n8n/base.ts` (`listDataTables`, `createDataTable`, `renameDataTable`, `addDataTableColumn`).

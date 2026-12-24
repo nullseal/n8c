@@ -200,6 +200,18 @@ export class UpgradeHost extends FakeRunner {
     return super.run(cmd, args, opts);
   }
 
+  /** As `install` leaves the host without `backup.schedule` and `backup.keep`. */
+  byHand(): this {
+    this.files.set(
+      DEFAULT_CONFIG_PATH,
+      this.files.get(DEFAULT_CONFIG_PATH)!.replace(/^ {2}(keep|schedule): .*\n/gm, ""),
+    );
+    const s = JSON.parse(this.files.get(STATE_PATH)!);
+    delete s.components.backupTimer;
+    this.files.set(STATE_PATH, JSON.stringify(s));
+    return this;
+  }
+
   /** The state file's lastUpgrade. */
   lastUpgrade(): UpgradeRecord | undefined {
     return JSON.parse(this.files.get(STATE_PATH)!).lastUpgrade;

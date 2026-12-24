@@ -490,7 +490,7 @@ function patchNodes(wf: Record<string, any>, localId: string, patches: Record<st
 
 // Where replace walks: each role says what its keys hold, null for what replace
 // leaves alone, '*' for any other key and for array items. Keys are never
-// changed. Left alone: meta; ids and types, which n8n reads as names; a prompt's
+// changed. Left alone: meta; a data table's columns, which nodes name too; ids and types, which n8n reads as names; a prompt's
 // key and source; pinData, which is never sent; and a node's name, which is also
 // a key in connections, so changing one without the other would cut the
 // workflow's wires. Expressions that name a node ($('…')) are text and do change,
@@ -499,6 +499,7 @@ const ROLES: Record<string, Record<string, string | null>> = {
   root: { meta: null, '*': 'value' },
   credential: { meta: null, type: null, '*': 'value' },
   prompt: { meta: null, key: null, source: null, '*': 'value' },
+  table: { columns: null, '*': 'value' },
   workflow: { meta: null, connections: null, pinData: null, nodes: 'nodes', nodeGroups: 'groups', '*': 'value' },
   nodes: { '*': 'node' },
   node: { id: null, name: null, type: null, credentials: 'bindings', '*': 'value' },
@@ -508,7 +509,7 @@ const ROLES: Record<string, Record<string, string | null>> = {
   group: { nodeIds: null, '*': 'value' },
   value: { '*': 'value' },
 };
-const ROOT_ROLES: Record<string, string> = { workflows: 'workflow', credentials: 'credential', prompts: 'prompt', promptContents: 'prompt' };
+const ROOT_ROLES: Record<string, string> = { workflows: 'workflow', credentials: 'credential', prompts: 'prompt', promptContents: 'prompt', dataTables: 'table' };
 
 function child(role: string, key: string): string | null {
   const keys = ROLES[role];
@@ -610,7 +611,7 @@ export interface OverlayNode { name: string; credentialTypes: string[]; referenc
 // before the overlay is applied, excluded entities included.
 export interface OverlayTree {
   env: string;                            // names the overlay file in every message
-  ids: Record<string, string[]>;          // kind (workflows, credentials, prompts, promptContents) → localIds
+  ids: Record<string, string[]>;          // kind (workflows, credentials, prompts, promptContents, dataTables) → localIds
   nodes: Record<string, OverlayNode[]>;   // workflow localId → its nodes (nodesOf its body)
   credentialType: Record<string, string>; // credential localId → its type (the body's `type`)
   replaced: string[];                     // replace keys that matched in any body this environment deploys
@@ -677,7 +678,7 @@ export function checkOverlay(overlay: EnvOverlay, tree: OverlayTree): string[] {
 
   for (const id of overlay.exclude ?? []) {
     const kinds = Object.keys(tree.ids).filter((kind) => tree.ids[kind].includes(id));
-    if (!kinds.length) say(['exclude'], `no workflow, credential or prompt has the localId ${q(id)}${hint(id, all, 'check the folder name')}`);
+    if (!kinds.length) say(['exclude'], `no workflow, credential, prompt or data table has the localId ${q(id)}${hint(id, all, 'check the folder name')}`);
     // exclude goes by localId alone, so it would take both out. Renaming a
     // workflow's or credential's folder changes its localId, and n8c would create
     // it on n8n a second time; a prompt's folder can be renamed.

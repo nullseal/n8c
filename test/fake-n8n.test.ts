@@ -137,7 +137,7 @@ test('calls records method, path with query, and the parsed body', async () => {
 
 test('a route the fake has no rule for is 404 naming the method and path', async () => {
   const n8n = one();
-  for (const [method, path] of [['GET', '/api/v1/tags'], ['PATCH', `${W}/x`], ['GET', `${W}/x/y`], ['POST', `${C}/x/transfer`], ['GET', `${C}/schema/httpHeaderAuth`], ['GET', `${W}?limit=5`]]) {
+  for (const [method, path] of [['GET', '/api/v1/variables'], ['DELETE', '/api/v1/tags/x'], ['PATCH', `${W}/x`], ['GET', `${W}/x/y`], ['POST', `${C}/x/transfer`], ['GET', `${C}/schema/httpHeaderAuth`], ['GET', `${W}?limit=5`]]) {
     const r = await call(n8n, method, path);
     assert.equal(r.status, 404, `${method} ${path}`);
     assert.ok(r.body.message.includes(`${method} ${path}`), r.body.message);
@@ -1386,4 +1386,24 @@ test('openapi.yml states the version from 2.49 on', async () => {
     assert.match(text, /^openapi: 3\.0\.0\ninfo:\n/);
     assert.equal(/^info:\n(?: .*\n)*?  x-n8n-version: (.*)\n/m.exec(text)?.[1], stated[v], v);
   }
+});
+
+// ---- Tags
+
+test('tags: names are unique, trimmed and 1 to 24 characters long, and any refusal reads as taken', async () => {
+  const n8n = one();
+  const made = await call(n8n, 'POST', '/api/v1/tags', { name: ' billing ' });
+  assert.deepEqual([made.status, made.body.name], [201, 'billing']);
+  for (const name of ['billing', '', 'x'.repeat(25)]) assert.deepEqual(await call(n8n, 'POST', '/api/v1/tags', { name }), { status: 409, body: { message: 'Tag already exists' } });
+  assert.deepEqual((await call(n8n, 'GET', '/api/v1/tags')).body, { data: [made.body], nextCursor: null });
+});
+
+test('setting tags replaces them, shows in every answer, and changes neither updatedAt nor the version', async () => {
+  const n8n = one();
+  const tag = (await call(n8n, 'POST', '/api/v1/tags', { name: 'x' })).body;
+  const w = (await call(n8n, 'POST', W, { name: 'A', nodes: [], connections: {}, settings: {} })).body;
+  assert.deepEqual(w.tags, []);
+  assert.deepEqual((await call(n8n, 'PUT', `${W}/${w.id}/tags`, [{ id: tag.id }])).body, [tag]);
+  assert.deepEqual([(await call(n8n, 'GET', `${W}/${w.id}`)).body, (await call(n8n, 'GET', `${W}/${w.id}/tags`)).body], [{ ...w, tags: [tag] }, [tag]]);
+  for (const ids of [[{ id: 'nope' }], [{ id: tag.id }, { id: tag.id }]]) assert.equal((await call(n8n, 'PUT', `${W}/${w.id}/tags`, ids)).status, 404);
 });

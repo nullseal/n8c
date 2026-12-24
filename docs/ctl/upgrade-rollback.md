@@ -180,8 +180,12 @@ see the end of section 4 of [backup-restore.md](backup-restore.md).
 
 ## 4. The rollback point and retention
 
+`upgrade` always takes a backup first, and `rollback` uses it. Neither needs `backup.schedule` or
+`backup.keep`; both need `backup.directory`. Without `backup.keep` no backup is deleted at all, and the
+rest of this section does not apply.
+
 The state file `/var/lib/n8nctl/state.json` keeps only the last upgrade. Its backup stays until the
-next upgrade names another, even with `backup.keep: 1`; each nightly backup then prints
+next upgrade names another, even with `backup.keep: 1`; each later backup then prints
 `kept <name> (the backup of the last upgrade; rollback uses it)`. So there is at most one backup
 more than `backup.keep`. Older rollback points can still be used by name while they exist.
 
@@ -223,9 +227,9 @@ Keep the output and the log `/var/log/n8nctl/<time>-<command>.log` of any failed
 | `ERROR preflight: n8n X is not in the npm registry` | A typo, or the version was withdrawn |
 | `ERROR preflight: install step "<step>" is not done: …` and `the host does not match the config; run \`n8c ctl install\` first …` | Run `sudo n8c ctl install --dry-run`, then `sudo n8c ctl install`, then the upgrade again |
 | `ERROR preflight: pg_dump --schema-only as <user> fails: …` | The n8n role cannot dump its database; a backup would fail too |
-| `ERROR preflight: not enough free disk on <mount> for the upgrade: needs about N MB …` | Free space, or lower `backup.keep` and run `backup` once |
+| `ERROR preflight: not enough free disk on <mount> for the upgrade: needs about N MB …` | Free space, or set or lower `backup.keep` and run `backup` once |
 | `ERROR preflight: cannot write n8n.version into <path>: …` | The `version:` line in `n8n:` must be a plain `version: x.y.z` (quotes and a comment are fine), directly in a block-style `n8n:` mapping, once |
-| `ERROR upgrade failed at "<step>": …` then `ERROR nothing was changed; n8n was started again` | Failed at the stop, in the backup or at the state record: n8n runs as before. A `backup incomplete: <folder>` line names a folder the next backup deletes. Fix the cause, upgrade again |
+| `ERROR upgrade failed at "<step>": …` then `ERROR nothing was changed; n8n was started again` | Failed at the stop, in the backup or at the state record: n8n runs as before. A `backup incomplete: <folder>` line names a folder that the next backup deletes when `backup.keep` is set. Fix the cause, upgrade again |
 | `ERROR upgrade failed at "…": …` then `ERROR n8n X is unchanged; what changed: the backup <name>; n8n was started again` | npm or the Node.js update failed before n8n changed, often the network. n8n X runs. Fix the cause, upgrade again |
 | `… and perhaps Node.js (see node --version)` | The Node.js update ran; the newer release of the same major still runs the old n8n |
 | `ERROR changed so far:` … `ERROR to go back to n8n X with the data of <name>, run: sudo n8c ctl rollback` | The new n8n is installed, or partly, but does not run. Look at `journalctl -u n8n -n 200`. Roll back if it cannot be fixed quickly. Nothing is rolled back by itself |

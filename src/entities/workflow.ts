@@ -3,8 +3,9 @@ import type { EntityDescriptor, EntityContext } from './types.ts';
 import type { Doc } from '../store/store.ts';
 import { checksum } from '../checksum.ts';
 import { WRITABLE, WRITABLE_SETTINGS, WRITABLE_NODE, stripManagedMarker } from '../layout.ts';
-import { readTree, refOptionsFor, refLines, forbiddenLines, hostLines } from '../engine/apply.ts';
-import { resolveRefs, type RefUse } from '../engine/refs.ts';
+import { readTree, refOptionsFor, refLines, tableLines, placeOf, forbiddenLines, hostLines } from '../engine/apply.ts';
+import { resolveRefs, resolveTables, type RefUse } from '../engine/refs.ts';
+import { serverTags, tagsOf } from './workflow-tags.ts';
 
 // The n8c localId is carried inside the n8n workflow's `meta` on PULL so a pull
 // can recover the SAME env-neutral id. It is NOT sent back on push — n8n's
@@ -74,8 +75,12 @@ export function removedFromFiles(previous: unknown, sent: unknown, server: unkno
 
 export interface Prepared {
   body: any;          // exactly what a push sends
+  tags?: string[];    // the workflow's tags, sent on their own; undefined: n8n's are left alone
   uses: RefUse[];     // the workflows it references, by localId
   pending: string[];  // referenced workflows this plan creates, so with no ID yet
+  tables: string[];   // the data tables it uses, by localId
+  newTables: string[]; // those with no ID yet that this plan makes
+  tableIds: { id: string; where: string }[]; // data tables named by a raw ID
   problems: string[]; // the body must not be sent while any remains
   notices: string[];  // worth telling; never block
 }
@@ -125,7 +130,8 @@ export async function prepareWorkflow(ctx: EntityContext, localId: string, body:
   }
   const lookups = await refOptionsFor(ctx);
   const r = resolveRefs(writableOnly(b), lookups);
-  const out = r.body;
+  const t = resolveTables(r.body, lookups.tables);
+  const out = t.body;
   // 2.14 and 2.22 refuse nodeGroups, even empty; n8n returns [] when there are none.
   if (Array.isArray(out.nodeGroups) && !out.nodeGroups.length) delete out.nodeGroups;
   // n8n reads callerIds as a comma-separated string: no entry is the empty string.
@@ -145,10 +151,12 @@ export async function prepareWorkflow(ctx: EntityContext, localId: string, body:
     }
   }
   const label = `workflow "${localId}"`;
+  const tags = tagsOf(b);
   const lines = refLines(label, ctx.env, r, lookups);
   return {
-    body: out, uses: r.uses, pending: r.pending,
-    problems: [...lines.problems, ...forbiddenLines(label, ctx.env, out, lookups.forbid), ...hostLines(ctx, lookups.forbid)],
+    body: out, tags, uses: r.uses, pending: r.pending,
+    tables: t.uses, newTables: t.pending, tableIds: t.raw.map((x) => ({ id: x.id, where: placeOf(label, x.path, x.node) })),
+    problems: [...lines.problems, ...tableLines(label, ctx.env, t, lookups), ...forbiddenLines(label, ctx.env, { ...out, tags: tags ?? [] }, lookups.forbid), ...hostLines(ctx, lookups.forbid)],
     notices: lines.notices,
   };
 }
@@ -158,6 +166,7 @@ export async function preparePush(ctx: EntityContext, localId: string, body: unk
   const p = await prepareWorkflow(ctx, localId, body, defs, opts);
   if (p.problems.length) throw new Error(`workflow "${localId}" cannot be sent (${p.problems.length}):\n` + p.problems.map((x) => `  • ${x}`).join('\n'));
   if (p.pending.length) throw new Error(`workflow "${localId}" calls ${p.pending.join(', ')}, which has no n8n ID in this environment yet — push ${p.pending.length > 1 ? 'them' : 'it'} first`);
+  if (p.newTables.length) throw new Error(`workflow "${localId}" uses data table ${p.newTables.join(', ')}, which has no n8n ID in this environment yet`);
   return p;
 }
 
@@ -215,6 +224,8 @@ export const workflow: EntityDescriptor = {
       // n8n reports "no description" as null, and 2.16+ reject a null one on a push
       // (400 "Expected string, received null"): keep only real text.
       if (typeof w.description === 'string' && w.description !== '') body.description = w.description;
+      const tags = serverTags(w);
+      if (tags) body.tags = tags;
       if (w.nodeGroups) body.nodeGroups = w.nodeGroups;
       if (w.staticData) body.staticData = w.staticData;
       if (w.pinData) body.pinData = w.pinData;
