@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.2
+
+### Added
+
+- **`install.sh` installs the server binary with one command.** Each release from this one on has the
+  binaries for x86_64 and aarch64 and `SHA256SUMS` on GitHub. On a server,
+  `curl -fsSL https://raw.githubusercontent.com/nullseal/n8c/main/install.sh | sudo bash` downloads the
+  one for the host, checks its sha256 and installs it as `/usr/local/bin/n8c`; `--version` and
+  `--sha256` pin the release and the binary. Guide:
+  [docs/ctl/install.md](docs/ctl/install.md#2-put-the-binary-on-the-server).
+
+### Known limits
+
+- `install.sh` checks the binary against a `SHA256SUMS` that comes from the same release. Give it
+  `--sha256` to check against a digest of your own.
+
 ## 0.9.1
 
 ### Upgrading from 0.9.0: what you will notice

@@ -46,6 +46,41 @@ No Node.js is needed on the server: the server binary carries its own runtime.
 
 ## 2. Put the binary on the server
 
+There are two ways: download it from the GitHub release with `install.sh`, or build it yourself and
+copy it over.
+
+### With install.sh
+
+Each release from 0.9.2 on has the binaries for x86_64 and aarch64 and a `SHA256SUMS` file. On the
+server, as a user who may use `sudo`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nullseal/n8c/main/install.sh | sudo bash
+```
+
+It needs `curl`. It takes the latest release, downloads the binary for the server's architecture and
+`SHA256SUMS`, checks the binary against it and installs it as `/usr/local/bin/n8c`. When the check
+fails, nothing is installed and an n8c that is already there stays. Run it again later to get a newer
+n8c.
+
+The script and the checksum both come from GitHub, so this trusts GitHub and the repository. To trust
+less, name the version and the binary's sha256 yourself; take the digest from the release page or from
+your own build. The script then installs only that binary.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nullseal/n8c/main/install.sh | sudo bash -s -- --version 0.9.2 --sha256 <digest>
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--version <x.y.z>` | That release instead of the latest. |
+| `--sha256 <digest>` | The binary must have this sha256, besides matching `SHA256SUMS`. |
+| `--dir <folder>` | Another folder than `/usr/local/bin`. The backup timer runs `/usr/local/bin/n8c`, so keep the default on a host that `n8c ctl` runs. |
+
+Then go on with "Check the version" below.
+
+### By hand
+
 Build the binaries on your own machine, in a checkout of n8c, as in
 [README.md](README.md#the-server-binary):
 
@@ -81,7 +116,7 @@ Install it as `/usr/local/bin/n8c`. The backup timer runs that path.
 sudo install -m 755 -o root -g root /tmp/n8c-linux-x86_64 /usr/local/bin/n8c
 ```
 
-Check the version. Expected: `0.8.0`.
+Check the version. Expected: the version of the release, for example `0.9.2`.
 
 ```bash
 n8c --version

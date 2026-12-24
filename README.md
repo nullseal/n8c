@@ -1189,16 +1189,19 @@ It never takes over software it did not install, with one exception that you sta
 ([docs/ctl/adopt.md](docs/ctl/adopt.md)). The data stays where it is, everything else on the host is
 left alone, and `adopt --undo` goes back to the old n8n.
 
-On the host, use the server binary. You build it from a checkout with `npm run build:server` (needs
-Deno 2); the npm package does not hold it. `install`, `adopt`, `restore`, `upgrade` and `rollback` run
-only from that binary: on Node.js they refuse, except with `--dry-run`.
+On the host, use the server binary; the npm package does not hold it. Each release from 0.9.2 on has
+it on GitHub, and `install.sh` downloads the one for the host, checks its sha256 and installs it as
+`/usr/local/bin/n8c`. `install`, `adopt`, `restore`, `upgrade` and `rollback` run only from that
+binary: on Node.js they refuse, except with `--dry-run`.
 
 ```bash
-npm run build:server                                                    # in a checkout of n8c
-sudo install -m 755 -o root -g root /tmp/n8c-linux-x86_64 /usr/local/bin/n8c   # on the server, copied from dist-server/
+curl -fsSL https://raw.githubusercontent.com/nullseal/n8c/main/install.sh | sudo bash   # on the server
 sudo n8c ctl install --dry-run                                          # after writing /etc/n8nctl/config.yaml
 sudo n8c ctl install
 ```
+
+You can also build it from a checkout with `npm run build:server` (needs Deno 2) and copy it over:
+[docs/ctl/install.md](docs/ctl/install.md#2-put-the-binary-on-the-server).
 
 [docs/ctl/README.md](docs/ctl/README.md) is its guide, with install, backup and restore, upgrade and
 rollback, discover, taking over a host that was installed by hand, and switching a host from n8nctl.
