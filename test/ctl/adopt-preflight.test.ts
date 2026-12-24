@@ -33,7 +33,6 @@ const CASES: Case[] = [
   ["a container", {}, (h) => h.on("readlink /proc/812/ns/pid", { stdout: "pid:[1]\n" }), ["runs in a container"]],
   ["queue mode", { env: { EXECUTIONS_MODE: "queue" } }, null, ["queue mode", "EXECUTIONS_MODE is queue"]],
   ["a worker", {}, (h) => h.psExtra = "    901 n8n worker\n", ["queue mode", "worker or webhook processes"]],
-  ["queue mode in the config", yaml((r) => r.n8n.env.EXECUTIONS_MODE = "queue"), null, ["n8n.env", "EXECUTIONS_MODE", "one process"]],
   ["no unit", {}, (h) => h.files.set("/proc/812/cgroup", "0::/user.slice/session-3.scope\n"), ["a systemd unit runs"]],
   ["a user's own unit", {}, (h) => h.files.set("/proc/812/cgroup", "0::/user.slice/user-1.slice/user@1.service/app.slice/mine.service\n"), ["mine.service", "a user's own systemd"]],
   ["pm2", {}, (h) => {
@@ -51,7 +50,8 @@ const CASES: Case[] = [
   ["a _FILE variable", { env: { DB_POSTGRESDB_PASSWORD_FILE: "/run/x" } }, null, ["DB_POSTGRESDB_PASSWORD_FILE"]],
   ["config files", { env: { N8N_CONFIG_FILES: "/etc/x.json" } }, null, ["N8N_CONFIG_FILES"]],
   ["sqlite", { env: { DB_TYPE: undefined } }, null, ["sqlite", "Postgres"]],
-  ["another database host", { env: { DB_POSTGRESDB_HOST: "192.0.2.9" } }, null, ['"192.0.2.9"', "this host"]],
+  ["another database host", { env: { DB_POSTGRESDB_HOST: "192.0.2.9" } }, null, ['"192.0.2.9"', "this host", "set DB_POSTGRESDB_HOST to 127.0.0.1", "restart n8n"]],
+  ["the socket of Postgres", { env: { DB_POSTGRESDB_HOST: "/var/run/postgresql" } }, null, ['"/var/run/postgresql", a socket of this host', "at 127.0.0.1 with a password", "Set DB_POSTGRESDB_HOST to 127.0.0.1", "a password if it has none"]],
   ["another database port", { env: { DB_POSTGRESDB_PORT: "6432" } }, null, ['"6432"', "5432"]],
   ["another database", { env: { DB_POSTGRESDB_DATABASE: "flows" } }, null, ["database is flows", "postgres.database", "n8n"]],
   ["another role", { env: { DB_POSTGRESDB_USER: undefined } }, null, ["user is postgres", "postgres.user", "n8n_user", "of its own"]],
@@ -140,17 +140,34 @@ const CASES: Case[] = [
     `the password ${p}`, { env: { DB_POSTGRESDB_PASSWORD: p } }, null, ["would not reach n8n unchanged", "letters and digits", "restart n8n"],
   ]),
   ["another version", yaml((r) => r.n8n.version = "2.50.16"), null, ["n8n 2.49.9 runs here", "2.50.16", "never changes the version"]],
-  ["no version", {}, (h) => h.files.delete("/usr/lib/node_modules/n8n/package.json"), ["version"]],
+  ["no version", {}, (h) => h.files.delete("/usr/lib/node_modules/n8n/package.json"), ["the version of the running n8n (pid 812) could not be read", "no package of n8n", "/usr/lib/node_modules/n8n"]],
+  ["an unused n8n beside node, not the one that runs", { pkg: "/usr/local/lib/node_modules/n8n", exe: "/usr/bin/node" }, (h) => {
+    h.files.set("/usr/lib/node_modules/n8n/package.json", '{"name":"n8n","version":"2.50.16"}');
+    h.files.set("/usr/bin/n8n", "link");
+  }, ["n8n 2.50.16 is installed in /usr/lib/node_modules/n8n", "beside the one that runs (/usr/local/lib/node_modules/n8n)"]],
+  ["two n8n, and nothing shows which one runs", { pkg: "/usr/local/lib/node_modules/n8n", exe: "/usr/bin/node" }, (h) => {
+    h.files.set("/usr/lib/node_modules/n8n/package.json", '{"name":"n8n","version":"2.50.16"}');
+    h.on(/^systemctl show n8n-hand.service --property=ExecStart$/, { stdout: "ExecStart={ path=/opt/run ; argv[]=/opt/run ; ignore_errors=no }\n" });
+  }, ["2.50.16 in /usr/lib/node_modules/n8n", "2.49.9 in /usr/local/lib/node_modules/n8n", "nothing names the script that n8n (pid 812) runs", "ExecStart="]],
+  ...["/bin/sh /opt/n8n/start.sh", "/usr/bin/env n8n start", "/usr/bin/npx n8n start"].map((execStart): Case => [
+    `an unused n8n is the only one found, and the unit has ${execStart}`,
+    { pkg: "/home/node/.npm-global/lib/node_modules/n8n", exe: "/usr/bin/node", execStart, yaml: adoptYaml((r) => r.n8n.version = "2.50.16") },
+    (h) => {
+      h.files.set("/usr/lib/node_modules/n8n/package.json", '{"name":"n8n","version":"2.50.16"}');
+      h.files.set("/usr/bin/n8n", "link");
+      h.responses.set(npmVersionUrl("2.50.16"), h.responses.get(npmVersionUrl("2.49.9"))!);
+    },
+    ["nothing names the script that n8n (pid 812) runs", "found here: 2.50.16 in /usr/lib/node_modules/n8n;", "give its unit an ExecStart= with the full path of n8n"],
+  ]),
   ["another port", yaml((r) => r.n8n.port = 5679), null, ["port 5678", "5679"]],
   ["all interfaces", {}, (h) => h.listen = "*", ["listens on *", "127.0.0.1"]],
   ["an address nobody saw", {}, (h) => h.on("ss -Htlnp", { stdout: "" }), ["could not see"]],
   ["another domain", { env: { WEBHOOK_URL: "https://flows.example.test/" } }, null, ["https://flows.example.test/", "https://n8n.example.com/"]],
   ["no public address", { env: { WEBHOOK_URL: undefined, N8N_PROTOCOL: "https" } }, null, ["https://n8n.example.com:5678/", "https://n8n.example.com/"]],
   ["another editor address", { env: { N8N_EDITOR_BASE_URL: "https://edit.example.test" } }, null, ["editor", "https://edit.example.test/"]],
-  ["an address that is none", { env: { WEBHOOK_URL: "n8n" } }, null, ['"n8n"']],
+  ["an address that is none", { env: { WEBHOOK_URL: "n8n" } }, null, ["n8n's webhook address is not an http:// or https:// address (WEBHOOK_URL)"]],
   ["an address with a password", { env: { WEBHOOK_URL: `https://u:${PW}@flows.example.test/` } }, null, ["an address with a user or password"]],
   ["a path prefix", { env: { N8N_PATH: "/n8n/" } }, null, ["N8N_PATH", '"/n8n/"']],
-  ["a path prefix in the config", yaml((r) => r.n8n.env.N8N_PATH = "/n8n/"), null, ["N8N_PATH", "n8n.env"]],
   ["TLS in n8n", { env: { N8N_PROTOCOL: "https", N8N_SSL_KEY: "/k", N8N_SSL_CERT: "/c" } }, null, ["serves TLS itself"]],
   ["another schema", { env: { DB_POSTGRESDB_SCHEMA: "flows" } }, null, ["DB_POSTGRESDB_SCHEMA", '"flows"', '"public"', "n8n.env"]],
   ["another table prefix", yaml((r) => r.n8n.env.DB_TABLE_PREFIX = "x_"), null, ["DB_TABLE_PREFIX", '"x_"']],
@@ -160,6 +177,15 @@ const CASES: Case[] = [
   ["a key systemd changes", { env: { N8N_ENCRYPTION_KEY: "a\\b" } }, (h) => h.files.set("/home/node/.n8n/config", '{"encryptionKey":"a\\\\b"}'), ["a backslash", "systemd would change"]],
   ["a key with a space", { env: { N8N_ENCRYPTION_KEY: "ab " } }, (h) => h.files.set("/home/node/.n8n/config", '{"encryptionKey":"ab "}'), ["a space at its start or end"]],
   ["another key in ctl's place", {}, (h) => h.files.set("/etc/n8n/encryption-key", "other\n"), ["/etc/n8n/encryption-key", "another key"]],
+  ["no HOME and a leftover folder in the home of root", { user: "root", home: "/root", cwd: "/", noHome: true }, (h) => {
+    h.files.set("/root/.n8n/config", '{"encryptionKey":"stale"}');
+    h.files.delete("/.n8n/config");
+    h.files.delete("/.n8n/binaryData/1");
+  }, ["n8n's folder /.n8n does not exist", "neither N8N_USER_FOLDER nor HOME"]],
+  ["no HOME and no working folder to read", { user: "root", home: "/root", cwd: "/", noHome: true }, (h) => {
+    h.files.set("/root/.n8n/config", '{"encryptionKey":"stale"}');
+    h.on("readlink /proc/812/cwd", { code: 1 });
+  }, ["neither N8N_USER_FOLDER nor HOME", "working folder", "could not be read"]],
   ["no folder", {}, (h) => {
     h.files.delete("/home/node/.n8n/config");
     h.files.delete("/home/node/.n8n/binaryData/1");
@@ -306,4 +332,140 @@ test("hosts that differ in ways adopt accepts pass the preflight", async () => {
     assertEquals(h.changes, [], name);
     for (const s of SECRETS) assert(!lines.join("\n").includes(s), `${name} shows ${s}`);
   }
+});
+
+/** The plan of a dry run that passes. */
+async function planOf(host: HostOptions, setup: (h: AdoptHost) => void = () => {}): Promise<string> {
+  const h = await adoptHost(host);
+  setup(h);
+  const { code, lines } = await ctl(h, ["adopt", "--dry-run"]);
+  assertEquals(code, 0, lines.join("\n"));
+  for (const s of SECRETS) assert(!lines.join("\n").includes(s), `shows ${s}`);
+  return lines.join("\n");
+}
+
+test("without User= in the unit, n8n's files are in its working folder, not in root's home", async () => {
+  const root = { user: "root", home: "/root", noHome: true, env: { N8N_ENCRYPTION_KEY: undefined } };
+  const stale = (h: AdoptHost) => void h.files.set("/root/.n8n/config", '{"encryptionKey":"stale"}');
+  const plan = await planOf({ ...root, cwd: "/" }, stale);
+  assertStringIncludes(plan, "found n8n's files in /.n8n (");
+  assertStringIncludes(plan, 'N8N_USER_FOLDER: "/" -> "/var/lib/n8n"');
+  assertStringIncludes(await planOf({ ...root, cwd: "/srv/n8n" }, stale), "found n8n's files in /srv/n8n/.n8n (");
+  // The whole run: the host counts an n8n that starts without its data or with another key.
+  const h = await adoptHost({ ...root, cwd: "/" });
+  stale(h);
+  const { lines } = await ctl(h, ["adopt"]);
+  assert(lines.some((l) => l.startsWith("adopt complete")), lines.join("\n"));
+  assertEquals(h.violations, []);
+  assertEquals(h.files.get("/etc/n8n/encryption-key"), `${KEY}\n`);
+  // An empty variable is set for n8n, which then takes the working folder too.
+  const empty = { ...root, cwd: "/srv/n8n", env: { ...root.env, N8N_USER_FOLDER: "" } };
+  assertStringIncludes(await planOf(empty, (x) => {
+    stale(x);
+    x.files.set("/srv/n8n/.n8n/config", JSON.stringify({ encryptionKey: KEY }));
+  }), "found n8n's files in /srv/n8n/.n8n (");
+});
+
+test("the n8n that runs is the one its unit names, wherever node is", async () => {
+  const pkg = "/home/node/.npm-global/lib/node_modules/n8n";
+  const plan = await planOf({ pkg, exe: "/usr/bin/node" }, (h) => {
+    h.files.set("/etc/systemd/system/n8n-hand.service", h.oldUnitText().replace(`${pkg}/bin`, "/home/node/.npm-global/bin"));
+    h.on("readlink -f /home/node/.npm-global/bin/n8n", { stdout: `${pkg}/bin/n8n\n` });
+  });
+  assertStringIncludes(plan, `from ${pkg}`);
+});
+
+test("an n8n that env finds in the PATH is the one in the plan, not the first folder that has one", async () => {
+  const plan = await planOf({
+    pkg: "/usr/local/lib/node_modules/n8n",
+    exe: "/usr/bin/node",
+    execStart: "/usr/bin/env n8n start",
+    env: { PATH: "/usr/local/bin:/usr/bin" },
+  }, (h) => {
+    h.files.set("/usr/lib/node_modules/n8n/package.json", '{"name":"n8n","version":"2.49.9"}');
+    for (const p of ["/usr/bin/n8n", "/usr/local/bin/n8n"]) {
+      h.files.set(p, "link");
+      h.fileOptions.set(p, { mode: 0o755 });
+    }
+    h.files.set("/usr/local/lib/node_modules/n8n/bin/n8n", "x");
+    h.on("readlink -f /usr/local/bin/n8n", { stdout: "/usr/local/lib/node_modules/n8n/bin/n8n\n" });
+  });
+  assertStringIncludes(plan, "from /usr/local/lib/node_modules/n8n");
+});
+
+test("the plan names files of n8n's file nodes that stay behind, and what ~ means afterwards", async () => {
+  const files = (h: AdoptHost) => void h.files.set("/home/node/.n8n-files/a.csv", "x");
+  const line = "/home/node/.n8n-files, which n8n's file nodes may use: not carried";
+  assertStringIncludes(await planOf({}, files), `  ${line} -> they may use /var/lib/n8n/.n8n-files`);
+  assert(!(await planOf({})).includes(".n8n-files"));
+  assert(!(await planOf({}, (h) => void h.files.set("/home/node/.n8n-files", "a file"))).includes(".n8n-files"));
+  assert(!(await planOf({ user: "n8n", home: "/var/lib/n8n" }, (h) => void h.files.set("/var/lib/n8n/.n8n-files/a", "x"))).includes(".n8n-files"));
+
+  const carried = (value: string): HostOptions => ({
+    env: { N8N_RESTRICT_FILE_ACCESS_TO: value },
+    yaml: adoptYaml((r) => r.n8n.env.N8N_RESTRICT_FILE_ACCESS_TO = value),
+  });
+  const home = await planOf(carried("/data; ~/mine"), files);
+  assertStringIncludes(home, '  N8N_RESTRICT_FILE_ACCESS_TO: ~ in it is "/home/node" -> "/var/lib/n8n"');
+  // The old n8n had its default, and the config gives the new one another list.
+  assertStringIncludes(await planOf({ yaml: carried("/data; ~/mine").yaml }, files), `${line} -> they may use /data; /var/lib/n8n/mine`);
+  // The old folder itself is named, so n8n goes on with it.
+  assert(!(await planOf(carried("/home/node/.n8n-files"), files)).includes("not carried"));
+  assertStringIncludes(await planOf(carried(""), files), `${line} -> they may use any folder`);
+  // The old n8n could not use the folder, so nothing is lost.
+  assert(!(await planOf(carried("/data/files"), files)).includes(".n8n-files"));
+  const old = (value: string): HostOptions => ({ env: { N8N_RESTRICT_FILE_ACCESS_TO: value } });
+  assert(!(await planOf(old("/data/files/"), files)).includes(".n8n-files, which"));
+  for (const value of ["", "/", "/home/node/", "/data; ~/.n8n-files/in", ' "~/.n8n-files" ']) {
+    assertStringIncludes(await planOf(old(value), files), `${line} -> they may use /var/lib/n8n/.n8n-files`);
+  }
+  // A value of the secrets file is never shown.
+  const secret = await planOf({}, (h) => {
+    files(h);
+    h.files.set(OPERATOR_SECRETS_PATH, 'n8nEnv:\n  N8N_RESTRICT_FILE_ACCESS_TO: "/marker"\n');
+  });
+  assertStringIncludes(secret, `${line} -> they may use what N8N_RESTRICT_FILE_ACCESS_TO names`);
+  assert(!secret.includes("/marker"));
+});
+
+test("the plan names a carried setting with a relative path", async () => {
+  const value = "--require ./tracing.js";
+  const env = { NODE_OPTIONS: value };
+  const plan = await planOf({ env, yaml: adoptYaml((r) => r.n8n.env.NODE_OPTIONS = value) });
+  assertStringIncludes(plan, "  NODE_OPTIONS holds a path: the user n8n must be able to read it there");
+  assertStringIncludes(plan, '  NODE_OPTIONS: its relative path counts from "/srv/n8n" -> "/var/lib/n8n"');
+  // A new setting never counted from the old folder.
+  const added = await planOf({ yaml: adoptYaml((r) => r.n8n.env.NODE_OPTIONS = "--require=../x.js") });
+  assertStringIncludes(added, "NODE_OPTIONS holds a path");
+  assert(!added.includes("counts from"));
+  assert(!(await planOf({})).includes("holds a path"));
+});
+
+test("a PATH of its own and npm's settings are among what n8n loses", async () => {
+  const loses = async (env: Record<string, string>) =>
+    /settings that n8n has now and loses: (.*)/.exec(await planOf({ env }))![1];
+  const always = "MY_SERVICE_TOKEN, N8N_METRICS";
+  assertEquals(await loses({ PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin" }), always);
+  assertEquals(await loses({ PATH: "/opt/tools/bin:/usr/bin" }), `${always}, PATH`);
+  assertEquals(await loses({ npm_config_registry: "https://npm.example.com/", npm_config_cache: "/x" }), `${always}, npm_config_cache, npm_config_registry`);
+  // npm gives these to every program it starts itself.
+  assertEquals(
+    await loses({ npm_execpath: "/x", npm_config_cache: "/x", npm_config_user_agent: "npm", npm_config_registry: "https://npm.example.com/" }),
+    `${always}, npm_config_registry`,
+  );
+});
+
+test("an address without a scheme shows no part of itself", async () => {
+  for (const name of ["WEBHOOK_URL", "N8N_EDITOR_BASE_URL"]) {
+    const h = await adoptHost({ env: { [name]: "bob:hunter2@n8n.example.com/" } });
+    const { code, lines } = await ctl(h, ["adopt", "--dry-run"]);
+    assertEquals(code, 1);
+    assert(!/bob|hunter2/.test(lines.join("\n")), lines.join("\n"));
+    assertStringIncludes(lines.join("\n"), `is not an http:// or https:// address (${name})`);
+  }
+});
+
+test("a comment after an empty table prefix in .env is no prefix", async () => {
+  await planOf({ dotenv: true }, (h) =>
+    void h.files.set("/srv/n8n/.env", `${h.files.get("/srv/n8n/.env")}DB_TABLE_PREFIX= # none\n`));
 });

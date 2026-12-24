@@ -58,6 +58,12 @@ export interface HostOptions {
   /** NodeSource's own source file, as its setup script writes it. */
   nodeSource?: boolean;
   createdb?: boolean;
+  /** The unit has no `User=`, so systemd gives n8n no HOME and its files are in the working folder. */
+  noHome?: boolean;
+  /** `ExecStart=` of the unit. Default: the script of `pkg` with its full path. */
+  execStart?: string;
+  /** The Node.js that runs n8n. Default: the one beside `pkg`. */
+  exe?: string;
 }
 
 /** The host measured in the end-to-end container: n8n 2.49.9 installed as n8n's own guides say. */
@@ -106,6 +112,8 @@ export class AdoptHost extends FakeRunner {
   pkg: string;
   role = { login: 1, superuser: 0, createdb: 0, createrole: 0, replication: 0, verifier: "" };
   dbOwner = "n8n_user";
+  /** What the role may do on the database while another role owns it: CONNECT, CREATE, TEMPORARY. */
+  dbRights = "1 1 1";
   /** Relations of the database that another role owns. */
   foreignTables = "";
   otherSessions = "";
@@ -247,6 +255,7 @@ export class AdoptHost extends FakeRunner {
     h.runs = new Map(this.runs);
     h.role = { ...this.role };
     h.dbOwner = this.dbOwner;
+    h.dbRights = this.dbRights;
     h.now = this.now;
     return h;
   }
@@ -275,17 +284,20 @@ export class AdoptHost extends FakeRunner {
   }
 
   oldUnitText(): string {
-    return `[Unit]\nDescription=n8n by hand\n[Service]\nUser=${this.oldUser}\nExecStart=${this.pkg}/bin/n8n start\n` +
-      "WorkingDirectory=/srv/n8n\n[Install]\nWantedBy=multi-user.target\n";
+    const user = this.options.noHome ? "" : `User=${this.oldUser}\n`;
+    return `[Unit]\nDescription=n8n by hand\n[Service]\n${user}ExecStart=${this.options.execStart ?? `${this.pkg}/bin/n8n start`}\n` +
+      `WorkingDirectory=${this.cwd}\n[Install]\nWantedBy=multi-user.target\n`;
   }
 
   userFolder(): string {
+    if (this.options.noHome) return this.env.N8N_USER_FOLDER ?? this.cwd.replace(/\/$/, "");
     return this.env.N8N_USER_FOLDER ?? this.users.get(this.oldUser)!.home;
   }
 
   /** The process environment, as systemd gives it. */
   setEnviron(vars: Record<string, string> = this.env): void {
-    const all = { LANG: "C.UTF-8", HOME: this.users.get(this.oldUser)!.home, ...vars };
+    const home = this.options.noHome ? {} : { HOME: this.users.get(this.oldUser)!.home };
+    const all = { LANG: "C.UTF-8", ...home, ...vars };
     this.files.set("/proc/812/environ", Object.entries(all).map(([k, v]) => `${k}=${v}\0`).join(""));
   }
 
@@ -327,7 +339,7 @@ export class AdoptHost extends FakeRunner {
     const before = this.running();
     if (before !== null && !(this.units.get(unit)?.active)) this.violations.push(`started ${unit} beside ${before}`);
     const folder = what === "ctl" ? "/var/lib/n8n" : this.startFolder();
-    if (what === "old" && this.env.N8N_USER_FOLDER === undefined && folder !== this.oldHome) this.violations.push(`the old n8n started with the home ${folder}`);
+    if (what === "old" && this.env.N8N_USER_FOLDER === undefined && folder !== (this.options.noHome ? this.userFolder() : this.oldHome)) this.violations.push(`the old n8n started with the home ${folder}`);
     if (!this.files.has(`${folder}/.n8n/config`)) this.violations.push(`${unit} started without ${folder}/.n8n`);
     if (this.dirs.has(`${folder}/.n8n.adopting`) && what === "ctl") this.violations.push("half a copy is there");
     if (what === "ctl") {
@@ -476,7 +488,7 @@ export class AdoptHost extends FakeRunner {
         return { stdout: `      1 /sbin/init\n${this.running() ? "    812 n8n start\n    830 n8n task-runner\n" : ""}${this.psExtra}` };
       case "readlink":
         if (last === "/proc/812/cwd") return { stdout: `${this.cwd}\n` };
-        if (last === "/proc/812/exe") return { stdout: `${this.pkg.replace(/\/lib\/node_modules\/n8n$/, "")}/bin/node\n` };
+        if (last === "/proc/812/exe") return { stdout: `${this.options.exe ?? `${this.pkg.replace(/\/lib\/node_modules\/n8n$/, "")}/bin/node`}\n` };
         if (last.endsWith("/ns/pid")) return { stdout: "pid:[4026531836]\n" };
         if (args[0] === "-f") return { stdout: `${last}\n` };
         return { code: 1 };
@@ -586,6 +598,7 @@ export class AdoptHost extends FakeRunner {
     if (/aclexplode/.test(q)) return { stdout: this.schemaUsable ? "t\n" : "f\n" };
     if (/relowner/.test(q)) return { stdout: `${this.foreignTables}\n` };
     if (/pg_get_userbyid\(datdba\)/.test(q)) return { stdout: `${this.dbOwner}\n` };
+    if (/has_database_privilege/.test(q)) return { stdout: `${this.dbOwner === "n8n_user" ? "1 1 1" : this.dbRights}\n` };
     if (/ALTER DATABASE/.test(q)) this.dbOwner = "n8n_user";
     if (/pg_database_size/.test(q)) return { stdout: "83886080\n" };
     if (/SELECT 1 FROM pg_database/.test(q)) return { stdout: "1\n" };
@@ -624,6 +637,7 @@ export class AdoptHost extends FakeRunner {
             "NRestarts=0",
             "NeedDaemonReload=no",
             `MainPID=${u?.active ? 812 : 0}`,
+            `ExecStart={ path=/x ; argv[]=${/^ExecStart=(.*)$/m.exec(this.files.get(at) ?? "")?.[1] ?? ""} ; ignore_errors=no ; pid=812 }`,
             `FragmentPath=${at}`,
             `DropInPaths=${drop}`,
             "MemoryCurrent=524288000",

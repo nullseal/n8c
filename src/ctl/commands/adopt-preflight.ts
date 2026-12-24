@@ -40,6 +40,7 @@ import {
   hasUserInfo,
   N8N_PREFIX,
   type N8nFacts,
+  n8nUserFolder,
   n8nRole,
   readN8n,
   readOwnedFile,
@@ -172,15 +173,6 @@ async function extraOf(ctx: InstallContext): Promise<{
 
 const WHERE = `n8n.env of the config or n8nEnv of ${OPERATOR_SECRETS_PATH}`;
 
-function queueProblem(extra: Record<string, string>): string[] {
-  return extra.EXECUTIONS_MODE === "queue"
-    ? [
-      `EXECUTIONS_MODE is queue in ${WHERE}: n8c ctl runs n8n as one process, and queued executions ` +
-      "would not run; remove it",
-    ]
-    : [];
-}
-
 /**
  * The preflight of a run that goes on after the old n8n was stopped. The old process is gone, so what
  * it showed is not read again: its key and password are in ctl's files already, and the config must
@@ -190,7 +182,6 @@ async function resumePlan(ctx: InstallContext, a: Adoption): Promise<AdoptPlan> 
   const { runner } = ctx;
   const problems: string[] = [];
   const extra = await extraOf(ctx);
-  problems.push(...queueProblem(extra.all));
   const now: Record<string, string | number> = {
     ...checkedValues(ctx),
     ...tableSettings((name) => extra.all[name]),
@@ -248,6 +239,12 @@ export async function pathSettings(ctx: InstallContext): Promise<PathSetting[]> 
   return out;
 }
 
+/** The names of the extra settings with a path that counts from n8n's working folder, `./x` or `../x`. */
+const relativeSettings = (extra: Record<string, string>) =>
+  Object.keys(extra).filter((name) =>
+    !noPath(name) && extra[name].split(/[\s;,:="'`()[\]{}\\]+/).some((p) => /^\.\.?\//.test(p))
+  );
+
 export const under = (path: string, folder: string) =>
   path.replace(/\/$/, "") === folder || path.startsWith(`${folder}/`);
 
@@ -304,7 +301,7 @@ interface Old {
 async function freshPlan(ctx: InstallContext, mark: Adoption | null): Promise<AdoptPlan> {
   const { runner, cfg } = ctx;
   const extra = await extraOf(ctx);
-  const problems = queueProblem(extra.all);
+  const problems: string[] = [];
   // What an adoption left that was undone, or that this run goes on with, is adopt's own.
   const ours = mark !== null ||
     await ctx.state.adoptionUndoneAt().catch(() => null) !== null; // installProblems says why
@@ -327,7 +324,7 @@ async function freshPlan(ctx: InstallContext, mark: Adoption | null): Promise<Ad
   );
   problems.push(...postgres.problems);
   const runsAs = await userOf(runner, old.pid);
-  const folder = await folderFacts(runner, get, runsAs, ours, problems);
+  const folder = await folderFacts(runner, old, runsAs, ours, problems);
   const paths = folder === null || folder.inPlace ? [] : await pathSettings(ctx);
   if (folder && !folder.inPlace) {
     problems.push(...oldFolderProblems(paths, extra.all, folder.path, folder.source));
@@ -419,8 +416,8 @@ async function freshPlan(ctx: InstallContext, mark: Adoption | null): Promise<Ad
       secrets,
       settingsFiles,
       contents,
-      settings: await settingsPlan(ctx, old, folder!.path, secrets, extra),
-      pathSettings: [...new Set(paths.map((p) => p.name))],
+      settings: await settingsPlan(ctx, old, folder!.path, runsAs!.home, secrets, extra),
+      pathSettings: [...new Set([...paths.map((p) => p.name), ...relativeSettings(extra.all)])],
       memory: memoryLine(unit!, { memoryHigh: cfg.n8n.memoryHigh, memoryMax: cfg.n8n.memoryMax }),
       postgres,
       runsAs: runsAs!.name,
@@ -781,10 +778,14 @@ function renameAdvice(what: string, has: string): string {
 
 // ------------------------------------------------------------------ settings
 
-/** An address as n8n and a proxy see it: without the port of its scheme, with a slash at the end. */
+/**
+ * An address as n8n and a proxy see it: without the port of its scheme, with a slash at the end. Null
+ * for anything but http and https: `bob:pw@example.com` is a URL too, with the scheme `bob:`.
+ */
 function address(text: string): string | null {
   try {
     const u = new URL(text);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
     return `${u.origin}${u.pathname.replace(/\/+$/, "")}/`;
   } catch {
     return null;
@@ -836,8 +837,12 @@ function settingsProblems(
     const host = get("DB_POSTGRESDB_HOST");
     if (host !== undefined && !["127.0.0.1", "localhost", "::1"].includes(host)) {
       problems.push(
-        `n8n's Postgres is on ${JSON.stringify(host)}; adopt takes over one on this host only ` +
-          "(127.0.0.1, localhost or ::1)",
+        `n8n's Postgres is on ${JSON.stringify(host)}${
+          host.startsWith("/") ? ", a socket of this host" : ""
+        }; adopt takes over one on this host only, where n8c ctl's n8n logs in at 127.0.0.1 with a ` +
+          `password. ${host.startsWith("/") ? "Set" : "When that is this host, set"} ` +
+          "DB_POSTGRESDB_HOST to 127.0.0.1 in n8n's settings, give the role a password if it has " +
+          "none, restart n8n and run adopt again",
       );
     }
     const port = get("DB_POSTGRESDB_PORT");
@@ -873,9 +878,19 @@ function settingsProblems(
 
   const { version } = facts;
   const runs = version.state === "found" ? String(version.value) : null;
-  if (runs === null) {
+  const execStart = "ExecStart= with the full path of n8n, run systemctl daemon-reload, restart n8n " +
+    "and run adopt again";
+  if (runs === null && facts.packages.length > 0) {
     problems.push(
-      `the version of the running n8n (pid ${old.pid}) could not be read from its package.json; ${SCOPE}`,
+      `nothing names the script that n8n (pid ${old.pid}) runs, neither its command line nor its unit, so ` +
+        "adopt does not know which n8n it is; found here: " +
+        `${facts.packages.map((p) => `${p.version} in ${p.path}`).join(", ")}; give its unit an ${execStart}`,
+    );
+  } else if (runs === null) {
+    problems.push(
+      `the version of the running n8n (pid ${old.pid}) could not be read: its command line and its unit ` +
+        `lead to no package of n8n, and there is none in ${facts.candidates.join(", ")}; ${SCOPE}. When ` +
+        `it is one from npm, give its unit an ${execStart}`,
     );
   } else if (runs !== cfg.n8n.version) {
     problems.push(
@@ -902,7 +917,7 @@ function settingsProblems(
         "config, or in n8n with N8N_LISTEN_ADDRESS and a restart",
     );
   }
-  addressProblems(cfg.n8n.domain, old, extra, problems);
+  addressProblems(cfg.n8n.domain, old, problems);
 }
 
 /**
@@ -913,7 +928,6 @@ function settingsProblems(
 function addressProblems(
   domain: string,
   old: Old,
-  extra: Record<string, string>,
   problems: string[],
 ): void {
   const { get, facts } = old;
@@ -932,12 +946,6 @@ function addressProblems(
         `address ${want} without a path; serve n8n at the root of its domain first`,
     );
   }
-  if ((extra.N8N_PATH ?? "/") !== "/") {
-    problems.push(
-      `N8N_PATH is ${JSON.stringify(extra.N8N_PATH)} in ${WHERE}, and n8c ctl gives n8n the address ` +
-        `${want} without a path; remove it`,
-    );
-  }
   // n8n before 2.30.0 reads only WEBHOOK_URL; later ones prefer the new name.
   const names = facts.version.state === "found" ? [webhookUrlName(String(facts.version.value))] : [];
   const webhookName = [...names, "WEBHOOK_URL"].find((n) => get(n) !== undefined);
@@ -953,7 +961,9 @@ function addressProblems(
     if (is === want) continue;
     problems.push(
       `n8n's ${what} address is ${
-        hasUserInfo(name, value) ? "an address with a user or password" : is ?? JSON.stringify(value)
+        hasUserInfo(name, value)
+          ? "an address with a user or password"
+          : is ?? "not an http:// or https:// address"
       } (${name}), and with n8n.domain ${domain} it would be ${want}; make the two equal: in the ` +
         "config, or in n8n's settings and a restart",
     );
@@ -986,10 +996,21 @@ function passwordOf(get: Old["get"], problems: string[]): string | null {
 
 /** Variables that systemd, a shell or npm give every process: no settings of n8n. */
 const NO_SETTING = new RegExp(
-  "^(PATH|HOME|LANG|LANGUAGE|LC_[A-Z]+|USER|LOGNAME|SHELL|PWD|OLDPWD|SHLVL|_|TERM|INVOCATION_ID|" +
+  "^(HOME|LANG|LANGUAGE|LC_[A-Z]+|USER|LOGNAME|SHELL|PWD|OLDPWD|SHLVL|_|TERM|INVOCATION_ID|" +
     "JOURNAL_STREAM|SYSTEMD_EXEC_PID|MEMORY_PRESSURE_[A-Z]+|NOTIFY_SOCKET|MANAGERPID|" +
-    "(RUNTIME|STATE|CACHE|LOGS|CONFIGURATION|CREDENTIALS)_DIRECTORY|NVM_[A-Z_]+|npm_.*|INIT_CWD)$",
+    "(RUNTIME|STATE|CACHE|LOGS|CONFIGURATION|CREDENTIALS)_DIRECTORY|NVM_[A-Z_]+|npm_(?!config_).*|INIT_CWD)$",
 );
+
+/** What systemd gives a unit without a PATH of its own, on every Ubuntu; snapd adds its folder. */
+const SYSTEMD_PATH = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/snap/bin"];
+/** The settings of npm that it gives every program it starts itself, whoever set them. */
+const NPM_OWN = /^npm_config_(cache|global_prefix|globalconfig|init_module|local_prefix|node_gyp|noproxy|npm_version|prefix|user_agent|userconfig)$/;
+
+/** Whether the old n8n's variable `name` came by itself, so that nobody misses it. */
+function noSetting(name: string, now: Map<string, string>): boolean {
+  if (name === "PATH") return now.get(name)!.split(":").every((dir) => SYSTEMD_PATH.includes(dir));
+  return NO_SETTING.test(name) || (now.has("npm_execpath") && NPM_OWN.test(name));
+}
 
 /** The settings in an env file as `n8nEnv` writes it. */
 export function parseEnvFile(text: string): Map<string, string> {
@@ -1005,6 +1026,7 @@ async function settingsPlan(
   ctx: InstallContext,
   old: Old,
   userFolder: string,
+  passwdHome: string,
   secrets: OldSecrets,
   extra: { all: Record<string, string>; secret: Record<string, string> },
 ): Promise<SettingsPlan> {
@@ -1020,7 +1042,7 @@ async function settingsPlan(
   // n8n has these also when no variable gives them.
   now.set("N8N_PORT", String(old.facts.port));
   now.set("N8N_ENCRYPTION_KEY", secrets.key);
-  now.set("N8N_USER_FOLDER", userFolder);
+  now.set("N8N_USER_FOLDER", userFolder || "/");
   // The address is one setting under two names, and the preflight found it equal.
   const webhook = (n: string) => n === "WEBHOOK_URL" || n === "N8N_WEBHOOK_URL";
   const hidden = [secrets.key, secrets.password, smtpPassword, ...Object.values(extra.secret)]
@@ -1044,8 +1066,55 @@ async function settingsPlan(
     }
   }
   plan.dropped = [...now.keys()]
-    .filter((n) => !next.has(n) && !webhook(n) && !NO_SETTING.test(n)).sort();
+    .filter((n) => !next.has(n) && !webhook(n) && !noSetting(n, now)).sort();
+  plan.changed.push(...await homeChanges(runner, old, passwdHome, plan.carried, extra));
   return plan;
+}
+
+/**
+ * What a carried value means afterwards although it stays the same, and the files of the file nodes: the
+ * new n8n has another home and another working folder, and only `.n8n` is copied.
+ */
+async function homeChanges(
+  runner: Runner,
+  old: Old,
+  passwdHome: string,
+  carried: string[],
+  { all: extra, secret }: { all: Record<string, string>; secret: Record<string, string> },
+): Promise<string[]> {
+  const out: string[] = [];
+  const change = (from: string, to: string) => `${JSON.stringify(from)} -> ${JSON.stringify(to)}`;
+  // `~` is os.homedir() for n8n, which does look into the passwd file, unlike `n8nUserFolder`.
+  const home = (old.get("HOME") ?? passwdHome).replace(/(?<=.)\/+$/, "");
+  if (home !== N8N_HOME) {
+    for (const name of carried) {
+      if (/(^|[\s;,:="'])~(\/|$|[\s;,:"'])/.test(extra[name])) out.push(`${name}: ~ in it is ${change(home, N8N_HOME)}`);
+    }
+  }
+  const { cwd } = old.facts;
+  // ctl's unit runs n8n in N8N_HOME.
+  if (cwd !== null && cwd !== N8N_HOME) {
+    for (const name of relativeSettings(extra).filter((n) => carried.includes(n))) {
+      out.push(`${name}: its relative path counts from ${change(cwd, N8N_HOME)}`);
+    }
+  }
+  const files = posix.join(home, ".n8n-files");
+  // As n8n reads it; an empty list allows every folder. The root folder is "", for `under`.
+  const allowed = (value = "~/.n8n-files", homeThen: string) =>
+    value.trim().replace(/^(['"])(.*)\1$/, "$2").split(";").map((p) => p.trim()).filter((p) => p !== "")
+      .map((p) => p.replace(/^~/, homeThen).replace(/\/+$/, ""));
+  const could = allowed(old.settings.get("N8N_RESTRICT_FILE_ACCESS_TO"), home);
+  if (could.length > 0 && !could.some((p) => under(files, p) || under(p, files))) return out;
+  const may = allowed(extra.N8N_RESTRICT_FILE_ACCESS_TO, N8N_HOME);
+  if (may.some((p) => under(files, p)) || (await runner.listDir(files).catch(() => [])).length === 0) return out;
+  const next = Object.hasOwn(secret, "N8N_RESTRICT_FILE_ACCESS_TO")
+    ? "what N8N_RESTRICT_FILE_ACCESS_TO names"
+    : may.join("; ") || "any folder";
+  out.push(
+    `${files}, which n8n's file nodes may use: not carried -> they may use ${next}; ` +
+      "copy what workflows need, for the user n8n, and change the path in them",
+  );
+  return out;
 }
 
 // ------------------------------------------------------------------ users, folders, key, package
@@ -1083,7 +1152,7 @@ const real = async (runner: Runner, path: string) => {
 /** n8n's user folder, and whether ctl's places are free. */
 async function folderFacts(
   runner: Runner,
-  get: Old["get"],
+  old: Old,
   user: User | null,
   ours: boolean,
   problems: string[],
@@ -1099,8 +1168,17 @@ async function folderFacts(
     problems.push("the user that n8n runs as could not be read; run adopt again");
     return null;
   }
-  const path = (get("N8N_USER_FOLDER") ?? get("HOME") ?? user.home).replace(/(?<=.)\/+$/, "");
-  if (!path.startsWith("/")) {
+  const { settings, facts } = old;
+  const path = n8nUserFolder((name) => settings.get(name), facts.cwd);
+  const inCwd = !(settings.get("N8N_USER_FOLDER") ?? settings.get("HOME"));
+  if (path === null) {
+    problems.push(
+      `neither N8N_USER_FOLDER nor HOME is set for n8n (pid ${old.pid}), so its files are in its working ` +
+        "folder, which could not be read; run adopt again",
+    );
+    return null;
+  }
+  if (path !== "" && !path.startsWith("/")) {
     problems.push(
       `n8n's user folder is ${JSON.stringify(path)}; make N8N_USER_FOLDER an absolute path, restart ` +
         "n8n and run adopt again",
@@ -1111,8 +1189,10 @@ async function folderFacts(
   const inPlace = source === await real(runner, `${N8N_HOME}/.n8n`);
   if (!(await runner.stat(source))?.isDirectory) {
     problems.push(
-      `n8n's folder ${path}/.n8n does not exist on this host, so there are no files to take over; check ` +
-        "N8N_USER_FOLDER and the home of n8n's user",
+      `n8n's folder ${path}/.n8n does not exist on this host, so there are no files to take over; ` + (inCwd
+          ? "neither N8N_USER_FOLDER nor HOME is set for n8n, so it is the .n8n in its working folder: look " +
+            "where n8n has its files, and why"
+          : "check N8N_USER_FOLDER and HOME in n8n's environment"),
     );
     return null;
   }
@@ -1121,7 +1201,7 @@ async function folderFacts(
     problems.push(`${N8N_HOME} exists and is not a folder; n8c ctl keeps n8n's files there: move it`);
   } else if (!inPlace && !ours && (await runner.listDir(N8N_HOME)).length > 0) {
     problems.push(
-      `${N8N_HOME}, where n8c ctl keeps n8n's files, exists, is not n8n's user folder (${path}) and is ` +
+      `${N8N_HOME}, where n8c ctl keeps n8n's files, exists, is not n8n's user folder (${path || "/"}) and is ` +
         "not empty; move what is in it",
     );
   }
@@ -1233,7 +1313,8 @@ async function userProblems(
 async function packageProblems(ctx: InstallContext, facts: N8nFacts): Promise<string[]> {
   const { runner, cfg } = ctx;
   const v = await installedN8nVersion(runner);
-  if (v === null) return [];
+  // A guess may be the one that runs or not: `settingsProblems` names it.
+  if (v === null || (facts.packageDir === null && facts.packages.length > 0)) return [];
   if (v !== cfg.n8n.version && facts.packageDir !== N8N_PACKAGE_DIR) {
     return [
       `n8n ${v} is installed in ${N8N_PACKAGE_DIR}, where n8c ctl keeps its own, beside the one that ` +

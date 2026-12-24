@@ -106,6 +106,33 @@ test("parseDotenv reads dotenv lines: export, quotes, comments", () => {
   });
 });
 
+test("parseDotenv gives what dotenv 17.2.3, the one of n8n, gives", () => {
+  const cases: [string, Record<string, string>][] = [
+    ["A= # none", { A: "" }],
+    ["A=abc#def", { A: "abc" }],
+    ['A="x" # the "public" one', { A: "x" }],
+    ["A: x", { A: "x" }],
+    ["A=168#hours", { A: "168" }],
+    ["A=   # e.g. de", { A: "" }],
+    ["A=a b # c", { A: "a b" }],
+    ["A='q#r'", { A: "q#r" }],
+    ["A=p#", { A: "p" }],
+    ["export A=1", { A: "1" }],
+    ["A = spaced ", { A: "spaced" }],
+    ['A="two\nlines"\nB=1', { A: "two\nlines", B: "1" }],
+    ["A=`b#c`", { A: "b#c" }],
+    ['A="a\\nb\\rc"', { A: "a\nb\rc" }],
+    ["A='a\\nb'", { A: "a\\nb" }],
+    ["A=1\r\nB=2\rC=3", { A: "1", B: "2", C: "3" }],
+    ["A=1\nA=2", { A: "2" }],
+    ["1A=x\nb-c.d=y", { "1A": "x", "b-c.d": "y" }],
+    ['A="open\nB=1', { A: '"open', B: "1" }],
+    ["A=\nB=1", { A: "", B: "1" }],
+    ["A='it\\'s'", { A: "it\\'s" }],
+  ];
+  for (const [text, want] of cases) assertEquals(Object.fromEntries(parseDotenv(text)), want, text);
+});
+
 test("sizeOfBytes writes systemd's bytes as the config's sizes", () => {
   assertEquals(sizeOfBytes(2147483648), "2G");
   assertEquals(sizeOfBytes(2621440000), "2500M");

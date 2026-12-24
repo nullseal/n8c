@@ -11,11 +11,12 @@
   the `qdrant` block (`config: qdrant: Required`) and one with `n8n.env`
   (`config: n8n: Unrecognized key(s) in object: 'env'`).
 - **`install` now reads `/etc/n8nctl/secrets.yaml` whenever the file is there.** 0.8.x read it only with
-  an `n8n.smtp` block. A file with an unknown key or invalid YAML is refused now, also without that
-  block.
+  an `n8n.smtp` block. A file with an unknown key, invalid YAML, or an `smtpPassword` that is empty or
+  not a string is refused now, also without that block, by `install` and by `upgrade`.
 - **`install` refuses one host that it used to break:** Node.js is missing or too old, and another apt
   source file already names NodeSource (see Fixed).
 - `status` gets a line `unfinished adopt` only while an `adopt` or an `adopt --undo` has not finished.
+- `discover --output` creates its file with mode 600, for root only. It was 644.
 - The state file gets new entries only on a host that `adopt` took over. A 0.8.x binary still reads
   such a file and keeps them.
 - No change to n8c's database schema, and no new dependency.
@@ -36,24 +37,33 @@
     itself. A run that was cut off is finished by `adopt` or taken back by `adopt --undo`; until then
     the other commands refuse. `--undo` never changes n8n's version: after an `upgrade`, an old unit
     that ran the package in `/usr` runs the new version, and `--undo` says so.
+  - `--undo` ends with what stays on the host and how to remove each. For the database's old owner
+    these are two SQL lines, to run together: the first one alone takes away the rights that n8n's role
+    had on its database.
   - It leaves alone: other databases and roles in the same Postgres, and every other program on the
     host, such as MongoDB, qdrant or nginx. It never changes n8n's version.
   - It refuses before any change, each with a reason and what to do: SQLite, n8n in a container or
     under pm2, queue mode, a Postgres on another host, n8n logging in as `postgres`, another n8n
-    version in the config than the running one, and an encryption key that systemd would change.
+    version in the config than the running one, a unit that does not show which n8n it runs, and an
+    encryption key that systemd would change.
   - It runs only from the server binary; `--dry-run` works on Node.js too. `n8c mcp` does not expose it.
 - **`n8n.env` in the config carries more settings of n8n** into `/etc/n8n/n8n.env`, which `install`
   writes whole. A setting whose value is a secret goes into `/etc/n8nctl/secrets.yaml` under `n8nEnv`
   instead. The config refuses a name that `install` writes itself, a name that looks like a secret
-  (such as `X_API_KEY` or `PGPASSWORD`), and a name that is in both files.
+  (such as `X_API_KEY` or `PGPASSWORD`), and a name that is in both files. Both files refuse what
+  `n8c ctl` cannot run n8n with: `N8N_ENDPOINT_HEALTH`, `N8N_CONFIG_FILES`, `N8N_SSL_KEY`,
+  `N8N_SSL_CERT`, queue mode and a path prefix.
 - **The `qdrant` block of the config is optional.** Without it, `install` neither installs nor checks a
   qdrant, `status` has no qdrant lines and does not look at ports 6333 and 6334, and a backup holds no
   qdrant snapshot (its manifest says `"qdrantVersion": "none"`). A qdrant that runs on the host for
-  other uses is left alone. `restore` and `rollback` leave qdrant as it is, with a `NOTE`, when the
-  config has no block or the backup no snapshot.
+  other uses is left alone. `restore` and `rollback` leave qdrant as it is when the config has no block
+  or the backup no snapshot, with a `NOTE` when only one of the two has qdrant.
 - `n8c ctl discover` writes an `n8n.env` block with the settings of the running n8n that `n8c ctl` does
   not write itself. It writes no value of a setting that looks like a secret, and none of an address
-  with a user or password in it: the header names each, for `n8nEnv`.
+  with a user or password in it: the header names each, for `n8nEnv`. A setting that the config would
+  refuse is left out too, with the reason.
+- The header of discover's file names `n8c ctl adopt` on this host first, then `n8c ctl install` on a
+  clean host. It no longer says that the old stack must be removed.
 - `npm run e2e:ctl:adopt`: a host installed by hand with real data, in Docker, then the take-over, the
   way back, failures and kills.
 
@@ -61,7 +71,9 @@
 
 - `n8c ctl install` installs only the Postgres packages that are missing. Naming one that is there
   would have apt upgrade it.
-- `n8c ctl discover` reads a quoted value over several lines in n8n's `.env`.
+- `n8c ctl discover` reads n8n's `.env` exactly as n8n does, with the rule of dotenv 17.2.3, which n8n
+  pins: a quoted value may run over several lines, and outside quotes a `#` starts a comment, also
+  without a space before it. 0.8.x kept `# none` as the value of a line such as `DB_TABLE_PREFIX= # none`.
 
 ### Fixed
 
@@ -70,6 +82,17 @@
   Signed-By`). When Node.js is missing or too old there, `install` now refuses before any change and
   says what to do. A file at n8c's own path, `/etc/apt/sources.list.d/nodesource.list`, is written as
   before.
+- `n8c ctl discover` could take an n8n that is installed but not used for the running one, and write
+  its version: with `node` in `/usr/bin`, a unit that runs `/usr/local/bin/n8n`, and another n8n in
+  `/usr/lib/node_modules`. It now reads the package that holds the script n8n runs, from its command
+  line, the shell that started it or `ExecStart=` of its unit. When none names it, discover marks the
+  version it finds in npm's folders as a guess to check, or leaves it to fill in when they hold different
+  versions.
+- `n8c ctl discover` left out the `n8n.smtp` block when `N8N_SMTP_HOST` was set without
+  `N8N_EMAIL_MODE`, although n8n's default mode is `smtp` and it does send mail then.
+- `n8c ctl discover` looked for n8n's own config, which holds the encryption key, under
+  `N8N_USER_FOLDER` or `HOME` only. With neither set, as for a unit without `User=`, n8n keeps it in its
+  working folder, and discover now looks there.
 
 ### Known limits
 

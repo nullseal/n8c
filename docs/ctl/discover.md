@@ -40,7 +40,8 @@ wrote /root/n8c-config.yaml: 1 value to fill in: postgres.user
 next: fill in every "FILL IN" value and look at every "check" comment in the file
 ```
 
-Without `--output` it prints the config. It never overwrites a file. If the file exists, it stops
+Without `--output` it prints the config. The file is created with mode 600, for root only: `n8n.env`
+may hold a value that should not be read by everyone. It never overwrites a file. If the file exists, it stops
 with `discover: <path> exists; discover never overwrites a file: remove it or pick another path`,
 exit 1. It writes the file under a temporary name in the same folder and links it to the path you
 named, so a file that appears while it runs is not overwritten either. That needs a file system
@@ -68,12 +69,12 @@ Where each value comes from:
 
 | Config value | Read from |
 | --- | --- |
-| `n8n.version` | `package.json` of the running n8n's package. Looked up in npm's global folder beside its `node`, in `/usr/lib` or `/usr/local/lib`, and in its working folder. In a container, the container's files are read |
+| `n8n.version` | `package.json` of the package that holds the script n8n runs: from its command line, the shell that started it, or `ExecStart=` of its unit, where a bare `n8n` run by `env` or `sh -c` is looked up in the `PATH` of the process. When none names it, npm's usual folders are searched: the global folder beside its `node`, `/usr/lib`, `/usr/local/lib` and its working folder. The version found there is a `check`, as it is a guess, and with different versions the value is `FILL IN` and the comment names each. In a container only those folders are searched, with the container's files |
 | `n8n.domain` | `N8N_HOST`, else the host of `N8N_EDITOR_BASE_URL`, `N8N_WEBHOOK_URL` or `WEBHOOK_URL`, else `server_name` of the nginx server that proxies to n8n. IP addresses, and `localhost` in `N8N_HOST`, are skipped with a comment that says so; `localhost` in a URL is skipped silently |
 | `n8n.port` | `N8N_PORT`, else 5678, n8n's default. The comment says `(ss)` when `ss` shows n8n listening on that port |
 | `n8n.listenAddress` | 127.0.0.1 with an nginx block; otherwise the IPv4 address n8n listens on. An n8n that listens on all interfaces gets a `check` |
 | `n8n.memoryHigh`, `memoryMax` | `MemoryHigh` and `MemoryMax` of n8n's systemd unit. When a limit is not set, or n8n is not under systemd, a suggestion: half and five eighths of the RAM, at most `4G` and `5G`. `memoryHigh` is raised to the next whole GiB above what n8n uses now, and `memoryMax` to at least 1 GiB above that; `memoryMax` is never below `memoryHigh`. Without `/proc/meminfo` the values are left open |
-| `n8n.smtp` | `N8N_SMTP_HOST`, `N8N_SMTP_PORT`, `N8N_SMTP_USER`, `N8N_SMTP_SENDER` and `N8N_SMTP_SSL`. Left out when `N8N_EMAIL_MODE` is not `smtp` |
+| `n8n.smtp` | `N8N_SMTP_HOST`, `N8N_SMTP_PORT`, `N8N_SMTP_USER`, `N8N_SMTP_SENDER` and `N8N_SMTP_SSL`. Left out when `N8N_EMAIL_MODE` is empty, or when neither it nor `N8N_SMTP_HOST` is set: n8n's default mode is `smtp`, so a host alone is enough |
 | `n8n.env` | Every other setting of n8n's `.env` that `n8c ctl` does not write itself, and from the process environment those n8n reads (below). Left out when there are none |
 | `postgres.database`, `user` | `DB_POSTGRESDB_DATABASE` and `DB_POSTGRESDB_USER`, else n8n's defaults (`n8n`, `postgres`). On SQLite: `n8c ctl`'s defaults, with a `check` |
 | `qdrant` | The running qdrant's answer to `GET /` (its version; no API key needed) and its ports. `sha256` comes from n8c's own list of digests (qdrant 1.18.1). For another version the comment gives the download URL whose sha256 to put there. When no qdrant answers: version 1.18.1 and ports 6333 and 6334, with a `check`. The block is always written, under this comment: delete the qdrant block to leave qdrant alone; n8c then neither installs, checks nor backs up a qdrant |
@@ -83,7 +84,8 @@ Where each value comes from:
 
 n8n's settings are read from the environment of the running process (`/proc/<pid>/environ`) and
 from the `.env` file in its working folder, which n8n reads at start. The environment wins when both
-set a value. The `.env` is read only when it is a regular file of at most 1 MiB; a link, a FIFO, a
+set a value. The `.env` is read exactly as n8n reads it: outside quotes a `#` starts a comment, also
+without a space before it. It is read only when it is a regular file of at most 1 MiB; a link, a FIFO, a
 device, a larger file, or one that is replaced while it is read is not read at all, and the header says
 so. The database password, the encryption key and the SMTP password show up only as "is set":
 discover never writes their values, in the file or on the screen.
@@ -94,9 +96,10 @@ For `n8n.env`, discover takes from the process environment only names that start
 `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (upper or lower case). Some settings it does not write,
 and the header names each:
 
-- A name that looks like a secret (a part between `_` is `PASS`, `PASSPHRASE`, `PWD`, `KEY` or
-  `CREDENTIALS`, or ends in `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN` or `APIKEY`): put it in
-  `/etc/n8nctl/secrets.yaml` under `n8nEnv`.
+- A name that looks like a secret (a part between `_` is `PASSPHRASE`, `PWD`, `CREDENTIAL`, `CERT` or
+  `HEADERS`, or ends in `PASS`, `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN` or `KEY`; a plural `S` counts
+  too): put it in `/etc/n8nctl/secrets.yaml` under `n8nEnv`. The rule is wide on purpose, so it also
+  takes a name such as `NODE_EXTRA_CA_CERTS`, whose value is no secret.
 - An address with a user or password in it, such as a proxy: put it there too.
 - A name that is under `n8nEnv` in that file already.
 - A name or value that the config would refuse, with the reason.
@@ -146,7 +149,8 @@ No test runs these steps. Try them on a copy first. Use the same n8n version on 
 
 1. **The encryption key, before the install.** Without it, n8n cannot read the credentials it
    saved. The header says where the key is: `N8N_ENCRYPTION_KEY` in n8n's environment, or the
-   `encryptionKey` value in `.n8n/config` in n8n's user folder. On the new host, before
+   `encryptionKey` value in `.n8n/config` in n8n's user folder. That folder is `N8N_USER_FOLDER`, else
+   `HOME`, else n8n's working folder. On the new host, before
    `n8c ctl install`, paste it into the file below, then press Enter and Ctrl-D. The key never shows
    up in a command line:
 

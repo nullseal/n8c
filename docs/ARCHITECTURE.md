@@ -1322,8 +1322,9 @@ flowchart TD
     INST --> FIN["n8n.service runs n8n: state gets the adoption, the mark goes"]
     FIN --> OK(["adopt complete: what was left, and how to go back"])
     SAFE & MARK & CARRY -->|"a failure"| SAME(["the old n8n runs as before; exit 1"])
-    STOPU & FILES & REC & INST & FIN -->|"a failure"| BACK["the way back: n8c ctl's n8n stopped; the old unit, its settings<br/>files and the user's home back; the copy of the files set aside;<br/>the old n8n started"]
+    STOPU & FILES & REC & INST & FIN -->|"a failure"| BACK["the way back: what is missing of the old unit's settings files back;<br/>n8c ctl's n8n stopped; the old unit and the user's home back;<br/>the copy of the files set aside; the old n8n started"]
     BACK --> OLD(["the old n8n runs again; exit 1"])
+    BACK -->|"something is left undone"| LEFT(["the old n8n runs; the lines 'not done' say what is left;<br/>the mark stays; exit 1"])
     BACK -->|"a failure"| HAND(["the lines to run by hand; the mark stays"])
 ```
 
@@ -1334,7 +1335,7 @@ flowchart TD
 
 | The host | `adopt` | `adopt --undo` |
 |---|---|---|
-| A take-over that was cut off | goes on from the action it stopped at | the way back |
+| A take-over that was cut off | runs the stage it was in again: what is done is skipped, and n8n's files may be copied again | the way back |
 | An undo of a finished adoption that was cut off | stays with `n8c ctl`'s n8n: stops the old unit, starts `n8n.service`; copies nothing | tries the old n8n again |
 | An undo of an unfinished adoption that was cut off | takes the host over again, with a new copy of the old `.n8n` | the way back again |
 
@@ -1345,8 +1346,10 @@ flowchart TD
   from the unit's own `TimeoutStopSec=` and `TimeoutStartSec=`.
 - Whether the copy in `/var/lib/n8n/.n8n` may be used is read from the host, not from the mark: for an
   adoption that has not finished, only when `n8c ctl`'s unit is in place and enabled and the old unit is
-  neither running nor enabled. Otherwise the old folder is copied again.
-- `adopt` never records Node.js, qdrant or nginx: install takes any Node.js of the right major, and the
-  other two are refused by install's own rule when the config has their block.
+  neither running nor enabled. Otherwise the old folder is copied again, and always after an undo that
+  had begun.
+- `adopt` never records a Node.js, qdrant or nginx that was there before: install takes any Node.js of
+  the right major, and the other two are refused by install's own rule when the config has their block.
+  What install's steps install themselves during the take-over, they record as always.
 
 **Source:** `src/ctl/main.ts` (`parseCommandLine`, `run`, `mutating`, `locked`, `runCtl`), `src/server.ts`, `src/cli.ts` (`runCli`), `src/ctl/commands/install.ts` (`installSteps`, `preflight`, `runInstall`), `src/ctl/commands/backup.ts` (`backupPreflight`, `backupActions`, `runBackup`), `src/ctl/commands/upgrade.ts` (`upgradePreflight`, `runUpgrade`), `src/ctl/commands/rollback.ts` (`rollbackPreflight`, `runRollback`), `src/ctl/commands/restore.ts` (`restoreDataActions`, `runRestore`), `src/ctl/commands/adopt.ts` (`adoptActions`, `backActions`, `ctlActions`, `runAdopt`, `runAdoptUndo`), `src/ctl/commands/adopt-preflight.ts` (`adoptPreflight`), `src/ctl/core/adoption.ts`, `src/ctl/core/step.ts` (`runSteps`), `src/ctl/core/action.ts` (`runActions`), `src/ctl/core/interrupt.ts` (`RunGuard`), `src/ctl/core/lock.ts` (`acquireLock`), `src/ctl/core/unfinished.ts`, `src/ctl/core/state.ts`, `src/ctl/core/runner.ts`, `src/ctl/core/real-runner.ts`, `src/ctl/core/fake-runner.ts`, `src/ctl/core/logging-runner.ts`, `src/ctl/modules/*.ts` (`*InstallSteps`), `src/ctl/modules/backup.ts` (`pruneList`).

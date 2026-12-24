@@ -72,35 +72,23 @@ export function parseEnviron(text: string): Map<string, string> {
   return env;
 }
 
+/** The one expression with which dotenv 17.2.3 reads a file, as it is in its `lib/main.js`. */
+const DOTENV_LINE =
+  /(?:^|^)\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)/mg;
+
 /**
- * A `.env` file as n8n's dotenv reads it: `KEY=value`, an optional `export`, single, double or
- * back quotes, `#` comments (inside quotes a `#` is kept). A quoted value may run over lines; its
- * lines are then no settings of their own. Other lines are skipped.
+ * A `.env` file as n8n reads it. This is `parse` of dotenv 17.2.3, which n8n pins, step by step: a
+ * parser of our own would differ from it in some line, and n8n would then get another value than the
+ * one that was compared (a comment after an empty table prefix is one such line).
  */
 export function parseDotenv(text: string): Map<string, string> {
   const env = new Map<string, string>();
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(.*)$/.exec(lines[i]);
-    if (!m) continue;
-    let value = m[2].trim();
-    const quote = /^["'`]/.exec(value)?.[0];
-    if (quote && value.indexOf(quote, 1) < 0) {
-      // The line that closes the quote ends with it, or has only a comment after it.
-      const closes = new RegExp(`${quote}\\s*(#.*)?$`);
-      const end = lines.findIndex((l, at) => at > i && l.includes(quote));
-      if (end >= 0 && closes.test(lines[end])) {
-        value = [m[2], ...lines.slice(i + 1, end + 1)].join("\n").trim();
-        i = end;
-      }
-    }
-    const quoted = /^(["'`])([\s\S]*)\1/.exec(value);
-    if (quoted) {
-      value = quoted[1] === '"' ? quoted[2].replace(/\\n/g, "\n") : quoted[2];
-    } else {
-      value = value.replace(/\s+#.*$/, "");
-    }
-    env.set(m[1], value);
+  for (const [, name, raw] of text.replace(/\r\n?/mg, "\n").matchAll(DOTENV_LINE)) {
+    let value = (raw ?? "").trim();
+    const quote = value[0];
+    value = value.replace(/^(['"`])([\s\S]*)\1$/mg, "$2");
+    if (quote === '"') value = value.replace(/\\n/g, "\n").replace(/\\r/g, "\r");
+    env.set(name, value);
   }
   return env;
 }

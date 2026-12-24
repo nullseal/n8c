@@ -1,7 +1,7 @@
 /**
  * `n8c ctl discover`: reads the n8n stack that runs on this host, whoever installed it, and writes
- * an n8c config template. Read-only: it runs `ps`, `ss`, `systemctl show`, `nginx -T`, `uname`
- * and `id`, reads files under `/proc`, and asks qdrant for its version over HTTP. It never runs
+ * an n8c config template. Read-only: it runs `ps`, `ss`, `systemctl show`, `nginx -T`, `uname`,
+ * `readlink` and `id`, reads files under `/proc`, and asks qdrant for its version over HTTP. It never runs
  * n8n or qdrant.
  *
  * Secrets: n8n's environment holds the database password, the encryption key and the SMTP
@@ -9,8 +9,9 @@
  * `extraSettings` takes the settings the env file template does not write, and keeps only the
  * names of those that may be secrets; the rest is dropped where it is parsed.
  */
+import { posix } from "node:path";
 import { FILL_IN, isIPAddress, valueProblem } from "../core/config.ts";
-import { looksSecret, nameProblem, valueCarryProblem } from "../core/extra-env.ts";
+import { looksSecret, settingProblem, withoutAdvice } from "../core/extra-env.ts";
 import {
   type Listener,
   MEMORY_CAP_MIB,
@@ -183,7 +184,8 @@ function extraSettings(
     if (templateSetting(name)) continue;
     const [vars, from] = environ[0].has(name) ? environ : dotenv;
     const value = vars.get(name)!;
-    const refused = nameProblem(name) ?? valueCarryProblem(value);
+    // The whole check of the config, or the template would be one that the config refuses.
+    const refused = settingProblem(name, value);
     if (refused) extras.refused.push([name, refused]);
     else if (looksSecret(name)) extras.secretNames.push(name);
     else if (hasUserInfo(name, value)) extras.addressNames.push(name);
@@ -232,7 +234,7 @@ async function extraFields(
     );
   }
   for (const [name, why] of extras.refused) {
-    notes.push(`${name} is left out of n8n.env: it ${why}.`);
+    notes.push(`${name} is left out of n8n.env: it ${withoutAdvice(why)}.`);
   }
   return Object.fromEntries(
     [...extras.values].filter(([name]) => !there.has(name))
@@ -346,8 +348,14 @@ export interface N8nFacts {
   env: Env;
   extras: Extras;
   version: Field;
-  /** npm's folder of the running n8n, when its package.json was read. */
+  /** npm's folder of the running n8n; null when it was not read, or is only a guess. */
   packageDir: string | null;
+  /** Every n8n that may be the running one: only guesses when `packageDir` is null. */
+  packages: { path: string; version: string }[];
+  /** The folders in which discover looks for n8n when nothing names the script that runs. */
+  candidates: string[];
+  /** The working folder of the process, or null when it could not be read. */
+  cwd: string | null;
   port: number;
   portField: Field;
   /** The address n8n listens on as `ss` shows it, or null when not seen. */
@@ -375,6 +383,120 @@ async function placeOf(
   const ours = await ns("self");
   const container = theirs !== null && ours !== null ? theirs !== ours : cgroup.container;
   return { unit: container ? null : cgroup.unit, container };
+}
+
+/**
+ * The folder that holds n8n's `.n8n`, as n8n takes it; null when that is the working folder and `cwd`
+ * is not known. systemd sets HOME only for a unit with `User=`, and n8n never looks into the passwd
+ * file. An empty variable counts as set for n8n, and an empty folder is the working one. The root
+ * folder is "", so that a path can follow it.
+ */
+export function n8nUserFolder(
+  get: (name: string) => string | undefined,
+  cwd: string | null,
+): string | null {
+  const folder = (get("N8N_USER_FOLDER") ?? get("HOME")) || cwd;
+  return folder === null ? null : folder.replace(/\/+$/, "");
+}
+
+/** The words of a command line that name n8n's script with a path. */
+const scriptsIn = (line: string) =>
+  line.split(/[\s'";&|()]+/).filter((w) => /\/n8n(\.js)?$/.test(w));
+
+const ENV_PREFIX = /^(\S*\/)?env(\s+(-[iS]|--|[A-Za-z_]\w*=\S*))*\s+/;
+const SHELL_TEXT = /^(?:\S*\/)?(?:ba|da|z|k)?sh(?:\s+-o\s+\w+|\s+-[a-z]+)*?\s+-[a-z]*c\s+["']?(.*)$/;
+const BARE_COMMAND =
+  /(^|[;&|({]|\b(then|else|do)\s)\s*((exec|command|nohup|[A-Za-z_]\w*=\S*)\s+)*n8n(?=$|[\s;&|)"'])/;
+
+/**
+ * Whether the command line of a unit has `env` or a shell run the bare command `n8n`, which they look up
+ * in the PATH they give it. Any other word `n8n` may be a user or an argument; npx and npm look into the
+ * project's own folder first, and systemd looks up the program of a unit in a list of its own.
+ */
+function runsBareN8n(argv: string): boolean {
+  const line = argv.replace(ENV_PREFIX, "");
+  if (line !== argv && /^n8n(\s|$)/.test(line)) return true;
+  return BARE_COMMAND.test(SHELL_TEXT.exec(line)?.[1] ?? "");
+}
+
+/**
+ * The program `n8n` that the process `pid` finds in its PATH, or null when that is not sure: root may see
+ * one that the user of the process cannot reach, and what a PATH without absolute folders means depends
+ * on where the process was. Without a PATH each program has another list of its own.
+ */
+async function n8nInPath(
+  runner: Runner,
+  pid: number,
+  path: string | undefined,
+  real: (path: string) => Promise<string | null>,
+): Promise<string | null> {
+  const stat = (p: string) => runner.stat(p).catch(() => null);
+  const user = (await stat(`/proc/${pid}`))?.owner;
+  const reachable = async (file: string) => {
+    for (let p = file; p !== "/"; p = posix.dirname(p)) {
+      const st = await stat(p);
+      if (st === null || (user !== "root" && st.owner !== user && !(st.mode & 0o001))) return false;
+    }
+    return true;
+  };
+  for (const dir of (path ?? "").split(":")) {
+    if (!dir.startsWith("/")) return null;
+    const file = posix.join(dir, "n8n");
+    const st = await stat(file);
+    if (!st?.isFile || !(st.mode & 0o111)) continue;
+    const target = await real(file);
+    return target !== null && await reachable(file) && await reachable(target) ? file : null;
+  }
+  return null;
+}
+
+/**
+ * npm's folder of the n8n whose script the process runs, or null. n8n sets its process title, which
+ * replaces the command line in `ps` and in `/proc`, so what started it is asked too: a shell leaves
+ * the program's path in `_`, and the unit has it in `ExecStart=`, or a bare `n8n` for the PATH.
+ */
+async function packageOfScript(
+  runner: Runner,
+  p: { pid: number; args: string; environ: Map<string, string>; unit: string | null; cwd: string | null },
+  candidates: string[],
+  notes: string[],
+): Promise<{ path: string; version: string } | null> {
+  const real = async (path: string) =>
+    (await output(runner, "readlink", ["-f", path], notes))?.trim() || null;
+  const packageOf = async (script: string) => {
+    if (!script.startsWith("/") && p.cwd === null) return null;
+    let dir = posix.dirname(await real(posix.resolve(p.cwd ?? "/", script)) ?? "/");
+    for (; dir !== "/"; dir = posix.dirname(dir)) {
+      const version = await packageVersion(runner, `/proc/${p.pid}/root${dir}/package.json`);
+      if (version) return { path: dir, version };
+    }
+    return null;
+  };
+  const execStart = async () => {
+    if (p.unit === null) return [];
+    const shown = await output(runner, "systemctl", ["show", p.unit, "--property=ExecStart"], notes);
+    const lines = [...(shown ?? "").matchAll(/argv\[\]=(.*?) ; ignore_errors=/g)].map((m) => m[1]);
+    const scripts = lines.flatMap(scriptsIn);
+    if (!lines.some(runsBareN8n)) return scripts;
+    const inPath = await n8nInPath(runner, p.pid, p.environ.get("PATH"), real);
+    // A path beside a bare `n8n` that leads nowhere does not say which of the two is the server.
+    return inPath === null ? [] : [...scripts, inPath];
+  };
+  for (
+    const scripts of [() => scriptsIn(p.args), () => scriptsIn(p.environ.get("_") ?? ""), execStart]
+  ) {
+    const found = new Map<string, string>();
+    for (const script of await scripts()) {
+      const pkg = await packageOf(script);
+      if (pkg) found.set(pkg.path, pkg.version);
+    }
+    if (found.size !== 1) continue;
+    const [[path, version]] = found;
+    // A folder behind a link keeps the name by which n8c ctl looks for its own n8n.
+    for (const c of candidates) if (await real(c) === path) return { path: c, version };
+    return { path, version };
+  }
+  return null;
 }
 
 export async function readN8n(
@@ -451,7 +573,7 @@ export async function readN8n(
   const extras = extraSettings(...sources);
   queueNote(env);
 
-  // The package: npm's global folder next to node (the process is node; `ps` shows its title).
+  // Where nothing names the script: npm's global folder next to node, and its usual places.
   const exe = (await output(runner, "readlink", [`/proc/${pid}/exe`], notes))?.trim()
     .replace(/ \(deleted\)$/, "");
   const prefix = exe ? /^(.*)\/bin\/[^/]+$/.exec(exe)?.[1] : undefined;
@@ -461,24 +583,44 @@ export async function readN8n(
     "/usr/local/lib/node_modules/n8n",
     ...(cwd ? [under(cwd, "node_modules/n8n")] : []),
   ].filter((p, i, all) => all.indexOf(p) === i);
-  let version: Field = open(
-    `n8n runs (pid ${pid}) but discover read no package.json of n8n in ${candidates.join(", ")}; ` +
-      "put the exact n8n version here",
+  // In a container, links lead to other places than they do here.
+  const own = cgroup.container ? null : await packageOfScript(
+    runner,
+    { pid, args: mains[0].args, environ, unit: cgroup.unit, cwd },
+    candidates,
+    notes,
   );
-  let packageDir: string | null = null;
-  for (const path of candidates) {
+  const packages: N8nFacts["packages"] = own ? [own] : [];
+  for (const path of own ? [] : candidates) {
     const v = await packageVersion(runner, `/proc/${pid}/root${path}/package.json`);
-    if (v) {
-      packageDir = path;
-      version = found(v, `${path}/package.json${where}`);
-      break;
-    }
+    if (v) packages.push({ path, version: v });
   }
+  const agree = packages.length > 0 && packages.every((p) => p.version === packages[0].version);
+  // The n8n that runs may be in none of these folders. adopt takes over no container.
+  const sure = agree && (own !== null || cgroup.container);
+  const version: Field = sure
+    ? found(packages[0].version, `${packages[0].path}/package.json${where}`)
+    : agree
+    ? check(
+      packages[0].version,
+      `a guess: neither n8n's command line nor its unit names the script that n8n runs (pid ${pid}), ` +
+        `and this is the n8n in ${packages.map((p) => p.path).join(" and ")}; look which n8n it starts`,
+    )
+    : packages.length > 0
+    ? open(
+      `n8n runs (pid ${pid}) but discover could not tell which of these it is: ` +
+        `${packages.map((p) => `${p.version} in ${p.path}`).join(", ")}; put the exact version of ` +
+        "the running n8n here",
+    )
+    : open(
+      `n8n runs (pid ${pid}) but discover read no package.json of n8n in ${candidates.join(", ")}; ` +
+        "put the exact n8n version here",
+    );
 
   const portText = env.values.get("N8N_PORT");
   const port = portText && /^\d+$/.test(portText.value) ? Number(portText.value) : 5678;
-  const own = listeners.find((l) => l.port === port && l.pids.includes(pid));
-  const portField = own
+  const listener = listeners.find((l) => l.port === port && l.pids.includes(pid));
+  const portField = listener
     ? found(port, "the port n8n listens on (ss)")
     : portText
     ? found(port, `N8N_PORT in ${portText.from}`)
@@ -494,12 +636,15 @@ export async function readN8n(
     how,
     container: cgroup.container,
     unit: cgroup.unit,
-    packageDir,
+    packageDir: sure ? packages[0].path : null,
+    packages,
+    candidates,
+    cwd,
     env,
     extras,
     port,
     portField,
-    listenAddress: own?.address ?? null,
+    listenAddress: listener?.address ?? null,
     envUnread,
     unseen: false,
   };
@@ -514,6 +659,9 @@ export async function readN8n(
       extras: noExtras(),
       version,
       packageDir: null,
+      packages: [],
+      candidates: [],
+      cwd: null,
       port: 5678,
       portField: check(5678, "n8n's default port"),
       listenAddress: null,
@@ -550,6 +698,9 @@ async function unseenN8n(runner: Runner, notes: string[]): Promise<N8nFacts> {
     extras: noExtras(),
     version,
     packageDir: null,
+    packages: [],
+    candidates: [],
+    cwd: null,
     port: 5678,
     portField: check(5678, "n8n's default port"),
     listenAddress: null,
@@ -974,18 +1125,21 @@ function postgresFields(n8n: N8nFacts, notes: string[]): Draft["postgres"] {
 }
 
 function smtpFields(n8n: N8nFacts, notes: string[]): Pick<Draft["n8n"], "smtp" | "smtpNote"> {
-  const mode = n8n.env.values.get("N8N_EMAIL_MODE")?.value;
-  if (mode !== "smtp") {
+  // As n8n reads it: without spaces and quotes around it, and anything unknown is its default, smtp.
+  const mode = n8n.env.values.get("N8N_EMAIL_MODE")?.value.trim().replace(/^(['"])(.*)\1$/, "$2");
+  const host = n8n.env.values.get("N8N_SMTP_HOST")?.value || n8n.env.fileKeys.includes("N8N_SMTP_HOST");
+  if (mode === "" || (mode !== "smtp" && !host)) {
     return {
       smtp: null,
       smtpNote: n8n.pid === null
         ? "smtp is optional: add the block of the example config to send mail."
-        : mode === undefined && n8n.envUnread
-        ? "n8n's environment does not set N8N_EMAIL_MODE to smtp, and discover did not read " +
-          "n8n's .env, so the smtp block is left out; add the block of the example config if n8n " +
-          "sends mail over SMTP."
-        : "n8n sends no mail over SMTP here (N8N_EMAIL_MODE is not smtp), so the smtp block is " +
-          "left out; add the block of the example config to send mail.",
+        : mode !== "" && n8n.envUnread
+        ? "n8n's environment does not set N8N_SMTP_HOST, and discover did not read n8n's .env, so " +
+          "the smtp block is left out; add the block of the example config if n8n sends mail over " +
+          "SMTP."
+        : `n8n sends no mail over SMTP here (${
+          mode === "" ? "N8N_EMAIL_MODE is empty" : "N8N_SMTP_HOST is not set"
+        }), so the smtp block is left out; add the block of the example config to send mail.`,
     };
   }
   const text = (key: string, what: string): Field => {
@@ -1029,12 +1183,21 @@ async function encryptionKeyNote(runner: Runner, n8n: N8nFacts, notes: string[])
     notes.push(`n8n's encryption key is set in its environment (N8N_ENCRYPTION_KEY). ${carry}`);
     return;
   }
-  const folder = n8n.env.values.get("N8N_USER_FOLDER")?.value ?? n8n.env.values.get("HOME")?.value;
-  const config = folder ? `${folder.replace(/\/+$/, "")}/.n8n/config` : null;
+  const maybeEnv = "n8n's .env, which discover did not read, may set it (N8N_ENCRYPTION_KEY)";
+  const folder = n8nUserFolder((name) => n8n.env.values.get(name)?.value, n8n.cwd);
+  if (folder === null) {
+    notes.push(
+      "n8n's encryption key is not set in its environment, and discover could not tell where n8n's " +
+        "own config with the key is: neither N8N_USER_FOLDER nor HOME is set, so it is in n8n's " +
+        `working folder, which could not be read. ${n8n.envUnread ? `${maybeEnv}. ` : ""}${carry}`,
+    );
+    return;
+  }
+  const config = `${folder}/.n8n/config`;
   const at = `${config}${n8n.container ? " in the container" : ""}`;
   let there = false;
   try {
-    there = config !== null && await runner.exists(`/proc/${n8n.pid}/root${config}`);
+    there = await runner.exists(`/proc/${n8n.pid}/root${config}`);
   } catch (e) {
     const error = e instanceof Error ? e.name : String(e);
     notes.push(
@@ -1042,7 +1205,6 @@ async function encryptionKeyNote(runner: Runner, n8n: N8nFacts, notes: string[])
     );
     return;
   }
-  const maybeEnv = "n8n's .env, which discover did not read, may set it (N8N_ENCRYPTION_KEY)";
   if (there && n8n.envUnread) {
     notes.push(
       `n8n's encryption key is not set in its environment. ${maybeEnv}; else it is in ${at} ` +
@@ -1351,7 +1513,7 @@ export async function runDiscover(
     return 0;
   }
   try {
-    await runner.createFile(opts.output, text, { mode: 0o644 });
+    await runner.createFile(opts.output, text, { mode: 0o600 });
   } catch (e) {
     if (!(e instanceof AlreadyExistsError)) throw e;
     exists();

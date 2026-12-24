@@ -20,6 +20,11 @@ const listen = (address: string, port: number, pid: number, name = "node") =>
 const qdrantRoot = (version: string) =>
   JSON.stringify({ title: "qdrant - vector search engine", version, commit: "0" });
 
+/** `systemctl show --property=ExecStart`, as systemd prints it. */
+const execStart = (argv: string) => ({
+  stdout: `ExecStart={ path=${argv.split(" ")[0]} ; argv[]=${argv} ; ignore_errors=no ; start_time=[n/a] ; pid=812 }\n`,
+});
+
 /** A host with nothing on it but Ubuntu: discover finds no n8n, nginx or qdrant. */
 function bareHost(): FakeRunner {
   const r = new FakeRunner();
@@ -91,6 +96,8 @@ function n8nctlHost(): FakeRunner {
     "/proc/812/root/usr/lib/node_modules/n8n/package.json",
     JSON.stringify({ name: "n8n", version: "2.49.9" }),
   );
+  r.on("systemctl show n8n.service --property=ExecStart", execStart("/usr/bin/n8n start"));
+  r.on("readlink -f /usr/bin/n8n", { stdout: "/usr/lib/node_modules/n8n/bin/n8n\n" });
   r.on("systemctl show n8n.service --property=MemoryHigh,MemoryMax,MemoryCurrent", {
     stdout: lines("MemoryHigh=2147483648", "MemoryMax=2621440000", "MemoryCurrent=524288000"),
   });
@@ -308,9 +315,11 @@ test("a stack set up by hand: .env, nvm, pm2, an nginx upstream; refused values 
   const draft = await discover(foreignHost());
   assertEquals(openPaths(draft), ["n8n.smtp.sender", "n8n.smtp.ssl", "postgres.user"]);
   assertEquals(draft.n8n.version, {
-    state: "found",
+    // pm2 is what the unit runs, and n8n's title hides its command line.
+    state: "check",
     value: "1.123.4",
-    from: "/home/n8n/.nvm/versions/node/v24.11.0/lib/node_modules/n8n/package.json",
+    why: "a guess: neither n8n's command line nor its unit names the script that n8n runs (pid 4242), and " +
+      "this is the n8n in /home/n8n/.nvm/versions/node/v24.11.0/lib/node_modules/n8n; look which n8n it starts",
   });
   assertEquals(draft.n8n.domain, {
     state: "found",
@@ -359,7 +368,7 @@ test("a stack set up by hand: .env, nvm, pm2, an nginx upstream; refused values 
   assertNoSecret(JSON.stringify(draft));
   assertStringIncludes(
     text,
-    "# - n8n 1.123.4 runs as the systemd unit pm2-n8n.service (pid 4242).",
+    "# - n8n runs as the systemd unit pm2-n8n.service (pid 4242).",
   );
   assertStringIncludes(text, "n8n's encryption key is in /home/n8n/.n8n/config (the encryptionKey");
   assertStringIncludes(text, "n8n has an SMTP password; discover does not copy it.");
@@ -855,7 +864,7 @@ test("a command that times out is named, and discover goes on without it", async
   assert(!text.includes("`ss` did not run here"));
   assertEquals(draft.nginx, null);
   assertStringIncludes(draft.nginxNote, "discover could not tell whether nginx proxies to n8n");
-  assertEquals(draft.n8n.version.state, "found");
+  assertEquals(draft.n8n.version.state, "check");
   assertNoSecret(text);
   assertEquals(draft.postgres.user.state, "open");
 
@@ -893,9 +902,8 @@ test("the .env is read only as a regular file of at most 1 MiB", async () => {
     );
     assertStringIncludes(
       draft.n8n.smtpNote,
-      "n8n's environment does not set N8N_EMAIL_MODE to smtp, and discover did not read n8n's " +
-        ".env, so the smtp block is left out; add the block of the example config if n8n sends " +
-        "mail over SMTP.",
+      "n8n's environment does not set N8N_SMTP_HOST, and discover did not read n8n's .env, so the " +
+        "smtp block is left out; add the block of the example config if n8n sends mail over SMTP.",
     );
     assertStringIncludes(
       notes,
@@ -1069,7 +1077,7 @@ test("runDiscover prints the template, or writes it once with a summary", async 
     "wrote /root/n8nctl.yaml: 3 values to fill in: n8n.smtp.sender, n8n.smtp.ssl, postgres.user",
     'next: fill in every "FILL IN" value and look at every "check" comment in the file',
   ]);
-  assertEquals(r.fileOptions.get("/root/n8nctl.yaml"), { mode: 0o644 });
+  assertEquals(r.fileOptions.get("/root/n8nctl.yaml"), { mode: 0o600 });
   assertNoSecret(r.files.get("/root/n8nctl.yaml")!);
 
   const again: string[] = [];
@@ -1304,14 +1312,23 @@ test("n8n outside systemd with nothing of its own to read: every source is named
   );
   assertStringIncludes(
     notes,
-    "n8n's encryption key is not set in its environment, and there is no .n8n/config in its " +
-      "user folder. n8n's .env, which discover did not read, may set it (N8N_ENCRYPTION_KEY).",
+    "n8n's encryption key is not set in its environment, and discover could not tell where n8n's " +
+      "own config with the key is: neither N8N_USER_FOLDER nor HOME is set, so it is in n8n's " +
+      "working folder, which could not be read. n8n's .env, which discover did not read, may set " +
+      "it (N8N_ENCRYPTION_KEY).",
   );
   assertStringIncludes(
     (draft.n8n.memoryHigh as { why: string }).why,
     "n8n runs outside a systemd service",
   );
   assertEquals(draft.n8n.version.state, "open");
+
+  r.files.set("/proc/7000/environ", environ({ HOME: "/home/n8n" }));
+  assertStringIncludes(
+    (await discover(r)).notes.join("\n"),
+    "n8n's encryption key is not set in its environment, and there is no .n8n/config in its " +
+      "user folder. n8n's .env, which discover did not read, may set it (N8N_ENCRYPTION_KEY).",
+  );
 
   // What a read throws that is not an Error is named as it is.
   r.denied.clear();
@@ -1387,7 +1404,7 @@ test("smtp without a password, a port or a host is open where it lacks a value",
   });
   assertEquals(draft.n8n.smtp?.port.state, "open");
   assertEquals(draft.n8n.smtp?.ssl.state, "open");
-  // Neither N8N_USER_FOLDER nor HOME: no user folder to look for the key in.
+  // Neither N8N_USER_FOLDER nor HOME: n8n keeps its files in its working folder, which is /.
   assertStringIncludes(
     draft.notes.join("\n"),
     "n8n's encryption key was not found (not in its environment, no .n8n/config in its user folder).",
@@ -1540,16 +1557,32 @@ test("discover leaves out what the config would refuse, and says why", async () 
   r.files.set(
     "/proc/4242/environ",
     r.files.get("/proc/4242/environ")! +
-      environ({ HTTP_PROXY: "user:MARKER@proxy.example.com:3128", N8N_X_URL: "redis://:MARKER@h" }),
+      environ({
+        HTTP_PROXY: "user:MARKER@proxy.example.com:3128",
+        N8N_X_URL: "redis://:MARKER@h",
+        N8N_PATH: "/flows/",
+        N8N_ENDPOINT_HEALTH: "health",
+      }),
   );
   const draft = await discover(r);
   const text = configTemplate(draft, META);
   assert(!text.includes("MARKER") && !JSON.stringify(draft).includes("MARKER"), "a secret leaked");
   const env = parseConfig(fillIn(text)).n8n.env!;
-  for (const name of ["BAD_CHAR", "my.setting", "HTTP_PROXY", "N8N_X_URL"]) {
+  for (const name of ["BAD_CHAR", "my.setting", "HTTP_PROXY", "N8N_X_URL", "N8N_PATH", "N8N_ENDPOINT_HEALTH"]) {
     assert(!(name in env), name);
   }
   const header = text.slice(0, text.indexOf("\nn8n:\n")).replace(/\n# +/g, " ");
+  // Without the reason's advice for a config: the setting is in none yet.
+  assertStringIncludes(
+    header,
+    "N8N_PATH is left out of n8n.env: it would serve n8n under a path, and n8c ctl gives n8n its " +
+      "address without one.",
+  );
+  assertStringIncludes(
+    header,
+    "N8N_ENDPOINT_HEALTH is left out of n8n.env: it would rename /healthz, where n8c ctl asks n8n " +
+      "whether it is ready.",
+  );
   assertStringIncludes(
     header,
     "BAD_CHAR is left out of n8n.env: it holds the character U+FFFE, with which systemd does not " +
@@ -1605,4 +1638,187 @@ test("the template says above the qdrant block that deleting it leaves qdrant al
     "Delete the qdrant block to leave qdrant alone: n8c then neither installs, checks nor " +
       "backs up a qdrant.",
   );
+});
+
+test("without N8N_USER_FOLDER and HOME the key is in n8n's working folder", async () => {
+  const r = n8nctlHost();
+  r.files.set("/proc/812/environ", environ({ DB_TYPE: "postgresdb" }));
+  r.files.set("/proc/812/root/.n8n/config", '{"encryptionKey":"enc-key-SECRET"}');
+  const notes = async () => (await discover(r)).notes.join("\n");
+  assertStringIncludes(await notes(), "n8n's encryption key is in /.n8n/config (the encryptionKey value).");
+  r.on("readlink /proc/812/cwd", { code: 1 });
+  assertStringIncludes(
+    await notes(),
+    "n8n's encryption key is not set in its environment, and discover could not tell where n8n's " +
+      "own config with the key is: neither N8N_USER_FOLDER nor HOME is set, so it is in n8n's " +
+      "working folder, which could not be read. Before an n8c ctl install",
+  );
+});
+
+/** The n8n of n8nctlHost, run from /usr/local by a node in /usr/bin, beside an unused one there. */
+function twoPackages(): FakeRunner {
+  const r = n8nctlHost();
+  r.files.set("/proc/812/root/usr/local/lib/node_modules/n8n/package.json", JSON.stringify({ name: "n8n", version: "2.50.16" }));
+  r.on("readlink -f /usr/local/bin/n8n", { stdout: "/usr/local/lib/node_modules/n8n/bin/n8n\n" });
+  r.on("systemctl show n8n.service --property=ExecStart", execStart("/opt/run"));
+  return r;
+}
+
+test("the running n8n's package is the one that holds the script it runs", async () => {
+  const from = "/usr/local/lib/node_modules/n8n/package.json";
+  const want = { state: "found" as const, value: "2.50.16", from };
+  const unit = (argv: string) => (r: FakeRunner) =>
+    void r.on("systemctl show n8n.service --property=ExecStart", execStart(argv));
+  const ps = (args: string) => (r: FakeRunner) =>
+    void r.on("ps -eo pid=,args=", { stdout: lines(`    812 ${args}`) });
+  const env = (value: string) => (r: FakeRunner) =>
+    void r.files.set("/proc/812/environ", environ({ _: value }));
+  const cases: [string, (r: FakeRunner) => void][] = [
+    ["its command line", ps("node /usr/local/bin/n8n start")],
+    ["its command line, a script of its own", ps("/usr/local/bin/n8n start")],
+    ["the shell that started it", env("/usr/local/bin/n8n")],
+    ["its unit", unit("/usr/local/bin/n8n start")],
+    ["its unit, through node", unit("/usr/bin/node --max-old-space-size=4096 /usr/local/bin/n8n start")],
+    ["its unit, through a shell", unit("/bin/bash -lc exec '/usr/local/bin/n8n' start")],
+    ["a path from its working folder", (r) => {
+      ps("node ./bin/n8n start")(r);
+      r.on("readlink /proc/812/cwd", { stdout: "/usr/local\n" });
+    }],
+  ];
+  for (const [name, setup] of cases) {
+    const r = twoPackages();
+    setup(r);
+    assertEquals((await discover(r)).n8n.version, want, name);
+  }
+});
+
+test("packages of n8n in two versions, and nothing that shows which one runs: the version is open", async () => {
+  const open = async (setup: (r: FakeRunner) => void) => {
+    const r = twoPackages();
+    setup(r);
+    const { version } = (await discover(r)).n8n;
+    assertEquals(version.state, "open");
+    assertStringIncludes(
+      JSON.stringify(version),
+      "discover could not tell which of these it is: 2.49.9 in /usr/lib/node_modules/n8n, 2.50.16 in " +
+        "/usr/local/lib/node_modules/n8n;",
+    );
+  };
+  await open(() => {});
+  // A script that is no part of a package, and a unit that names two.
+  await open((r) =>
+    void r.on("systemctl show n8n.service --property=ExecStart", { stdout: "ExecStart={ path=/opt/n8n ; argv[]=/opt/n8n ; ignore_errors=no }\n" })
+      .on("readlink -f /opt/n8n", { stdout: "/opt/n8n\n" })
+  );
+  await open((r) =>
+    void r.on("systemctl show n8n.service --property=ExecStart", { stdout: "ExecStart={ path=/bin/sh ; argv[]=/bin/sh -c /usr/bin/n8n || /usr/local/bin/n8n ; ignore_errors=no }\n" })
+      .on("readlink -f /usr/bin/n8n", { stdout: "/usr/lib/node_modules/n8n/bin/n8n\n" })
+  );
+  // The same version twice is a guess all the same.
+  const same = twoPackages();
+  same.files.set("/proc/812/root/usr/local/lib/node_modules/n8n/package.json", JSON.stringify({ name: "n8n", version: "2.49.9" }));
+  assertEquals((await discover(same)).n8n.version.state, "check");
+});
+
+test("a bare n8n in ExecStart= is looked up in the PATH of the process", async () => {
+  const PATH = "/nowhere:/opt/tools:/usr/local/bin:/usr/bin";
+  const host = (argv: string, vars: Record<string, string> = { PATH }) => {
+    const r = twoPackages();
+    r.on("systemctl show n8n.service --property=ExecStart", execStart(argv));
+    r.files.set("/proc/812/environ", environ(vars));
+    for (const p of ["/usr/local/bin/n8n", "/usr/bin/n8n"]) {
+      r.files.set(p, "a link");
+      r.fileOptions.set(p, { mode: 0o755, owner: "root:root" });
+    }
+    r.files.set("/usr/local/lib/node_modules/n8n/bin/n8n", "x");
+    r.fileOptions.set("/usr/local/lib/node_modules/n8n/bin/n8n", { mode: 0o755 });
+    // Neither a folder nor a file that is no program is run.
+    r.files.set("/opt/tools/n8n/notes", "x");
+    return r;
+  };
+  const version = async (r: FakeRunner) => (await discover(r)).n8n.version;
+  const usrLocal = { state: "found" as const, value: "2.50.16", from: "/usr/local/lib/node_modules/n8n/package.json" };
+  for (const argv of [
+    "/usr/bin/env n8n start",
+    "/usr/bin/env -S N8N_PORT=5678 n8n start",
+    "/bin/sh -c exec n8n start",
+    "/bin/bash -lc . /opt/nvm.sh && cd /srv/n8n; TZ=UTC n8n start",
+    "/bin/bash -o pipefail -c n8n start",
+    "/usr/bin/env bash -c n8n",
+  ]) assertEquals(await version(host(argv)), usrLocal, argv);
+
+  // Where the word is no command of a shell or env, or another PATH may have been used, nothing is known.
+  for (const argv of [
+    "/usr/bin/npx n8n start",
+    "/bin/sh -c exec npx n8n start",
+    "/bin/sh /opt/start.sh n8n",
+    "/usr/bin/sudo -u n8n /opt/start.sh",
+    "/usr/bin/env -u n8n /opt/start.sh",
+    "n8n start",
+    "/bin/sh -c /usr/bin/n8n export:workflow --all; n8n start",
+  ]) assertEquals((await version(host(argv))).state, "open", argv);
+  const env = "/usr/bin/env n8n start";
+  assertEquals((await version(host(env, {}))).state, "open", "no PATH");
+  assertEquals((await version(host(env, { PATH: `:${PATH}` }))).state, "open", "a relative folder");
+  assertEquals((await version(host(env, { PATH: "/nowhere" }))).state, "open", "no hit");
+  // A path beside a bare word that leads nowhere does not decide either.
+  assertEquals((await version(host("/bin/sh -c /usr/bin/n8n audit; n8n start", { PATH: "/nowhere" }))).state, "open");
+
+  // Root sees a program that n8n's user cannot reach: the shell went on to the next folder.
+  const closed = host(env);
+  closed.dirs.set("/proc/812", { mode: 0o555, owner: "node:node" });
+  assertEquals(await version(closed), usrLocal);
+  closed.dirs.set("/usr/local", { mode: 0o700, owner: "root:root" });
+  assertEquals((await version(closed)).state, "open");
+  closed.dirs.set("/usr/local", { mode: 0o700, owner: "node:node" });
+  assertEquals(await version(closed), usrLocal);
+});
+
+test("a package that nothing names as the running one is a check, not found", async () => {
+  const r = n8nctlHost();
+  r.on("systemctl show n8n.service --property=ExecStart", execStart("/bin/sh /opt/n8n/start.sh"));
+  const draft = await discover(r);
+  assertEquals(draft.n8n.version, {
+    state: "check",
+    value: "2.49.9",
+    why: "a guess: neither n8n's command line nor its unit names the script that n8n runs (pid 812), and " +
+      "this is the n8n in /usr/lib/node_modules/n8n; look which n8n it starts",
+  });
+});
+
+test("a package folder behind a link keeps the name n8c ctl knows it by", async () => {
+  const r = n8nctlHost();
+  r.on("ps -eo pid=,args=", { stdout: lines("    812 node /usr/bin/n8n start") });
+  r.on("readlink -f /usr/bin/n8n", { stdout: "/data/node_modules/n8n/bin/n8n\n" });
+  r.on("readlink -f /usr/lib/node_modules/n8n", { stdout: "/data/node_modules/n8n\n" });
+  r.files.set("/proc/812/root/data/node_modules/n8n/package.json", JSON.stringify({ name: "n8n", version: "2.49.9" }));
+  assertEquals((await discover(r)).n8n.version, {
+    state: "found",
+    value: "2.49.9",
+    from: "/usr/lib/node_modules/n8n/package.json",
+  });
+});
+
+test("n8n sends mail when N8N_SMTP_HOST is set, unless N8N_EMAIL_MODE is empty", async () => {
+  const smtp = async (vars: Record<string, string>) => {
+    const r = n8nctlHost();
+    r.files.set("/proc/812/environ", environ(vars));
+    return (await discover(r)).n8n;
+  };
+  const host = { N8N_SMTP_HOST: "smtp.example.com" };
+  // n8n takes its default, smtp, for a value it does not know too.
+  for (const mode of [{}, { N8N_EMAIL_MODE: "SMTP" }, { N8N_EMAIL_MODE: ' "smtp" ' }] as Record<string, string>[]) {
+    assertEquals((await smtp({ ...host, ...mode })).smtp?.host, {
+      state: "found",
+      value: "smtp.example.com",
+      from: "N8N_SMTP_HOST in the environment of n8n.service",
+    });
+  }
+  assertEquals((await smtp({ N8N_SMTP_HOST_FILE: "/run/host" })).smtp?.host.state, "open");
+  const off = await smtp({ ...host, N8N_EMAIL_MODE: "" });
+  assertEquals(off.smtp, null);
+  assertStringIncludes(off.smtpNote, "n8n sends no mail over SMTP here (N8N_EMAIL_MODE is empty)");
+  const none = await smtp({});
+  assertEquals(none.smtp, null);
+  assertStringIncludes(none.smtpNote, "n8n sends no mail over SMTP here (N8N_SMTP_HOST is not set)");
 });

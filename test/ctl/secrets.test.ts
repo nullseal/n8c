@@ -147,6 +147,25 @@ test("readOperatorSecrets: n8nEnv holds extra settings, secret-looking names too
   });
 });
 
+test("readOperatorSecrets: n8nEnv refuses what n8c ctl cannot run n8n with", async () => {
+  for (
+    const [line, name, says] of [
+      ["N8N_ENDPOINT_HEALTH: MARKER", "N8N_ENDPOINT_HEALTH", "would rename /healthz"],
+      ["N8N_CONFIG_FILES: MARKER", "N8N_CONFIG_FILES", "does not read"],
+      ["N8N_SSL_KEY: MARKER", "N8N_SSL_KEY", "serve TLS itself"],
+      ["N8N_SSL_CERT: MARKER", "N8N_SSL_CERT", "serve TLS itself"],
+      ["EXECUTIONS_MODE: queue", "EXECUTIONS_MODE", "queue mode"],
+      ["N8N_PATH: /MARKER/", "N8N_PATH", "under a path"],
+    ]
+  ) {
+    const r = new FakeRunner();
+    r.files.set(OPERATOR_SECRETS_PATH, `n8nEnv:\n  ${line}\n`);
+    const e = await assertRejects(() => readOperatorSecrets(r), Error, says);
+    assert(e.message.startsWith(`${OPERATOR_SECRETS_PATH}: n8nEnv.${name}: `), e.message);
+    assert(!e.message.includes("MARKER"), e.message);
+  }
+});
+
 test("readOperatorSecrets: n8nEnv refusals name the setting, never its value", async () => {
   const cases: [string, string][] = [
     ["n8nEnv: MARKER\n", "n8nEnv must be a mapping of NAME: 'value' lines"],

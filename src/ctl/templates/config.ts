@@ -81,15 +81,19 @@ export function configTemplate(draft: Draft, meta: { version: string; now: Date 
       'Above each value, "from …" says where discover found it, "check: …" marks a default or a ' +
         'suggestion to look at, and "FILL IN: …" marks a value discover could not find or that ' +
         `n8c does not take: replace "${FILL_IN}" with what the comment asks for. n8c ` +
-        `refuses the file while a "${FILL_IN}" is left. The file holds no secrets: n8c makes ` +
-        "its own at install.",
+        `refuses the file while a "${FILL_IN}" is left. discover leaves out the value of every ` +
+        "setting whose name looks like a secret." +
+        (Object.keys(draft.n8n.env).length > 0
+          ? " Look through n8n.env before you share the file."
+          : ""),
       "",
     ),
     "#",
     ...comment(
-      "n8c never takes over software it did not install, so this config is for an " +
-        "`n8c ctl install` on a clean host, or on this host once the old stack is removed. Copy it to " +
-        "/etc/n8nctl/config.yaml there.",
+      "This config is for `n8c ctl adopt` on this host, when n8n is from npm, a systemd unit " +
+        "runs it, and its database is in a Postgres from Ubuntu packages on the same host. For " +
+        "every other stack it is for `n8c ctl install` on a clean host. Copy it to " +
+        "/etc/n8nctl/config.yaml on the host where you run the command.",
       "",
     ),
     "#",

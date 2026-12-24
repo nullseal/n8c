@@ -167,7 +167,7 @@ Postgres and qdrant. Keep `memoryHigh` below `memoryMax`.
 | `n8n.memoryHigh` | systemd `MemoryHigh` for n8n | Non-zero number plus `K`, `M` or `G`: `2G` | `0`, `2g`, `2GB` |
 | `n8n.memoryMax` | systemd `MemoryMax` for n8n | Same format: `2500M` | Same |
 | `n8n.smtp` | Optional mail settings (below) | Block | Unknown keys |
-| `n8n.env` | Optional: more settings of n8n (below) | `NAME: 'value'` lines | Numbers and booleans without quotes, names `install` writes itself, secret-looking names |
+| `n8n.env` | Optional: more settings of n8n (below) | `NAME: 'value'` lines | Numbers and booleans without quotes, names `install` writes itself, secret-looking names, settings `n8c ctl` cannot run n8n with |
 | `postgres.database` | Database name for n8n | `[a-z_][a-z0-9_]*` | `postgres`, `template0`, `template1`, `pg_*`, `all`, `replication`, `sameuser`, `samerole`, `samegroup` |
 | `postgres.user` | Role name for n8n | Same | Same |
 | `qdrant` | Optional block: a qdrant that `n8c ctl` installs and backs up | Block | Unknown keys |
@@ -226,12 +226,19 @@ n8nEnv:
 - A value is a string. Put a number or `true` in quotes, or YAML changes how it is written.
 - A name that `install` writes itself is refused, for example `N8N_PORT` (set `n8n.port`), and so is
   its `_FILE` form.
-- The config refuses a name that looks like a secret: one of its parts between `_` is `PASS`,
-  `PASSPHRASE`, `PWD`, `KEY` or `CREDENTIALS`, or ends in `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN` or
-  `APIKEY` (so also `PGPASSWORD`), in any case. The check reads names only: a password inside a
-  value, such as a proxy address with one, belongs in `n8nEnv` too.
+- The config refuses a name that looks like a secret: one of its parts between `_` is `PASSPHRASE`,
+  `PWD`, `CREDENTIAL`, `CERT` or `HEADERS`, or ends in `PASS`, `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN`
+  or `KEY` (so also `PGPASSWORD`), in any case; a plural `S` counts too (`X_API_KEYS`). The rule is
+  wide on purpose: a name that only looks like a secret, such as `NODE_EXTRA_CA_CERTS`, goes into
+  `n8nEnv` as well. The check reads names only: a password inside a value, such as a proxy address
+  with one, belongs in `n8nEnv` too.
+- Both files refuse what `n8c ctl` cannot run n8n with: `N8N_ENDPOINT_HEALTH` (`n8c ctl` asks n8n at
+  `/healthz` whether it is ready), `N8N_CONFIG_FILES`, `N8N_SSL_KEY` and `N8N_SSL_CERT` (n8n is on
+  plain http, and the proxy ends TLS), `EXECUTIONS_MODE: 'queue'`, an `N8N_PATH` other than `/`, and
+  the `_FILE` form of each. Remove the setting.
 - A name in both files is refused.
-- n8n gets the value as written, line breaks included. A NUL character and code points that are not
+- systemd passes the value to n8n as written, line breaks included. n8n itself then removes blanks at
+  both ends of a value, and one pair of quotes around it. A NUL character and code points that are not
   characters are refused.
 
 The settings follow `install`'s own lines in the env file, sorted by name. A change rewrites the
@@ -550,7 +557,7 @@ you want them gone.
 ## 8. If something fails
 
 Exit codes: 0 success. 1 a check or step failed, preflight refused, the question was declined,
-the lock is held, or a restore or rollback is unfinished. 2 usage, config or unexpected error (one
+the lock is held, or a restore, rollback or adopt is unfinished. 2 usage, config or unexpected error (one
 line, no stack trace).
 
 Preflight refusals print `ERROR preflight: <problem>`, then `ERROR install stopped before changing

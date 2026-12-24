@@ -438,7 +438,8 @@ async function foreignNodeSource(runner: Runner, version: string): Promise<strin
   for (const path of ["/etc/apt/sources.list", ...files.map((f) => `${dir}/${f}`)]) {
     // The step writes this file itself, over one that NodeSource's older script left there too.
     if (path === NODESOURCE_LIST || !(await runner.exists(path))) continue;
-    const text = (await runner.readFile(path)).replace(/^\s*#.*$/gm, "");
+    // With its line break: an empty line in a comment's place would split the stanza of a .sources file.
+    const text = (await runner.readFile(path)).replace(/^[ \t]*#.*(\r?\n|$)/gm, "");
     const active = text.split(/\n\s*\n/).some((s) =>
       s.includes("deb.nodesource.com") && !/^Enabled:\s*(no|false|off|0)\s*$/im.test(s)
     );

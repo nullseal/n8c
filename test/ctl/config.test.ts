@@ -631,6 +631,21 @@ test("n8n.env: a name that looks like a secret goes into secrets.yaml, and no va
     "X_APIKEY",
     "A_AUTHTOKEN",
     "CLIENTSECRET_B",
+    // Plurals.
+    "OPENAI_API_KEYS",
+    "A_TOKENS",
+    "A_SECRETS",
+    "A_PASSWORDS",
+    "TOKENS_PER_MINUTE",
+    // A part that ends with KEY or PASS.
+    "AWS_SECRETKEY",
+    "PRIVATEKEY",
+    "SMTPPASS",
+    "MONKEY",
+    "GOOGLE_CREDENTIAL",
+    "N8N_LICENSE_CERT",
+    "N8N_OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_HEADERS",
   ];
   const p = envProblems(...names.map((n) => `${n}: MARKER-value`));
   assertEquals(
@@ -641,7 +656,62 @@ test("n8n.env: a name that looks like a secret goes into secrets.yaml, and no va
     ),
   );
   // A part, not a piece of a word.
-  parseConfig(withEnv("MONKEY: a", "TOKENS_PER_MINUTE: b", "N8N_PASSTHROUGH: c"));
+  // A part or its end, not any piece of a word.
+  parseConfig(withEnv(
+    "KEYCLOAK_URL: a",
+    "N8N_PASSTHROUGH: b",
+    "N8N_FORWARD_AUTH_HEADER: c",
+    "N8N_CERTIFIED: d",
+  ));
+});
+
+/** The names that n8c ctl cannot run n8n with, and what the refusal says of each. */
+const UNSUPPORTED_NAMES: [string, string][] = [
+  [
+    "N8N_ENDPOINT_HEALTH",
+    "would rename /healthz, where n8c ctl asks n8n whether it is ready; remove it",
+  ],
+  [
+    "N8N_CONFIG_FILES",
+    "would have n8n read settings from files that n8c ctl does not read; remove it, and set " +
+    "what those files hold here",
+  ],
+  ...["N8N_SSL_KEY", "N8N_SSL_CERT"].map((n): [string, string] => [
+    n,
+    "would have n8n serve TLS itself, and n8c ctl and its proxy speak plain http to n8n; " +
+    "remove it, and let the proxy end TLS",
+  ]),
+];
+
+test("n8n.env: a setting n8c ctl cannot run n8n with is refused by its name", () => {
+  for (const [name, why] of UNSUPPORTED_NAMES) {
+    for (const n of [name, `${name}_FILE`]) {
+      // Also a name that looks like a secret: secrets.yaml would refuse it just the same.
+      assertEquals(envProblems(`${n}: MARKER`), [`n8n.env.${n}: ${why}`]);
+    }
+  }
+  for (const n of ["EXECUTIONS_MODE_FILE", "N8N_PATH_FILE"]) {
+    assertEquals(envProblems(`${n}: MARKER`), [
+      `n8n.env.${n}: would have n8n read ${n.slice(0, -5)} from a file, which n8c ctl does not ` +
+      "check; remove it",
+    ]);
+  }
+});
+
+test("n8n.env: queue mode and a path prefix are refused, read as n8n reads a value", () => {
+  for (const value of ["queue", " queue ", "'queue'", '"queue"']) {
+    assertEquals(envProblems(`EXECUTIONS_MODE: ${JSON.stringify(value)}`), [
+      "n8n.env.EXECUTIONS_MODE: would put n8n in queue mode: n8c ctl runs n8n as one process, " +
+      "and queued executions would not run; remove it",
+    ]);
+  }
+  for (const value of ["/MARKER/", "", "'/n8n'"]) {
+    assertEquals(envProblems(`N8N_PATH: ${JSON.stringify(value)}`), [
+      "n8n.env.N8N_PATH: would serve n8n under a path, and n8c ctl gives n8n its address " +
+      "without one; remove it",
+    ]);
+  }
+  parseConfig(withEnv("EXECUTIONS_MODE: regular", "N8N_PATH: /"));
 });
 
 test("n8n.env: a value that would not reach n8n as written is refused, naming the character", () => {

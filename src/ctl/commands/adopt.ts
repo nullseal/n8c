@@ -24,6 +24,7 @@ import { packageInstalled } from "../core/apt.ts";
 import type { InstallContext } from "../core/context.ts";
 import { DB_PASSWORD_KEY, N8N_ENV_PATH } from "../core/db-password.ts";
 import { flush, LONG_TIMEOUT_MS } from "../core/disk.ts";
+import { nameProblem, withoutAdvice } from "../core/extra-env.ts";
 import { runChecked } from "../core/exec.ts";
 import { settle } from "../core/pending.ts";
 import type { Runner } from "../core/runner.ts";
@@ -44,8 +45,14 @@ import {
   n8nProbeAddress,
   n8nReady,
 } from "../modules/n8n.ts";
-import { dumpDatabase, postgresInstallSteps, postgresNow, sqlIdent } from "../modules/postgres.ts";
-import { parseProperties, systemInstallSteps } from "../modules/system.ts";
+import {
+  dumpDatabase,
+  hbaOriginal,
+  postgresInstallSteps,
+  postgresNow,
+  sqlIdent,
+} from "../modules/postgres.ts";
+import { FSTAB_PATH, parseProperties, SWAP_FILE, systemInstallSteps } from "../modules/system.ts";
 import {
   type AdoptPlan,
   adoptPreflight,
@@ -60,7 +67,7 @@ import {
 } from "./adopt-preflight.ts";
 import { isRoot } from "./backup.ts";
 import { ALL } from "./discover.ts";
-import { n8nUnit } from "../templates/n8n.ts";
+import { n8nUnit, templateSetting } from "../templates/n8n.ts";
 import { installSteps } from "./install.ts";
 import { newerVersion } from "./restore.ts";
 import { runStatus } from "./status.ts";
@@ -1149,6 +1156,7 @@ const ofPostgres = (ctx: InstallContext, a: Adoption): AdoptionLeft => ({
   user: String(a.checked["postgres.user"] ?? ctx.cfg.postgres.user),
   rights: a.rights,
   oldOwner: a.oldOwner,
+  databaseRights: a.databaseRights,
   packages: a.packages,
   loginRules: a.loginRules ?? [],
 });
@@ -1165,9 +1173,31 @@ async function leftBehind(ctx: InstallContext, a: Adoption): Promise<AdoptionLef
     user,
     rights: a.rights.filter((r) => !now.rights.includes(r)),
     oldOwner: a.oldOwner === now.owner ? null : a.oldOwner,
+    databaseRights: a.databaseRights,
     packages,
     loginRules: loginRules.filter((r) => !now.missingRules.includes(r)),
   };
+}
+
+/**
+ * How to give the database its old owner back. The role's own rights became the new owner's in the take-over,
+ * and go to the old owner with the first line: without the second one n8n may not log in any more.
+ */
+function ownerLines({ database, user, oldOwner, databaseRights }: AdoptionLeft): string[] {
+  if (oldOwner === null) return [];
+  const [db, role] = [sqlIdent(database), sqlIdent(user)];
+  const owner = (how: string) =>
+    `  the owner of the database ${database}, ${oldOwner} before; to set it back${how}: ALTER DATABASE ${db} ` +
+    `OWNER TO ${sqlIdent(oldOwner)};`;
+  if (databaseRights?.length === 0) return [owner("")];
+  return [
+    owner(", run this line and the next one"),
+    `  the rights that ${user} had on the database${
+      databaseRights ? "" : " (not recorded, so this may be more than it had)"
+    }: the line above takes them away, and without them n8n may not log in: GRANT ${
+      databaseRights?.join(", ") ?? "ALL PRIVILEGES"
+    } ON DATABASE ${db} TO ${role};`,
+  ];
 }
 
 const ONLY_COPY = "it can hold the only copy of binary data and community nodes that n8n wrote while it ran " +
@@ -1179,7 +1209,10 @@ async function leftLines(ctx: InstallContext, a: Adoption): Promise<string[]> {
   // Named when that cannot be seen: a line too many does less harm than a missing one.
   const there = (path: string) => runner.exists(path).catch(() => true);
   const left = await leftBehind(ctx, a).catch(() => null);
-  const database = left?.database ?? ctx.cfg.postgres.database;
+  const { database, loginRules } = ofPostgres(ctx, a);
+  // Only the pg_hba step makes this file, and it runs only when it adds a rule.
+  const hba = loginRules.length === 0 ? null : await hbaOriginal(runner).catch(() => null);
+  const swap = await ctx.state.has("swap").catch(() => false) && await there(SWAP_FILE);
   const switched = a.stage === "switch";
   const files = !a.inPlace && await there(DATA);
   const secrets = [];
@@ -1219,17 +1252,23 @@ async function leftLines(ctx: InstallContext, a: Adoption): Promise<string[]> {
           `  the rights the role ${left.user} lost (${left.rights.join(", ")}); to give them back: ` +
           rightsLine(left.user, left.rights),
         ]),
-        ...(left.oldOwner === null ? [] : [
-          `  the owner of the database ${database}, ${left.oldOwner} before; to set it back: ALTER ` +
-          `DATABASE ${sqlIdent(database)} OWNER TO ${sqlIdent(left.oldOwner)};`,
-        ]),
+        ...ownerLines(left),
         ...left.packages.map((p) => `  the Ubuntu package ${p}, which adopt added: apt-get remove ${p}`),
         ...(left.loginRules.length === 0 ? [] : [
           `  the login rules that adopt added to pg_hba.conf: ${
             left.loginRules.map((r) => r.replace(/\s+/g, " ")).join("; ")
           }`,
         ]),
+        ...(hba === null
+          ? []
+          : [`  ${hba} (pg_hba.conf from before n8c first changed it): rm -f ${hba}`]),
       ]),
+    ...(swap
+      ? [
+        `  the swap file ${SWAP_FILE}, which n8c made: swapoff ${SWAP_FILE} && rm -f ${SWAP_FILE}, and take its ` +
+        `line out of ${FSTAB_PATH}`,
+      ]
+      : []),
     ...(await there(a.copy) ? [safetyCopyLeft(a)] : []),
   ];
 }
@@ -1253,6 +1292,14 @@ function planLines(ctx: InstallContext, a: Adoption, plan: AdoptPlan, resumed: b
     ];
   }
   const { settings, postgres, node } = fresh;
+  // The lost settings that the config refuses under n8n.env: the advice to put one there does not fit.
+  const refused = settings.dropped.flatMap((n) => {
+    const own = templateSetting(n);
+    // One that n8c ctl writes itself, from a key of the config that is not set, such as n8n.smtp.
+    if (own) return [`  ${n}: ${own.set ? `to keep it, ${own.set}` : `n8c ctl writes ${own.name} itself`}`];
+    const why = nameProblem(n);
+    return why === null ? [] : [`  ${n} cannot be kept: the config refuses it (${withoutAdvice(why)})`];
+  });
   const files = a.inPlace ? "which stay in place" : mb(fresh.filesKb);
   const needsPackage = a.packageDir !== N8N_PACKAGE_DIR;
   const list = (names: string[]) => names.join(", ");
@@ -1303,13 +1350,14 @@ function planLines(ctx: InstallContext, a: Adoption, plan: AdoptPlan, resumed: b
       ? []
       : [`settings that the config and the secrets file add: ${list(settings.added)}`]),
     `settings that n8n has now and loses: ${list(settings.dropped) || "none"}`,
-    ...(settings.dropped.length === 0 ? [] : [
+    ...(settings.dropped.length === refused.length ? [] : [
       "  to keep one, stop here and put it in n8n.env of the config, or in n8nEnv of " +
       "/etc/n8nctl/secrets.yaml when its value is a secret",
     ]),
+    ...refused,
     `left as they are: ${a.userFolder}/.n8n, the unit file ${
       a.unit === CTL_UNIT ? "(in the safety copy)" : `of ${a.unit} (disabled)`
-    }, ${a.envFiles.map((f) => `${f.path}, `).join("")}every other database and program on this host`,
+    }, ${a.envFiles.filter((f) => f.kept !== null).map((f) => `${f.path}, `).join("")}every other database and program on this host`,
   ];
 }
 
@@ -1321,7 +1369,8 @@ async function closingLines(ctx: InstallContext, a: Adoption, wasPackage: boolea
   const unused = [
     ...(a.unit === CTL_UNIT && unitFile === CTL_UNIT_PATH ? [] : [`the old unit file ${unitFile}`]),
     // It has secrets of n8n in it, so it must not be forgotten.
-    ...a.envFiles.filter((f) => namesUnder(paths, f.path).length === 0)
+    // One without a copy was never there.
+    ...a.envFiles.filter((f) => f.kept !== null && namesUnder(paths, f.path).length === 0)
       .map((f) => `${f.path} (it still holds the old n8n's settings, maybe its database password and key)`),
     ...(a.inPlace || namesUnder(paths, `${a.userFolder}/.n8n`).length > 0
       ? []
@@ -1388,6 +1437,13 @@ export async function runAdopt(ctx: InstallContext, opts: AdoptOptions): Promise
   if (!plan.adoption) return refuse(plan.problems);
   log.info("preflight passed");
   const a = plan.adoption;
+  if (plan.fresh && a.oldOwner !== null) {
+    const { otherOwner, databaseRights } = plan.fresh.postgres;
+    // Without another owner now, `oldOwner` is that of an earlier adoption, and so is what the role had then.
+    a.databaseRights = otherOwner === null
+      ? (await state.adoptionLeft())?.databaseRights
+      : databaseRights;
+  }
   for (const line of planLines(ctx, a, plan, mark !== null)) log.info(line);
   // What install will use, before it puts its own package there.
   const wasPackage = a.packageDir === N8N_PACKAGE_DIR;
@@ -1535,6 +1591,10 @@ function stopped(ctx: InstallContext, what: string, lines: string[]): number {
   return 1;
 }
 
+/** The version of the old n8n's package now; the one at the take-over when it cannot be read. */
+const oldVersion = async (runner: Runner, a: Adoption) =>
+  await installedN8nVersion(runner, `${a.packageDir}/package.json`) ?? a.version;
+
 /** Why the old n8n could not run again, so that nothing is stopped for a way back that ends nowhere. */
 async function undoProblems(ctx: InstallContext, a: Adoption): Promise<string[]> {
   const { runner } = ctx;
@@ -1554,19 +1614,34 @@ async function undoProblems(ctx: InstallContext, a: Adoption): Promise<string[]>
   for (const path of needed) {
     if (!(await runner.exists(path))) problems.push(`${path} is missing, which the old n8n needs`);
   }
+  // adopt and the way back never leave a file here while the old one is elsewhere, wherever they are cut
+  // off. The lines to run by hand can put the old one back beside ctl's unit, and that is no loss.
+  for (const f of movedDropIns(a)) {
+    const text = await contentOf(runner, f.path);
+    const aside = await contentOf(runner, f.path + OLD);
+    if (text === null || (!ctls && aside === null)) continue; // nothing is put in its place
+    if (text === aside || text === await contentOf(runner, f.kept)) continue;
+    problems.push(
+      `${f.path} was made since the take-over, and --undo puts the old unit's file of that name there; this ` +
+        `one is in no copy, so move it away first, for example with \`sudo mv -n ${quoted(f.path)} /root/\`, ` +
+        `and run \`${UNDO}\` again`,
+    );
+  }
   // The old unit runs the very package that `upgrade` replaced, so it runs on that database.
   if (a.packageDir === N8N_PACKAGE_DIR) return problems;
-  if (!(await runner.exists(`${a.packageDir}/package.json`))) {
-    problems.push(`the old n8n in ${a.packageDir} is missing; install n8n ${a.version} there again`);
-  }
   // Its own package stays as it is in an upgrade, and n8n cannot run on the database of a newer version.
+  // No word of `rollback`: it goes back one upgrade only, and a second one drops what n8n stored since.
   const now = await installedN8nVersion(runner);
-  const old = await installedN8nVersion(runner, `${a.packageDir}/package.json`) ?? a.version;
-  if (now !== null && newerVersion(now, old)) {
+  const old = await oldVersion(runner, a);
+  const upgraded = now !== null && newerVersion(now, old);
+  const install = `install n8n ${upgraded ? now : old} there, with the npm of that folder, and run ` +
+    `\`${UNDO}\` again`;
+  if (!(await runner.exists(`${a.packageDir}/package.json`))) {
+    problems.push(`the old n8n in ${a.packageDir} is missing; ${install}`);
+  } else if (upgraded) {
     problems.push(
       `n8n was upgraded to ${now} since the take-over, and the old n8n in ${a.packageDir} is ${old}, which ` +
-        `cannot run on the database of a newer version; install n8n ${now} there, or go back first with ` +
-        "`sudo n8c ctl rollback`",
+        `cannot run on the database of a newer version; ${install}`,
     );
   }
   return problems;
@@ -1601,13 +1676,13 @@ export async function runAdoptUndo(ctx: InstallContext, opts: AdoptOptions): Pro
       ...(mark ? [`to have n8c ctl's n8n run instead: ${ADOPT}`] : []),
     ]);
   }
+  const now = await oldVersion(runner, a);
   // `upgrade` replaced the package in /usr, which an old unit may run too.
-  const now = a.packageDir === N8N_PACKAGE_DIR ? await installedN8nVersion(runner) : null;
-  const other = now !== null && now !== a.version ? now : null;
+  const other = a.packageDir === N8N_PACKAGE_DIR && now !== a.version ? now : null;
   if (mark) log.info(STILL_RUNNING);
   log.info(
     `goes back from the adoption of ${a.startedAt} to the old n8n ` +
-      (other ? `in ${a.unit}, which runs n8n ${other} now` : `${a.version} in ${a.unit}`) +
+      (other ? `in ${a.unit}, which runs n8n ${other} now` : `${now} in ${a.unit}`) +
       (a.finishedAt ? "" : ", which had not finished"),
   );
   if (other) {

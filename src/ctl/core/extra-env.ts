@@ -5,25 +5,66 @@
 import { templateSetting } from "../templates/n8n.ts";
 
 const SETTING_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const SECRET_PARTS = ["PASS", "PASSPHRASE", "PWD", "KEY", "CREDENTIALS"];
+const SECRET_PARTS = ["PASSPHRASE", "PWD", "CREDENTIAL", "CERT"];
 /** Also at the end of a part, written as one word with what it belongs to (PGPASSWORD). */
-const SECRET_ENDINGS = ["PASSWORD", "PASSWD", "SECRET", "TOKEN", "APIKEY"];
+const SECRET_ENDINGS = ["PASS", "PASSWORD", "PASSWD", "SECRET", "TOKEN", "KEY"];
 
-/** Whether one of the `_`-separated parts of `name` says that its value is a secret. */
+/**
+ * Whether one of the `_`-separated parts of `name` says that its value is a secret. A name that only
+ * looks like one costs little (its value goes into `n8nEnv`), a secret that does not costs much.
+ */
 export function looksSecret(name: string): boolean {
   return name.toUpperCase().split("_").some((part) =>
-    SECRET_PARTS.includes(part) || SECRET_ENDINGS.some((end) => part.endsWith(end))
+    // HEADERS only in the plural: it holds the headers to send, AUTH_HEADER the name of one.
+    part === "HEADERS" || [part, part.replace(/S$/, "")].some((p) =>
+      SECRET_PARTS.includes(p) || SECRET_ENDINGS.some((end) => p.endsWith(end))
+    )
   );
 }
 
+const SERVES_TLS = "would have n8n serve TLS itself, and n8c ctl and its proxy speak plain http to " +
+  "n8n; remove it, and let the proxy end TLS";
+
+/** n8n's settings that n8c ctl cannot run n8n with, whatever their value. */
+const UNSUPPORTED_NAMES: Record<string, string> = {
+  N8N_ENDPOINT_HEALTH:
+    "would rename /healthz, where n8c ctl asks n8n whether it is ready; remove it",
+  N8N_CONFIG_FILES: "would have n8n read settings from files that n8c ctl does not read; remove " +
+    "it, and set what those files hold here",
+  N8N_SSL_KEY: SERVES_TLS,
+  N8N_SSL_CERT: SERVES_TLS,
+};
+
+/** The same for settings where it depends on the value. */
+const UNSUPPORTED_VALUES: Record<string, { fits: (value: string) => boolean; why: string }> = {
+  EXECUTIONS_MODE: {
+    fits: (value) => value !== "queue",
+    why: "would put n8n in queue mode: n8c ctl runs n8n as one process, and queued executions " +
+      "would not run; remove it",
+  },
+  N8N_PATH: {
+    fits: (value) => value === "/",
+    why: "would serve n8n under a path, and n8c ctl gives n8n its address without one; remove it",
+  },
+};
+
 export const NOT_A_NAME =
   "is not a setting name: letters, digits and _, not starting with a digit";
+
+/** Why n8c ctl cannot run n8n with `name`, whatever its value, or null. */
+function unsupportedName(name: string): string | null {
+  // `<name>_FILE` is n8n's other way to give `<name>`.
+  const base = name.replace(/_FILE$/, "");
+  if (Object.hasOwn(UNSUPPORTED_NAMES, base)) return UNSUPPORTED_NAMES[base];
+  if (base === name || !Object.hasOwn(UNSUPPORTED_VALUES, base)) return null;
+  return `would have n8n read ${base} from a file, which n8c ctl does not check; remove it`;
+}
 
 /** Why `name` cannot be an extra setting, whatever its value, or null. */
 export function nameProblem(name: string): string | null {
   if (!SETTING_NAME.test(name)) return NOT_A_NAME;
   const own = templateSetting(name);
-  if (!own) return null;
+  if (!own) return unsupportedName(name);
   const what = own.name === name
     ? `n8c ctl writes ${name} itself`
     : `n8c ctl writes ${own.name} itself, and ${name} would set it a second time`;
@@ -56,7 +97,21 @@ export function settingProblem(name: string, value: unknown): string | null {
   if (typeof value !== "string") {
     return "must be a string; put it in quotes (YAML would otherwise change how it is written)";
   }
-  return valueCarryProblem(value);
+  return valueCarryProblem(value) ?? unsupportedValue(name, value);
 }
+
+/** Why n8c ctl cannot run n8n with this value of `name`, or null. */
+function unsupportedValue(name: string, value: string): string | null {
+  if (!Object.hasOwn(UNSUPPORTED_VALUES, name)) return null;
+  // As n8n reads it: trimmed, and without one pair of quotes around it.
+  const read = value.trim().replace(/^(['"])(.*)\1$/s, "$2");
+  return UNSUPPORTED_VALUES[name].fits(read) ? null : UNSUPPORTED_VALUES[name].why;
+}
+
+/**
+ * A reason without its last part, which says what to do in the config: for where the setting is in
+ * no config yet, such as the n8n that discover and adopt read.
+ */
+export const withoutAdvice = (why: string) => why.replace(/; [^;]*$/, "");
 
 export const NOT_A_MAPPING = "must be a mapping of NAME: 'value' lines";

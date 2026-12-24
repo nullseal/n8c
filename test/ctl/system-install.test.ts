@@ -695,6 +695,20 @@ test("node: an apt source for NodeSource that is not in the way is no problem", 
   }
 });
 
+test("node: a comment inside a source does not split it from its Enabled: no", async () => {
+  const sources = "/etc/apt/sources.list.d/nodesource.sources";
+  const off = "Types: deb\nEnabled: no\n  # off for now\nURIs: https://deb.nodesource.com/node_24.x\n";
+  for (const text of [off, off.replaceAll("\n", "\r\n"), `${off}# the last line`]) {
+    const { r } = simHost();
+    r.files.set(sources, text);
+    assertEquals(await nodeMajorProblem(r, "2.49.9"), null, JSON.stringify(text));
+  }
+  // The blank line before a comment still ends the stanza that is off.
+  const { r } = simHost();
+  r.files.set(sources, `Enabled: no\nURIs: https://example.com/\n\n# NodeSource\n${THEIRS}`);
+  assert((await nodeMajorProblem(r, "2.49.9"))?.startsWith(sources));
+});
+
 test("node apply skips the CA bundle when it is installed", async () => {
   const { r } = simHost();
   await systemInstallSteps(ctxFor(r), APT)[1].apply();

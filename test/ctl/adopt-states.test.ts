@@ -475,7 +475,7 @@ test("what is left is named only when it changed", async () => {
   h.failing = /^cp /;
   const copy = (await ctl(h, ["adopt"])).lines.join("\n");
   assertStringIncludes(copy, "the old n8n runs again");
-  for (const no of ["to give them back: ALTER ROLE", "to set it back: ALTER DATABASE", "the login rules", "n8nctl-backup.service"]) {
+  for (const no of ["to give them back: ALTER ROLE", "OWNER TO", "the login rules", "n8nctl-backup.service"]) {
     assert(!copy.slice(copy.indexOf("left as they are; once")).includes(no), `${no}\n${copy}`);
   }
   assertStringIncludes(copy, "the Ubuntu package postgresql-contrib, which adopt added");
@@ -512,7 +512,7 @@ test("a second adoption and undo still name what the first one took away", async
   h.files.set(STATE_PATH, h.files.get(STATE_PATH)!);
   h.now = new Date("2026-12-15T03:00:00Z");
   h.failing = /^cp /;
-  assert(!(await ctl(h, ["adopt"])).lines.join("\n").includes("to set it back: ALTER DATABASE"));
+  assert(!(await ctl(h, ["adopt"])).lines.join("\n").includes("OWNER TO"));
 });
 
 test("the closing lines say what an earlier copy may be the only one of", async () => {
@@ -732,6 +732,97 @@ test("a drop-in of the old unit that was edited meanwhile is not replaced by the
   c.reload();
   assertEquals((await ctl(c, ["adopt", "--undo"])).code, 0);
   assertEquals(c.files.get(c.oldDropIn()), "[Service]\nMemoryMax=3G\n");
+});
+
+// ------------------------------------------------------------------ a drop-in made since the take-over
+
+const MINE = "[Service]\nCPUWeight=50\n# mine\n";
+
+/** `systemctl edit n8n` for n8c ctl's n8n, at the path of the old unit's own drop-in. */
+function edit(h: AdoptHost): string {
+  const path = h.oldDropIn();
+  h.files.set(path, MINE);
+  h.reload();
+  return path;
+}
+
+test("undo refuses over a drop-in that somebody made since the take-over, and goes on once it is moved", async () => {
+  const start = await adopted(TWO[1][1]);
+  const path = edit(start);
+  for (const argv of [["adopt", "--undo", "--dry-run"], ["adopt", "--undo"]]) {
+    const h = start.clone();
+    const { code, lines } = await ctl(h, argv);
+    assertEquals([code, h.changes, h.running(), h.files.get(path)], [1, [], "ctl", MINE], lines.join("\n"));
+    assertStringIncludes(lines[0], `${path} was made since the take-over`);
+    assertStringIncludes(lines[0], `sudo mv -n ${path} /root/`);
+    assertEquals(lines.at(-1), "ERROR adopt --undo stopped before changing anything");
+  }
+  // Moved away: every fault of the undo then ends as without it.
+  start.files.delete(path);
+  start.reload();
+  const whole = start.clone();
+  assertEquals((await ctl(whole, ["adopt", "--undo"])).code, 0);
+  assertBack(whole, whole.oldHome);
+  assertEquals(whole.files.get(path), "[Service]\nMemoryMax=1G\n");
+  // The same text as in the safety copy is no loss.
+  const same = start.clone();
+  same.files.set(path, "[Service]\nMemoryMax=1G\n");
+  same.reload();
+  assertEquals((await ctl(same, ["adopt", "--undo"])).code, 0);
+  assertEquals([same.running(), same.files.get(path)], ["old", "[Service]\nMemoryMax=1G\n"]);
+  // An old unit of another name keeps its drop-ins in their place, where a change is a change to it.
+  const other = await adopted({ ...USER_N8N, dropIn: true });
+  edit(other);
+  assertEquals((await ctl(other, ["adopt", "--undo"])).code, 0);
+  assertEquals(other.files.get(other.oldDropIn()), MINE);
+});
+
+test("a drop-in made after a run or an undo was cut off is never lost, and blocks no way back for good", async () => {
+  const host = TWO[1][1];
+  const finished = await adopted(host);
+  const froms: [string, () => Promise<AdoptHost>, string[]][] = [
+    ["adopt", () => adoptHost(host), ["adopt"]],
+    ["undo", () => Promise.resolve(finished.clone()), ["adopt", "--undo"]],
+  ];
+  for (const [name, from, argv] of froms) {
+    const whole = await from();
+    assertEquals((await ctl(whole, argv)).code, 0);
+    const seen = { refused: 0, undone: 0 };
+    for (let i = 1; i < whole.changes.length; i++) {
+      const cut = await from();
+      cut.dieAt = i;
+      await ctl(cut, argv);
+      const at = `${name} cut after ${whole.changes[i - 1]}`;
+      if (!cut.files.has(MARK)) continue;
+      const h = healed(cut);
+      // Without the drop-in of somebody else nothing is refused, wherever the run was cut off.
+      const plain = h.clone();
+      const res = await ctl(plain, ["adopt", "--undo"]);
+      assertEquals(res.code, 0, `${at}\n${res.lines.join("\n")}`);
+      const path = edit(h);
+      const before = h.changes.length;
+      const { code, lines } = await ctl(h, ["adopt", "--undo"]);
+      const said = `${at}\n${lines.join("\n")}`;
+      assertEquals(h.files.get(path), MINE, said);
+      if (code === 0) {
+        assertEquals(h.running(), "old", said);
+        seen.undone++;
+        continue;
+      }
+      seen.refused++;
+      assertEquals(h.changes.length, before, said);
+      assertStringIncludes(said, `${path} was made since the take-over`);
+      // Both ways out bring an n8n up.
+      const on = h.clone();
+      assertEquals([(await ctl(on, ["adopt"])).code, on.running()], [0, "ctl"], said);
+      h.files.delete(path);
+      h.reload();
+      const back = await ctl(h, ["adopt", "--undo"]);
+      assertEquals(back.code, 0, `${said}\n${back.lines.join("\n")}`);
+      assertBack(h, h.oldHome, said);
+    }
+    assert(seen.refused > 0 && seen.undone > 0, JSON.stringify(seen));
+  }
 });
 
 // ------------------------------------------------------------------ the state file

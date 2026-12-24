@@ -77,6 +77,11 @@ export interface Adoption {
   /** The rights install takes from the database role, and the owner the database had before it. */
   rights: string[];
   oldOwner: string | null;
+  /**
+   * What the role could do on the database (CONNECT, CREATE, TEMPORARY) while `oldOwner` owned it: its own
+   * grant is gone once the owner is set back. Absent when it was not read; the way back then names all rights.
+   */
+  databaseRights?: string[];
   /** Ubuntu packages that adopt adds. */
   packages: string[];
   /** The login rules that install adds to pg_hba.conf. */
@@ -95,7 +100,7 @@ export interface Adoption {
 
 /** What the way back leaves changed in Postgres, for the lines of a later way back. */
 export type AdoptionLeft =
-  & Pick<Adoption, "rights" | "oldOwner" | "packages">
+  & Pick<Adoption, "rights" | "oldOwner" | "databaseRights" | "packages">
   & { database: string; user: string; loginRules: string[] };
 
 export function isAdoption(v: unknown): v is Adoption {

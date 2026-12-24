@@ -664,6 +664,8 @@ export interface PostgresFacts {
   md5: boolean;
   /** The database's owner, when it is not the role yet: the database step changes it. */
   otherOwner: string | null;
+  /** What the role may do on a database of another owner: CONNECT, CREATE, TEMPORARY. */
+  databaseRights: string[];
   /** Packages that the packages step adds. */
   adds: string[];
   /** The rules that the pg_hba step adds. */
@@ -702,6 +704,7 @@ export async function postgresFacts(
     lostRights: [],
     md5: false,
     otherOwner: null,
+    databaseRights: [],
     adds: [],
     loginRules: [],
     sizeKb: 0,
@@ -770,6 +773,31 @@ const RIGHTS = {
   REPLICATION: "rolreplication",
 };
 
+const DATABASE_RIGHTS = ["CONNECT", "CREATE", "TEMPORARY"];
+
+/**
+ * The rights on the database that the role has now, by a grant to itself, to a role it is in or to PUBLIC.
+ * A change of the owner merges the role's own grant into the owner's rights, so the way back cannot see it.
+ */
+async function databaseRightsOf(runner: Runner, database: string, user: string): Promise<string[]> {
+  const has = await adminQuery(
+    runner,
+    "postgres",
+    `SELECT ${
+      DATABASE_RIGHTS.map((r) =>
+        `has_database_privilege(${sqlLiteral(user)}, ${sqlLiteral(database)}, '${r}')::int`
+      ).join(" || ' ' || ")
+    }`,
+  );
+  return DATABASE_RIGHTS.filter((_, i) => has.split(" ")[i] === "1");
+}
+
+/** The first pg_hba.conf that the pg_hba step kept, or null when there is none. */
+export async function hbaOriginal(runner: Runner): Promise<string | null> {
+  const path = `${await hbaFile(runner)}${HBA_BACKUP_SUFFIX}`;
+  return await runner.exists(path) ? path : null;
+}
+
 /** Which of the things that adopt changes in Postgres stand now, whoever changed them. */
 export async function postgresNow(
   runner: Runner,
@@ -818,6 +846,7 @@ async function roleAndDatabaseFacts(
   );
   if (row === "") problems.push(`the role ${user} does not exist in this Postgres`);
   if (row === "" || owner === "") return;
+  if (facts.otherOwner !== null) facts.databaseRights = await databaseRightsOf(runner, database, user);
   facts.sizeKb = Math.ceil((await databaseSizeBytes(runner, database)) / 1024);
   if (password === null) return;
 

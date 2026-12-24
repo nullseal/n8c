@@ -130,8 +130,8 @@ credentials, qdrant points. It says so before it starts:
 `NOTE <name> was taken at <time>: what n8n and qdrant stored after that is lost`.
 
 Without the `qdrant` block in the config, or with a backup that holds no qdrant snapshot, qdrant is
-left as it is. The line then reads `what n8n stored after that is lost`, and a second `NOTE` says
-why, as for `restore` ([backup-restore.md](backup-restore.md), section 4).
+left as it is, and the line reads `what n8n stored after that is lost`. When only one of the two has
+qdrant, a second `NOTE` says why, as for `restore` ([backup-restore.md](backup-restore.md), section 4).
 
 Without a name it takes the backup of the last upgrade:
 

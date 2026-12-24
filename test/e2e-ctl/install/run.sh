@@ -552,7 +552,8 @@ for secret in $hand_secrets; do
 done
 echo "  ok   no secret of the hand stack in the template or the output"
 x "$hand" sed -n '/^# What discover found here:/,/^$/p' /root/discovered.yaml
-for note in "n8n 1.123.4 runs as the systemd unit foreign-n8n.service" \
+# Nothing names the script that this n8n runs, so its version is a guess to check, not in the header.
+for note in "n8n runs as the systemd unit foreign-n8n.service" "check: a guess:" \
   "nginx proxies to n8n for n8n.hand.example.test" "N8N_ENCRYPTION_KEY" \
   "smtpPassword" "qdrant 1.18.1 answers on port 6433"; do
   grep -qF "$note" <<<"$template" || fail "the template does not say '$note'"

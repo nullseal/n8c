@@ -9,6 +9,7 @@ import {
   CTL_UNIT,
   ctl,
   ENV_FILE,
+  HBA,
   assertAdopted,
   assertBack,
   type HostOptions,
@@ -67,6 +68,37 @@ test("the dry run's plan for a typical host", async () => {
     "safety copy", "mark the", "encryption key:", "database password:", "n8n package,", "stop and",
     "n8n user", "copy /home/node/.n8n", "record n8n", "install: every", "check that",
   ]);
+});
+
+test("the plan does not say to keep a setting that the config refuses", async () => {
+  const h = await adoptHost({ env: { N8N_ENDPOINT_HEALTH: "health", N8N_DIAGNOSTICS_ENABLED: "false" } });
+  const { code, lines } = await ctl(h, ["adopt", "--dry-run"]);
+  assertEquals(code, 0, lines.join("\n"));
+  const at = lines.findIndex((l) => l.includes("settings that n8n has now and loses"));
+  assertStringIncludes(lines[at], "N8N_DIAGNOSTICS_ENABLED, N8N_ENDPOINT_HEALTH");
+  assertStringIncludes(lines[at + 1], "to keep one, stop here and put it in n8n.env");
+  assertStringIncludes(lines[at + 2], "N8N_ENDPOINT_HEALTH cannot be kept: the config refuses it");
+  // With nothing left that could be kept, the advice to keep one is not there.
+  const only = await adoptHost({
+    env: { N8N_ENDPOINT_HEALTH: "health", MY_SERVICE_TOKEN: undefined, N8N_METRICS: undefined },
+  });
+  const plan = (await ctl(only, ["adopt", "--dry-run"])).lines.join("\n");
+  assertStringIncludes(plan, "N8N_ENDPOINT_HEALTH cannot be kept: the config refuses it");
+  assertEquals(plan.includes("to keep one"), false);
+});
+
+test("the plan names the config key for a lost setting that n8c ctl writes itself", async () => {
+  const smtp = { N8N_SMTP_HOST: "mail.example.test", N8N_SMTP_USER: "flows", N8N_SMTP_SENDER: "flows@example.test" };
+  const h = await adoptHost({ env: { ...smtp, MY_SERVICE_TOKEN: undefined, N8N_METRICS: undefined } });
+  const { code, lines } = await ctl(h, ["adopt", "--dry-run"]);
+  assertEquals(code, 0, lines.join("\n"));
+  const plan = lines.join("\n");
+  assertStringIncludes(plan, "settings that n8n has now and loses: N8N_SMTP_HOST, N8N_SMTP_SENDER, N8N_SMTP_USER");
+  assertStringIncludes(plan, "  N8N_SMTP_HOST: to keep it, set n8n.smtp.host");
+  assertStringIncludes(plan, "  N8N_SMTP_SENDER: to keep it, set n8n.smtp.sender");
+  // They can be kept, and n8n.env is not the place.
+  assertEquals(plan.includes("cannot be kept"), false);
+  assertEquals(plan.includes("to keep one"), false);
 });
 
 test("the plan says what a home that changes and an n8n elsewhere mean", async () => {
@@ -368,8 +400,13 @@ test("undo refuses when the old n8n could not run", async () => {
       h.files.delete("/home/node/.n8n/config");
       h.files.delete("/home/node/.n8n/binaryData/1");
     }, "/home/node/.n8n is missing"],
-    [{ pkg: "/usr/local/lib/node_modules/n8n" }, (h) => h.files.delete("/usr/local/lib/node_modules/n8n/package.json"), "the old n8n in /usr/local/lib/node_modules/n8n is missing"],
-    [{ pkg: "/usr/local/lib/node_modules/n8n" }, (h) => h.files.set(`${CTL_PKG}/package.json`, '{"version":"2.50.16"}'), `n8n was upgraded to 2.50.16 since the take-over, and the old n8n in /usr/local/lib/node_modules/n8n is ${VERSION}, which cannot run on the database of a newer version; install n8n 2.50.16 there, or go back first with \`sudo n8c ctl rollback\``],
+    [{ pkg: "/usr/local/lib/node_modules/n8n" }, (h) => h.files.delete("/usr/local/lib/node_modules/n8n/package.json"), `the old n8n in /usr/local/lib/node_modules/n8n is missing; install n8n ${VERSION} there`],
+    [{ pkg: "/usr/local/lib/node_modules/n8n" }, (h) => h.files.set(`${CTL_PKG}/package.json`, '{"version":"2.50.16"}'), `n8n was upgraded to 2.50.16 since the take-over, and the old n8n in /usr/local/lib/node_modules/n8n is ${VERSION}, which cannot run on the database of a newer version; install n8n 2.50.16 there, with the npm of that folder, and run \`sudo n8c ctl adopt --undo\` again`],
+    // One line, with the version that the database needs now.
+    [{ pkg: "/usr/local/lib/node_modules/n8n" }, (h) => {
+      h.files.delete("/usr/local/lib/node_modules/n8n/package.json");
+      h.files.set(`${CTL_PKG}/package.json`, '{"version":"2.50.16"}');
+    }, "the old n8n in /usr/local/lib/node_modules/n8n is missing; install n8n 2.50.16 there"],
   ];
   for (const [host, setup, says] of cases) {
     const h = await adoptHost(host);
@@ -379,6 +416,8 @@ test("undo refuses when the old n8n could not run", async () => {
     const { code, lines } = await ctl(h, ["adopt", "--undo"]);
     assertEquals(code, 1, says);
     assertStringIncludes(lines.join("\n"), says);
+    assert(!lines.join("\n").includes("rollback"), "a second rollback restores the same backup again");
+    assertEquals(lines.length, 2, lines.join("\n"));
     assertEquals(lines.at(-1), "ERROR adopt --undo stopped before changing anything");
     assertEquals(h.changes.length, before);
     assertEquals(h.running(), "ctl");
@@ -414,7 +453,7 @@ test("undo after an upgrade goes back when the old unit has a package of that ve
   other.files.set(`${old}/package.json`, '{"version":"2.50.16"}');
   const again = await ctl(other, ["adopt", "--undo"]);
   assertEquals(again.code, 0, again.lines.join("\n"));
-  assertStringIncludes(again.lines[0], `to the old n8n ${VERSION} in n8n-hand.service`);
+  assertStringIncludes(again.lines[0], "to the old n8n 2.50.16 in n8n-hand.service");
   assert(!again.lines.join("\n").includes("WARN n8n was"));
   assertBack(other, "/home/node");
 
@@ -1008,6 +1047,85 @@ test("the way back names the rights and the owner that the database lost", async
   const said = (await ctl(h, ["adopt", "--undo"])).lines.join("\n");
   assertStringIncludes(said, 'lost (SUPERUSER, CREATEDB); to give them back: ALTER ROLE "n8n_user" SUPERUSER CREATEDB;');
   assertStringIncludes(said, 'ALTER DATABASE "n8n" OWNER TO "postgres";');
+});
+
+test("the line that gives the database its old owner back comes with one for the role's own rights", async () => {
+  const owner = 'run this line and the next one: ALTER DATABASE "n8n" OWNER TO "postgres";';
+  const after = (lines: string[]) => lines[lines.findIndex((l) => l.endsWith(owner)) + 1];
+  for (const [has, grant] of [["1 1 1", "CONNECT, CREATE, TEMPORARY"], ["1 0 1", "CONNECT, TEMPORARY"]]) {
+    const h = await adoptHost();
+    h.dbOwner = "postgres";
+    h.dbRights = has;
+    await ctl(h, ["adopt"]);
+    assertEquals(h.state().adoption.databaseRights, grant.split(", "));
+    const { lines } = await ctl(h, ["adopt", "--undo"]);
+    assertStringIncludes(after(lines), "without them n8n may not log in");
+    assert(after(lines).endsWith(`: GRANT ${grant} ON DATABASE "n8n" TO "n8n_user";`), after(lines));
+    // The owner stays n8n's role, so only the record still knows what it had.
+    h.now = new Date("2026-12-14T03:00:00Z");
+    await ctl(h, ["adopt"]);
+    assertEquals(h.state().adoption.databaseRights, grant.split(", "));
+    assert(after((await ctl(h, ["adopt", "--undo"])).lines).includes(`GRANT ${grant} ON`));
+  }
+  // An adoption that 0.9.0 recorded.
+  const h = await adoptHost();
+  h.dbOwner = "postgres";
+  await ctl(h, ["adopt"]);
+  const state = h.state();
+  delete state.adoption.databaseRights;
+  h.files.set(STATE_PATH, JSON.stringify(state));
+  const line = after((await ctl(h, ["adopt", "--undo"])).lines);
+  assertStringIncludes(line, "may be more than it had");
+  assert(line.endsWith(': GRANT ALL PRIVILEGES ON DATABASE "n8n" TO "n8n_user";'), line);
+  // A role without a right of its own needs no second line.
+  const none = await adoptHost();
+  none.dbOwner = "postgres";
+  none.dbRights = "0 0 0";
+  await ctl(none, ["adopt"]);
+  const said = (await ctl(none, ["adopt", "--undo"])).lines.join("\n");
+  assertStringIncludes(said, 'to set it back: ALTER DATABASE "n8n" OWNER TO "postgres";');
+  assert(!said.includes("GRANT"), said);
+});
+
+test("the undo names the swap file and the first pg_hba.conf when n8c made them", async () => {
+  const h = await adoptHost({ yaml: adoptYaml((r) => r.system.swapSize = "4G") });
+  h.on(/^(fallocate|mkswap|swapon) /);
+  const run = h.run.bind(h);
+  h.run = async (cmd, args, opts) => {
+    const res = await run(cmd, args, opts);
+    if (cmd === "swapon") h.files.set("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n/swapfile\tfile\t4194300\t0\t-2\n");
+    return res;
+  };
+  await ctl(h, ["adopt"]);
+  assert(h.files.has("/swapfile") && h.files.get("/etc/fstab")!.includes("/swapfile"));
+  const said = (await ctl(h, ["adopt", "--undo"])).lines.join("\n");
+  assertStringIncludes(said, "  the swap file /swapfile, which n8c made: swapoff /swapfile && rm -f /swapfile, and take its line out of /etc/fstab");
+  assertStringIncludes(said, `  ${HBA}.n8nctl-orig (pg_hba.conf from before n8c first changed it): rm -f ${HBA}.n8nctl-orig`);
+  // Nothing of it when somebody else made the swap file, and the rules were there.
+  const g = await adoptHost();
+  g.files.set("/swapfile", "x");
+  g.files.set(HBA, h.files.get(HBA)!);
+  await ctl(g, ["adopt"]);
+  const other = (await ctl(g, ["adopt", "--undo"])).lines.join("\n");
+  assert(!other.includes("swap") && !other.includes("n8nctl-orig"), other);
+});
+
+test("a settings file that never existed is not named as left behind", async () => {
+  const h = await adoptHost();
+  h.shows.set("EnvironmentFiles", "/etc/default/n8n (ignore_errors=yes)");
+  const { code, lines } = await ctl(h, ["adopt"]);
+  assertEquals(code, 0, lines.join("\n"));
+  assertEquals(h.state().adoption.envFiles[0].kept, null);
+  assert(!lines.join("\n").includes("/etc/default/n8n"), lines.join("\n"));
+});
+
+test("the undo names the database of the take-over when Postgres is down and the config has another", async () => {
+  const h = await adoptHost();
+  await ctl(h, ["adopt"]);
+  h.files.set(DEFAULT_CONFIG_PATH, adoptYaml((r) => r.postgres.database = "flows"));
+  h.on(/^psql /, { code: 2, stderr: "could not connect" });
+  const said = (await ctl(h, ["adopt", "--undo"])).lines.join("\n");
+  assertStringIncludes(said, "nothing that n8n stored in n8n is lost");
 });
 
 test("a folder that a setting of the new n8n points into is not called unused", async () => {
