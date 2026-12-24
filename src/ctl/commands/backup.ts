@@ -13,9 +13,8 @@ import {
 import { installedN8nVersion, N8N_CONFIG_DIR, N8N_HOME } from "../modules/n8n.ts";
 import { archiveN8nFiles } from "../modules/n8n-backup.ts";
 import { databaseSizeBytes, dumpDatabase, postgresServerVersion } from "../modules/postgres.ts";
-import { installedQdrantVersion } from "../modules/qdrant.ts";
 import { snapshotQdrant } from "../modules/qdrant-backup.ts";
-import { QDRANT_SNAPSHOTS, QDRANT_STORAGE } from "../templates/qdrant.ts";
+import { qdrantBackupProblems, type QdrantTarget, qdrantTarget } from "../modules/qdrant-target.ts";
 
 /** Room left over on top of the estimate. */
 export const SPARE_KB = 256 * 1024;
@@ -70,7 +69,7 @@ export async function backupPreflight(ctx: InstallContext): Promise<string[]> {
 
 /**
  * The checks of `backupPreflight` other than root and disk: the backup folder, n8n installed
- * by n8c, postgres and, with the `qdrant` block, qdrant answering. Read-only.
+ * by n8c, postgres and the qdrant of the config, if it has one. Read-only.
  */
 export async function backupReadiness(ctx: InstallContext): Promise<string[]> {
   const { runner, cfg } = ctx;
@@ -89,12 +88,7 @@ export async function backupReadiness(ctx: InstallContext): Promise<string[]> {
   if ((await runner.run("pg_isready", ["-q"])).code !== 0) {
     problems.push("postgres does not accept connections");
   }
-  if (cfg.qdrant) {
-    const ready = await runner.fetch(`http://127.0.0.1:${cfg.qdrant.httpPort}/readyz`, {
-      timeoutMs: 5000,
-    });
-    if (ready.status !== 200) problems.push("qdrant is not ready");
-  }
+  problems.push(...await qdrantBackupProblems(ctx));
   return problems;
 }
 
@@ -104,24 +98,25 @@ export async function backupSpaceNeeds(ctx: InstallContext): Promise<[string, nu
   const dir = cfg.backup.directory;
   const dbKb = Math.ceil((await databaseSizeBytes(runner, cfg.postgres.database)) / 1024);
   const n8nKb = (await usedKb(runner, N8N_CONFIG_DIR)) + (await usedKb(runner, N8N_HOME));
-  if (!cfg.qdrant) return [[dir, dbKb + n8nKb]];
-  const qdrantKb = await usedKb(runner, QDRANT_STORAGE);
+  const q = qdrantTarget(cfg);
+  if (!q) return [[dir, dbKb + n8nKb]];
+  const qdrantKb = await usedKb(runner, q.storage);
   const needs: [string, number][] = [[dir, dbKb + n8nKb + qdrantKb]];
   // qdrant writes the snapshot in its own folder first; on another disk it needs room there.
-  if ((await freeKb(runner, QDRANT_SNAPSHOTS)).mount !== (await freeKb(runner, dir)).mount) {
-    needs.push([QDRANT_SNAPSHOTS, qdrantKb]);
+  if ((await freeKb(runner, q.snapshots)).mount !== (await freeKb(runner, dir)).mount) {
+    needs.push([q.snapshots, qdrantKb]);
   }
   return needs;
 }
 
-/** `qdrant`: the config has the block; without it the manifest says "none" and nothing asks. */
-async function versions(runner: Runner, qdrant: boolean) {
+/** `q`: the qdrant of the config; without one the manifest says "none" and nothing asks. */
+async function versions(runner: Runner, q: QdrantTarget | null) {
   const node = await runner.run("node", ["--version"]);
   return {
     n8nVersion: (await installedN8nVersion(runner)) ?? "unknown",
     nodeVersion: node.code === 0 ? node.stdout.trim().replace(/^v/, "") : "unknown",
     postgresVersion: await postgresServerVersion(runner),
-    qdrantVersion: qdrant ? (await installedQdrantVersion(runner)) ?? "unknown" : "none",
+    qdrantVersion: q ? (await q.version(runner)) ?? "unknown" : "none",
   };
 }
 
@@ -136,7 +131,7 @@ export interface BackupPlan {
 
 /**
  * The actions of a backup: a new folder with an incomplete manifest, the database dump, the
- * n8n archives, the qdrant snapshot (with the `qdrant` block), then the complete manifest.
+ * n8n archives, the qdrant snapshot (when the config has a qdrant), then the complete manifest.
  * `n8nRunning` says whether n8n runs while they do (`upgrade` stops it first). `version` is
  * n8c's own.
  */
@@ -145,8 +140,9 @@ export async function backupActions(
   opts: { version: string; n8nRunning: boolean },
 ): Promise<BackupPlan> {
   const { runner, cfg } = ctx;
+  const q = qdrantTarget(cfg);
   const started = ctx.now();
-  const v = await versions(runner, cfg.qdrant !== undefined);
+  const v = await versions(runner, q);
   const files = backupFiles(cfg);
   const name = backupFolderName(started, v.n8nVersion);
   const folder = `${cfg.backup.directory}/${name}`;
@@ -169,14 +165,14 @@ export async function backupActions(
       MANIFEST_FILE,
     );
 
-  const snapshot: Action = {
-    name: "qdrant: qdrant.snapshot",
+  const snapshot = (target: QdrantTarget): Action => ({
+    name: `${target.label}: qdrant.snapshot`,
     async run() {
       manifest.qdrantCollections =
         (await snapshotQdrant(runner, cfg, `${folder}/qdrant.snapshot`))
           .collections;
     },
-  };
+  });
 
   const actions: Action[] = [
     {
@@ -197,7 +193,7 @@ export async function backupActions(
         manifest.warnings.push(...await archiveN8nFiles(runner, folder, manifest.n8nRunning));
       },
     },
-    ...(cfg.qdrant ? [snapshot] : []),
+    ...(q ? [snapshot(q)] : []),
     {
       name: "manifest: sizes, sha256, complete",
       async run() {

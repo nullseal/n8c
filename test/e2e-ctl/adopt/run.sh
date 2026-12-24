@@ -5,7 +5,7 @@
 # are not n8c's. n8n holds real data: an owner, a workflow and a credential. `n8c ctl discover`
 # reads that host, its config is completed as docs/ctl/adopt.md says, and `n8c ctl adopt` then
 # runs: the dry run, refusals, a failure after the old n8n stopped, the take-over, backup and
-# restore on the adopted host, `adopt --undo` (also without the old settings file, on a full
+# restore on the adopted host, also of the qdrant beside it (backup.qdrant), `adopt --undo` (also without the old settings file, on a full
 # disk, one that fails, and one where neither n8n starts and the printed lines are run by hand),
 # Ctrl-C and kill -9 in the middle of a run, and at last `upgrade` and `rollback`. Slow (about
 # 20-30 minutes; npm installs of n8n are a good part of it). The container is removed at the end (KEEP=1 keeps it after a
@@ -702,6 +702,65 @@ sh_in 'rm /var/lib/n8nctl/e2e-fill
   rm -r /root/e2e/n8nctl.aside'
 adopted "adopt --undo on a full disk"
 no_leftovers "adopt --undo on a full disk"
+
+# --- 12c. backup.qdrant ------------------------------------------------------------------------------
+phase "12c. backup.qdrant: vector-db.service into a backup, and its data back from it"
+# Its config names no folders, so they are ./storage and ./snapshots below the unit's WorkingDirectory=.
+hand_qdrant() {
+  variant "$1" "s#^backup:\$#backup:\n  qdrant:\n    unit: vector-db.service\n    httpPort: 6333\n    storagePath: /srv/vector-db/storage\n    snapshotsPath: $2#"
+}
+hand_qdrant hand-qdrant /srv/vector-db/snapshots
+hand_qdrant hand-qdrant-wrong /srv/vector-db
+points() {
+  q 'curl -sSf --max-time 20 -H "content-type: application/json" -d "{\"exact\":true}" \
+    http://127.0.0.1:6333/collections/hand/points/count | sed -n "s/.*\"count\":\([0-9]*\).*/\1/p"'
+}
+# What a restore of its data must leave as it is: the unit file, the binary and the config. Its start
+# time is the one line of `untouched` that a restore changes.
+hand_files() { sh_in 'e2e-host untouched | grep -v "^start vector-db "'; }
+hand_before="$(hand_files)"
+hand_pid="$(q 'systemctl show -P MainPID vector-db')"
+[ "$(points)" = 1 ] || fail "the hand qdrant does not hold one point"
+sleep 1
+ctl hand-qdrant-wrong backup --config /root/e2e/hand-qdrant-wrong.yaml
+grep '^ERROR' <<<"$out" | cut -c1-200 || true
+expect_code "backup with a wrong snapshotsPath" 1
+has "backup with a wrong snapshotsPath" "but it is not in /srv/vector-db; set backup.qdrant.snapshotsPath"
+q '! ls /srv/vector-db/snapshots | grep -q "^full-snapshot.*snapshot\$"' ||
+  fail "the snapshot was not deleted through the API"
+sleep 1
+ctl hand-qdrant-backup backup --config /root/e2e/hand-qdrant.yaml
+expect_code "backup with backup.qdrant" 0
+b="$(newest_backup)"
+q "test -s /var/backups/n8n/$b/qdrant.snapshot &&
+  grep -qF '\"qdrantVersion\": \"1.18.1\"' /var/backups/n8n/$b/manifest.json" ||
+  fail "the backup holds no snapshot of qdrant 1.18.1"
+q '! ls /srv/vector-db/snapshots | grep -q "^full-snapshot"' || fail "the backup left its snapshot with qdrant"
+[ "$(q 'systemctl show -P MainPID vector-db')" = "$hand_pid" ] || fail "the backup restarted qdrant"
+[ "$(hand_files)" = "$hand_before" ] || fail "the backup changed the hand qdrant"
+q 'curl -sSf --max-time 20 -o /dev/null -H "content-type: application/json" -X PUT \
+  "http://127.0.0.1:6333/collections/hand/points?wait=true" \
+  -d "{\"points\":[{\"id\":2,\"vector\":[1,1,1,1],\"payload\":{\"k\":\"later\"}}]}"' ||
+  fail "adding a second point"
+[ "$(points)" = 2 ] || fail "the hand qdrant does not hold two points"
+owner="$(q 'stat -c "%U:%G %a" /srv/vector-db/storage')"
+ctl hand-qdrant-dry restore "$b" --config /root/e2e/hand-qdrant.yaml --dry-run
+expect_code "restore --dry-run with backup.qdrant" 0
+[ "$(points)" = 2 ] || fail "the dry run changed the hand qdrant"
+ctl hand-qdrant-restore restore "$b" --config /root/e2e/hand-qdrant.yaml --yes
+grep -E '^(run|ERROR|restore|kept|FAIL|OK .*(vector-db|qdrant)|all checks)' <<<"$out" | cut -c1-160 || true
+expect_code "restore with backup.qdrant" 0
+has "restore with backup.qdrant" "run   qdrant (vector-db.service): load qdrant.snapshot"
+grep -qE '^OK +service vector-db.service +active$' <<<"$out" || fail "status does not show vector-db.service"
+[ "$(points)" = 1 ] || fail "the restored collection does not hold one point"
+[ "$(hand_files)" = "$hand_before" ] || fail "the restore changed qdrant's unit file, binary or config"
+[ "$(q 'stat -c "%U:%G %a" /srv/vector-db/storage')" = "$owner" ] || fail "the new storage has another owner or mode"
+[ "$(q 'systemctl show -P LoadState n8nctl-qdrant-restore')" = not-found ] || fail "the restore left its loader"
+q '! ls /srv/vector-db/snapshots | grep -q "^n8nctl-restore"' || fail "the restore left its copy of the snapshot"
+q 'ls -d /srv/vector-db/storage.pre-restore-* >/dev/null' || fail "the restore did not keep the old storage"
+# The restart is known now; from here on it is left alone again.
+x "$c" sh -c 'e2e-host untouched >/root/e2e/untouched.before'
+adopted "restore with backup.qdrant"
 
 # --- 13. undo without the old settings file --------------------------------------------------------
 phase "13. /etc/default/n8n moved away: adopt --undo puts it back before it stops anything"

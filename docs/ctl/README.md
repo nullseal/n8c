@@ -36,7 +36,8 @@ The guides, in the order of work:
   ([adopt.md](adopt.md)).
 - Without the `qdrant` block, a qdrant on the host is left alone: `install` neither installs nor
   refuses it, `status` does not check it, a backup does not hold it, and `restore` and `rollback`
-  do not change it.
+  do not change it. With `backup.qdrant` its data goes into the backups, and a `restore` or `rollback`
+  puts it back ([backup-restore.md](backup-restore.md), section 1a); nothing else changes it.
 - It does not obtain TLS certificates, manage the firewall, copy backups off the host or move data
   from a stack it did not install.
 - No secret goes into its output, its command lines, its logs or a file it did not make for that
@@ -192,7 +193,8 @@ one allows.
 change restarts n8n at the next `install`. The rules are in [install.md](install.md), section 3.
 
 The secrets you write yourself go in `/etc/n8nctl/secrets.yaml`, root:root 600: the SMTP password,
-only with an `n8n.smtp` block, as `smtpPassword: '<the password>'`, and the `n8nEnv` mapping. Every
+only with an `n8n.smtp` block, as `smtpPassword: '<the password>'`, the `n8nEnv` mapping, and
+`qdrantApiKey` for the qdrant in `backup.qdrant`. Every
 other secret is generated on the host by `install`:
 
 | File | What it holds |
@@ -214,7 +216,7 @@ binary is n8c's.
 | --- | --- |
 | `/usr/local/bin/n8c` | The server binary |
 | `/etc/n8nctl/config.yaml` | The config |
-| `/etc/n8nctl/secrets.yaml` | The SMTP password and the `n8nEnv` secrets (root 600) |
+| `/etc/n8nctl/secrets.yaml` | The SMTP password, the `n8nEnv` secrets and `qdrantApiKey` (root 600) |
 | `/var/lib/n8nctl/state.json` | What `n8c ctl` installed, the folders it created, the last upgrade and an adoption (root 600) |
 | `/var/lib/n8nctl/pending/` | Restarts and reloads a run still owes a service, so that the next run does them. `restore` there is the record of an unfinished restore or rollback, `adopt` that of an unfinished adopt |
 | `/etc/systemd/system/n8n.service.d/n8nctl-restore.conf` | Only during a restore or rollback, and after an unfinished one: keeps n8n from starting |
@@ -259,7 +261,7 @@ own work from software it must not take over; a host that n8nctl installed reads
 - The commands that messages name, such as `sudo n8c ctl rollback` after a failed upgrade, leave out
   `--config`. Add it when your config is not at the default path.
 - A backup run by hand and killed while qdrant writes its snapshot can leave the snapshot in
-  `/var/lib/qdrant/snapshots`.
+  `/var/lib/qdrant/snapshots`, or in `snapshotsPath` of `backup.qdrant`.
 - When the installed n8n's version cannot be read, `restore` skips the check that the backup is not of
   a newer n8n.
 - The disk estimate of a backup counts `/etc/n8n`, `/var/lib/n8n` or qdrant's `storage` as 0 when it
@@ -299,6 +301,6 @@ install, backup, upgrade, switch and adopt suites on Ubuntu 22.04.
 | `npm run e2e:ctl:backup` | A real install, then backup, retention and restore |
 | `npm run e2e:ctl:upgrade` | A real install, then upgrade and rollback, a dropped session and Ctrl-C. About 30 minutes |
 | `npm run e2e:ctl:switch` | A host installed by the n8nctl 0.5.1 binary, then `n8c ctl`: one step, then n8nctl's backup restores. `N8NCTL_BIN` names that binary |
-| `npm run e2e:ctl:adopt` | A host where n8n was installed by hand, with real data, a qdrant and an nginx that are not n8c's: `discover`, `adopt`, the adopted host, `adopt --undo`, failures, Ctrl-C and kills, then upgrade, rollback and an undo after an upgrade. About 25 minutes |
+| `npm run e2e:ctl:adopt` | A host where n8n was installed by hand, with real data, a qdrant and an nginx that are not n8c's: `discover`, `adopt`, the adopted host, `backup.qdrant`, `adopt --undo`, failures, Ctrl-C and kills, then upgrade, rollback and an undo after an upgrade. About 25 minutes |
 
 The slow suites need about 4 GB free in the Docker VM: n8n alone is about 3 GB installed.

@@ -30,7 +30,7 @@ postgres:
 
 # Optional. With this block, n8c ctl installs, checks and backs up a qdrant on this server. Leave
 # the whole block out to leave qdrant alone, also one that runs here for other uses: n8c then
-# neither installs, checks nor backs up a qdrant.
+# neither installs, checks nor backs up a qdrant (but see backup.qdrant at the end).
 qdrant:
   version: 1.18.1
   # sha256 of the release tarball for the SERVER'S architecture; it must match, or install
@@ -68,3 +68,12 @@ backup:
   directory: /var/backups/n8n
   keep: 7
   schedule: "*-*-* 02:30:00" # systemd OnCalendar value
+  # Optional, and only without the qdrant block above: a qdrant that you installed on this server
+  # yourself, as a systemd unit. backup puts its data into the backups, restore and rollback put it
+  # back; nothing else of n8c ctl changes it. An API key goes into /etc/n8nctl/secrets.yaml as
+  # qdrantApiKey.
+  # qdrant:
+  #   unit: vector-db.service
+  #   httpPort: 6333
+  #   storagePath: /opt/vector-db/storage
+  #   snapshotsPath: /opt/vector-db/snapshots

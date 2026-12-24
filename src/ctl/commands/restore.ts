@@ -1,5 +1,5 @@
 import { type Action, ActionError, type ActionWatch, runActions } from "../core/action.ts";
-import type { Config } from "../core/config.ts";
+import { backsUpQdrant, type Config } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
 import { readDbPassword } from "../core/db-password.ts";
 import { sha256File } from "../core/disk.ts";
@@ -32,15 +32,19 @@ import {
   rolePasswordLine,
   rolePasswordStep,
 } from "../modules/postgres.ts";
-import { installedQdrantVersion } from "../modules/qdrant.ts";
 import { restoreQdrantActions } from "../modules/qdrant-backup.ts";
+import { qdrantRestoreProblems, qdrantTarget } from "../modules/qdrant-target.ts";
 import { QDRANT_HOME, QDRANT_STORAGE } from "../templates/qdrant.ts";
 import { isRoot, spaceProblems } from "./backup.ts";
 import { runStatus } from "./status.ts";
 
 const POSTGRES_DATA = "/var/lib/postgresql";
-/** The folders a restore renames aside. */
-const ASIDE_FOLDERS = ["/etc/n8n", "/var/lib/n8n", QDRANT_STORAGE];
+/** The folders a restore renames aside; without a qdrant in the config, n8c's of an earlier one. */
+function asideFolders(cfg: Config): string[] {
+  return ["/etc/n8n", "/var/lib/n8n", qdrantFolder(cfg)];
+}
+
+const qdrantFolder = (cfg: Config) => qdrantTarget(cfg)?.storage ?? QDRANT_STORAGE;
 
 /** The run's UTC time in lowercase, for names: 20261220t023000z. */
 export function restoreStamp(now: Date): string {
@@ -61,15 +65,15 @@ export interface RestorePlan {
   manifest?: Manifest;
 }
 
-/** A restore touches qdrant only with a `qdrant` block and a backup that holds a snapshot. */
+/** A restore touches qdrant only when the config has one and with a backup that holds a snapshot. */
 export function restoresQdrant(cfg: Config, manifest: Manifest): boolean {
-  return cfg.qdrant !== undefined && manifest.files["qdrant.snapshot"] !== undefined;
+  return backsUpQdrant(cfg) && manifest.files["qdrant.snapshot"] !== undefined;
 }
 
 /** What to say when the backup and the config disagree about qdrant, or null. */
 function qdrantLeftNote(cfg: Config, name: string, manifest: Manifest): string | null {
   const held = manifest.files["qdrant.snapshot"] !== undefined;
-  if (held === (cfg.qdrant !== undefined)) return null;
+  if (held === backsUpQdrant(cfg)) return null;
   return held
     ? `${name} holds a qdrant snapshot, but the config has no qdrant block; ` +
       "qdrant is left as it is"
@@ -120,7 +124,7 @@ export async function restorePreflight(
       `${name} holds the database ${manifest.database}, the config says ${cfg.postgres.database}`,
     );
   }
-  const qdrant = !opts.dbOnly && restoresQdrant(cfg, manifest);
+  const qdrant = !opts.dbOnly && restoresQdrant(cfg, manifest) ? qdrantTarget(cfg) : null;
   // An incomplete backup is refused anyway; what it lacks says nothing about qdrant.
   const left = !opts.dbOnly && manifest.status === "complete"
     ? qdrantLeftNote(cfg, name, manifest)
@@ -128,7 +132,7 @@ export async function restorePreflight(
   if (left) notes.push(left);
   const needed: BackupFile[] = opts.dbOnly
     ? ["db.dump"]
-    : backupFiles(cfg).filter((f) => f !== "qdrant.snapshot" || qdrant);
+    : backupFiles(cfg).filter((f) => f !== "qdrant.snapshot" || qdrant !== null);
   for (const f of needed) {
     const want = manifest.files[f];
     const st = await runner.stat(`${folder}/${f}`);
@@ -153,7 +157,10 @@ export async function restorePreflight(
     );
   }
   if (qdrant) {
-    const installed = await installedQdrantVersion(runner);
+    const target = await qdrantRestoreProblems(ctx, qdrant);
+    problems.push(...target.problems);
+    notes.push(...target.notes);
+    const installed = await qdrant.version(runner);
     if (newerVersion(manifest.qdrantVersion, installed)) {
       problems.push(
         `${name} is of qdrant ${manifest.qdrantVersion}, newer than the installed ${installed}`,
@@ -189,7 +196,11 @@ export async function restorePreflight(
   if (!opts.dbOnly) {
     const kb = (f: BackupFile) => Math.ceil(manifest.files[f]!.size / 1024);
     needs.push(["/var/lib/n8n", (kb("etc-n8n.tar.gz") + kb("var-lib-n8n.tar.gz")) * 3]);
-    if (qdrant) needs.push([QDRANT_HOME, kb("qdrant.snapshot") * 2]);
+    if (qdrant?.foreign) {
+      // Unpacked in the storage first; the copy it is read from may be on another disk.
+      needs.push([qdrant.storage, kb("qdrant.snapshot") * 2]);
+      needs.push([qdrant.snapshots, kb("qdrant.snapshot")]);
+    } else if (qdrant) needs.push([QDRANT_HOME, kb("qdrant.snapshot") * 2]);
   }
   needs.push(...opts.extraNeeds ?? []);
   problems.push(...await spaceProblems(runner, needs, opts.what ?? "the restore"));
@@ -216,7 +227,7 @@ async function leftovers(ctx: InstallContext): Promise<string[]> {
   for (const n of res.stdout.split("\n").map((l) => l.trim()).filter((l) => l !== "")) {
     out.push(`an earlier restore kept the database ${n}`);
   }
-  for (const path of ASIDE_FOLDERS) {
+  for (const path of asideFolders(cfg)) {
     const parent = path.slice(0, path.lastIndexOf("/"));
     const base = path.slice(parent.length + 1);
     for (const n of await runner.listDir(parent)) {
@@ -266,8 +277,8 @@ export function stopAndHoldN8nAction(
         startedAt: ctx.now().toISOString(),
         kept: [
           `the database ${preRestoreName(ctx.cfg.postgres.database, run.ts)}`,
-          ...(run.dbOnly ? [] : ASIDE_FOLDERS
-            .filter((path) => path !== QDRANT_STORAGE || run.qdrant)
+          ...(run.dbOnly ? [] : asideFolders(ctx.cfg)
+            .filter((path) => path !== qdrantFolder(ctx.cfg) || run.qdrant)
             .map((path) => `${path}.pre-restore-${run.ts}`)),
         ],
         undo: [
@@ -349,7 +360,7 @@ export async function keptLines(
     `kept  the old database as ${db}: remove with: runuser -u postgres -- psql -c "DROP DATABASE ${db}"`,
   ];
   if (!dbOnly) {
-    for (const path of ASIDE_FOLDERS) {
+    for (const path of asideFolders(ctx.cfg)) {
       const aside = `${path}.pre-restore-${ts}`;
       if (await ctx.runner.exists(aside)) out.push(`kept  ${aside}: remove with: rm -rf ${aside}`);
     }

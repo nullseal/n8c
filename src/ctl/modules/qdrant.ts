@@ -4,7 +4,7 @@ import { type Config, qdrantOf } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
 import { runChecked } from "../core/exec.ts";
 import { isOwed, owe, settle } from "../core/pending.ts";
-import type { FileOptions, FolderOptions, Runner } from "../core/runner.ts";
+import type { FetchResult, FileOptions, FolderOptions, Runner } from "../core/runner.ts";
 import { ensureSecretFile, readSecret, secretInEnvFile } from "../core/secrets.ts";
 import type { CheckResult, Step } from "../core/step.ts";
 import {
@@ -462,19 +462,24 @@ export function qdrantInstallSteps(
   ];
 }
 
-export async function qdrantChecks(runner: Runner, cfg: Config): Promise<CheckItem[]> {
-  const res = await runner.fetch(`http://127.0.0.1:${qdrantOf(cfg).httpPort}/readyz`, {
-    timeoutMs: 5000,
-  });
+/** The line of `status` for an answer of /readyz. */
+export function readinessItem(res: FetchResult): CheckItem {
   const detail = res.status === 200
     ? "ready"
     : res.status === 0
     ? "no answer"
     : `HTTP ${res.status}`;
+  return item("qdrant readiness", res.status === 200, detail);
+}
+
+export async function qdrantChecks(runner: Runner, cfg: Config): Promise<CheckItem[]> {
+  const res = await runner.fetch(`http://127.0.0.1:${qdrantOf(cfg).httpPort}/readyz`, {
+    timeoutMs: 5000,
+  });
   return [
     await versionCheck(runner, "qdrant", "qdrant", ["--version"]),
     await serviceCheck(runner, "qdrant"),
-    item("qdrant readiness", res.status === 200, detail),
+    readinessItem(res),
     ...await webUiChecks(runner, cfg),
   ];
 }

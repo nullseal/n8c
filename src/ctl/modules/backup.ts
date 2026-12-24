@@ -1,5 +1,5 @@
 import { type CheckItem, item } from "../core/check.ts";
-import type { Config } from "../core/config.ts";
+import { backsUpQdrant, type Config } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
 import { lastLines } from "../core/exec.ts";
 import type { Runner } from "../core/runner.ts";
@@ -35,9 +35,9 @@ export const BACKUP_FILES = [
 export type BackupFile = (typeof BACKUP_FILES)[number];
 export const MANIFEST = "manifest.json";
 
-/** The data files a backup of this config holds: qdrant.snapshot only with a `qdrant` block. */
+/** The data files a backup of this config holds: qdrant.snapshot only when it has a qdrant. */
 export function backupFiles(cfg: Config): BackupFile[] {
-  return BACKUP_FILES.filter((f) => f !== "qdrant.snapshot" || cfg.qdrant !== undefined);
+  return BACKUP_FILES.filter((f) => f !== "qdrant.snapshot" || backsUpQdrant(cfg));
 }
 
 /** What a backup holds. Written first as incomplete, rewritten as complete at the very end. */

@@ -20,7 +20,9 @@ What it does:
   timer, and whatever else the config asks for.
 
 What it leaves alone: other databases and roles in the same Postgres, and every other program on the
-host, such as MongoDB, qdrant or nginx. It never changes n8n's version. One package may be added to
+host, such as MongoDB, qdrant or nginx. The data of a qdrant on this host can go into `n8c ctl`'s backups
+all the same, with `backup.qdrant` ([backup-restore.md](backup-restore.md), section 1a). `adopt` never
+changes n8n's version. One package may be added to
 Postgres: a plain `apt-get install postgresql` leaves out `postgresql-contrib`, which `n8c ctl` wants. It
 is added while the old n8n still runs, and only when apt says that it changes no other package.
 
@@ -41,7 +43,7 @@ sudo n8c ctl discover --output /etc/n8nctl/config.yaml
    - Replace every `"FILL IN"` and look at every `check` comment.
    - **Delete the `qdrant` block and the `nginx` block** to leave a qdrant and an nginx on this host
      alone. With a block, `install`'s normal rule holds for that program: one that n8c did not install
-     is refused.
+     is refused. To have a qdrant of yours in the backups, add `backup.qdrant` instead.
    - Put the settings that the header lists as secrets into `/etc/n8nctl/secrets.yaml` under `n8nEnv`
      (root:root 600; [install.md](install.md), section 3).
    - A setting that points into the old `.n8n` folder must point at the same place under

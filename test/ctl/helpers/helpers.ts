@@ -53,6 +53,70 @@ export function noQdrantConfig(): Config {
   }));
 }
 
+/** A qdrant that the operator installed by hand, as `backup.qdrant` describes it. */
+export const HAND_QDRANT = {
+  unit: "vector-db.service",
+  httpPort: 6333,
+  storagePath: "/opt/vector-db/storage",
+  snapshotsPath: "/opt/vector-db/snapshots",
+};
+
+/** The example config with `backup.qdrant` in place of the `qdrant` block. */
+export function handQdrantConfig(): Config {
+  return parseConfig(exampleYamlWith((raw) => {
+    delete raw.qdrant;
+    raw.backup.qdrant = { ...HAND_QDRANT };
+  }));
+}
+
+/** What `systemctl show` prints of the hand-made unit; `over` replaces properties. */
+export function handUnit(over: Record<string, string> = {}): string {
+  const argv = "/opt/vector-db/qdrant --config-path /etc/vector-db/config.yaml";
+  const p: Record<string, string> = {
+    LoadState: "loaded",
+    ActiveState: "active",
+    MainPID: "77",
+    NeedDaemonReload: "no",
+    User: "vector",
+    Group: "vectors",
+    DynamicUser: "no",
+    WorkingDirectory: "/srv/vector-db",
+    Environment: "",
+    PassEnvironment: "",
+    RootDirectory: "",
+    RootImage: "",
+    BindPaths: "",
+    ExecStart: `{ path=/opt/vector-db/qdrant ; argv[]=${argv} ; ignore_errors=no ; ` +
+      "start_time=[n/a] ; stop_time=[n/a] ; pid=77 ; code=(null) ; status=0/0 }",
+    EnvironmentFiles: "/etc/vector-db/env (ignore_errors=no)\n" +
+      "EnvironmentFiles=/etc/vector-db/more.env (ignore_errors=yes)",
+    ...over,
+  };
+  return Object.entries(p).map(([k, v]) => `${k}=${v}\n`).join("");
+}
+
+/** The hand-made qdrant on `r`: its running unit, its folders and its answers. */
+export function addHandQdrant(r: FakeRunner): void {
+  const base = `http://127.0.0.1:${HAND_QDRANT.httpPort}`;
+  r.on(/^systemctl show vector-db\.service /, { stdout: handUnit() });
+  r.files.set(
+    "/proc/77/cmdline",
+    "/opt/vector-db/qdrant\0--config-path\0/etc/vector-db/config.yaml\0",
+  );
+  r.dirs.set(HAND_QDRANT.storagePath, { mode: 0o700, owner: "vector:data" });
+  r.dirs.set(`${HAND_QDRANT.storagePath}/collections`, {});
+  r.dirs.set(HAND_QDRANT.snapshotsPath, { mode: 0o755, owner: "vector:data" });
+  r.responses.set(`GET ${base}/`, {
+    status: 200,
+    body: JSON.stringify({ title: "qdrant - vector search engine", version: "1.18.1" }),
+  });
+  r.responses.set(`GET ${base}/readyz`, { status: 200, body: "all shards are ready" });
+  r.responses.set(`GET ${base}/collections`, {
+    status: 200,
+    body: JSON.stringify({ result: { collections: [{ name: "docs" }] } }),
+  });
+}
+
 export const UBUNTU_24 = 'PRETTY_NAME="Ubuntu 24.04.1 LTS"\nID=ubuntu\nVERSION_ID="24.04"\n';
 
 /** The npm registry's answer for the example config's n8n version (only the fields used). */

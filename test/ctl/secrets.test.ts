@@ -203,3 +203,18 @@ test("secretSettingNames: the names under n8nEnv, whatever else is wrong in the 
   r.files.set(OPERATOR_SECRETS_PATH, "n8nEnv: [\n");
   assertEquals(await secretSettingNames(r), null);
 });
+
+test("readOperatorSecrets: qdrantApiKey is one word that a header can carry", async () => {
+  const r = new FakeRunner();
+  r.files.set(OPERATOR_SECRETS_PATH, "qdrantApiKey: 'MARKER-a.b_c=='\n");
+  assertEquals(await readOperatorSecrets(r), { qdrantApiKey: "MARKER-a.b_c==" });
+  for (const value of ["4711", "''", "'MARKER two'", '"MARKER\\n"', "'MARKERé'", "[MARKER]"]) {
+    r.files.set(OPERATOR_SECRETS_PATH, `qdrantApiKey: ${value}\n`);
+    const e = await assertRejects(() => readOperatorSecrets(r));
+    assertEquals(
+      e.message,
+      `${OPERATOR_SECRETS_PATH}: qdrantApiKey must be a string in quotes, of printable ASCII ` +
+        "characters without spaces",
+    );
+  }
+});

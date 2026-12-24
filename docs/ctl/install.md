@@ -153,7 +153,8 @@ too, or install stops at the qdrant step. Unknown keys anywhere in the file are 
 The `qdrant` block is optional. n8n does not need it: leave the whole block out when this server
 should not get a qdrant from `n8c ctl`, or runs one of its own for other uses. Then `install`
 neither installs nor checks a qdrant, `status` has no qdrant lines, and backups hold no qdrant
-snapshot.
+snapshot. To put the data of such a qdrant into the backups, describe it in `backup.qdrant`
+([backup-restore.md](backup-restore.md), section 1a).
 
 The swap size and the memory caps are suggestions, a reasonable start for 6 GB RAM shared with
 Postgres and qdrant. Keep `memoryHigh` below `memoryMax`.
@@ -184,6 +185,11 @@ Postgres and qdrant. Keep `memoryHigh` below `memoryMax`.
 | `backup.directory` | Folder for backups | Absolute path, two levels or more, no trailing `/`, `.` or `..` | `/`, system folders (`/etc`, `/usr`, `/tmp`, `/root`, ...); `/var/backups` and `/home/x` (too shallow); `/var/lib/n8n`, `/var/lib/n8nctl`, `/var/lib/postgresql`, `/var/lib/qdrant`, `/var/log/n8nctl`, `/var/tmp` and below |
 | `backup.keep` | Complete backups to keep | Integer 1 or more | `0` |
 | `backup.schedule` | systemd `OnCalendar` value | One line | An invalid calendar value |
+| `backup.qdrant` | Optional block: a qdrant that you installed yourself, for `backup`, `restore` and `rollback` ([backup-restore.md](backup-restore.md), section 1a) | Block | Unknown keys; together with the `qdrant` block |
+| `backup.qdrant.unit` | Its systemd unit | A name that ends in `.service` | Spaces, backslashes |
+| `backup.qdrant.httpPort` | Its HTTP port on 127.0.0.1 | 1 to 65535. Default 6333 | |
+| `backup.qdrant.storagePath` | The folder with its data | Absolute path, no trailing `/`, `.` or `..` | In, around or the same as `/etc/n8n`, `/var/lib/n8n` or `backup.directory` |
+| `backup.qdrant.snapshotsPath` | The folder it writes snapshots to | Same | Same; in `storagePath` |
 
 Notes:
 
@@ -273,7 +279,8 @@ sudo install -m 600 -o root -g root /dev/null /etc/n8nctl/secrets.yaml
 sudoedit /etc/n8nctl/secrets.yaml
 ```
 
-Content: one line. The only other key allowed is `n8nEnv` (above).
+Content: one line. The only other keys allowed are `n8nEnv` (above) and `qdrantApiKey`, the API key of
+the qdrant in `backup.qdrant` ([backup-restore.md](backup-restore.md), section 1a).
 
 ```yaml
 smtpPassword: '<the SMTP password>'
@@ -281,7 +288,8 @@ smtpPassword: '<the SMTP password>'
 
 Keep the quotes. Inside single quotes, write a single quote as two (`''`). The password must not
 start or end with a space and must not itself be wrapped in quotes, because n8n would strip them.
-`install` refuses such a password, an empty one, and any key but `smtpPassword` and `n8nEnv`.
+`install` refuses such a password, an empty one, and any key but `smtpPassword`,
+`n8nEnv` and `qdrantApiKey`.
 
 ## 4. Setup A: nginx on another host
 
@@ -475,7 +483,8 @@ passes.
 n8n must listen on exactly `n8n.listenAddress`. If it listens anywhere else too, the port line
 fails as `FAIL port 5678 (n8n) ... open on <address>, config says <listenAddress>`. qdrant and
 Postgres must listen on 127.0.0.1 only, in both setups. Without the `qdrant` block, `status` does
-not look at qdrant.
+not look at qdrant, except for two lines with `backup.qdrant`: `service <unit>` (it is active) and
+`qdrant readiness`.
 
 ## 6. Re-runs
 

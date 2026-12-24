@@ -59,6 +59,15 @@ const SYSTEM_TREES = [
   "/var/log/n8nctl",
 ];
 
+const NOT_PLAIN = "must be a plain absolute path: no trailing /, //, . or ..";
+
+/** Whether an absolute path has only names between its slashes. */
+function isPlainPath(path: string): boolean {
+  return path.split("/").slice(1).every((p) => p !== "" && p !== "." && p !== "..");
+}
+
+const isIn = (path: string, folder: string) => path === folder || path.startsWith(`${folder}/`);
+
 /**
  * Why `dir` cannot be the backup folder, or null. install makes the backup folder
  * root:root 700, so it must be a folder of its own: never `/`, a system folder or a
@@ -66,18 +75,23 @@ const SYSTEM_TREES = [
  */
 export function backupDirectoryProblem(dir: string): string | null {
   const parts = dir.split("/").slice(1);
-  if (parts.some((p) => p === "" || p === "." || p === "..")) {
-    return "must be a plain absolute path: no trailing /, //, . or ..";
-  }
+  if (!isPlainPath(dir)) return NOT_PLAIN;
   if (parts.length < 2) return "must be a folder of its own, at least two levels deep";
   if (SYSTEM_TOP.includes(parts[0])) return `must not be under /${parts[0]}`;
   if ((parts[0] === "var" || parts[0] === "home") && parts.length < 3) {
     return `must not be a folder directly in /${parts[0]}; use for example /var/backups/n8n`;
   }
-  const tree = SYSTEM_TREES.find((t) => dir === t || dir.startsWith(`${t}/`));
+  const tree = SYSTEM_TREES.find((t) => isIn(dir, t));
   if (tree) return `must not be in ${tree}`;
   return null;
 }
+
+/** The name goes into shell lines for the operator, so it has no backslash of systemd's escapes. */
+const serviceName = z.string().regex(
+  /^[A-Za-z0-9_][A-Za-z0-9@._:-]*\.service$/,
+  "must be the name of a systemd unit that ends in .service",
+);
+const plainPath = absPath.refine((p) => !ABS_PATH.test(p) || isPlainPath(p), NOT_PLAIN);
 
 const port = z.number().int().min(1).max(65535);
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/, "must be 64 hex characters");
@@ -138,6 +152,27 @@ const extraSettings = z.record(z.string(), z.unknown(), {
   }
 }).transform((settings) => settings as Record<string, string>);
 
+/** What `backup.qdrant` cannot be together with the rest of the config: the key in it, and why. */
+function handQdrantProblems(cfg: Config): [string[], string][] {
+  const hand = cfg.backup.qdrant;
+  if (!hand) return [];
+  const out: [string[], string][] = [];
+  if (cfg.qdrant) {
+    out.push([[], "cannot stand beside the qdrant block, which means that n8c installs qdrant and " +
+      "backs it up; keep the one that is true for this host"]);
+  }
+  if (isIn(hand.snapshotsPath, hand.storagePath)) {
+    out.push([["snapshotsPath"], "must not be in storagePath, which a restore replaces"]);
+  }
+  // A restore renames n8n's folders aside, and `backup` deletes old backups.
+  const trees = ["/etc/n8n", "/var/lib/n8n", cfg.backup.directory];
+  for (const key of ["storagePath", "snapshotsPath"] as const) {
+    const tree = trees.find((t) => isIn(hand[key], t) || isIn(t, hand[key]));
+    if (tree) out.push([[key], `must not be, hold or be in ${tree}`]);
+  }
+  return out;
+}
+
 const ConfigSchema = z.object({
   n8n: z.object({
     version,
@@ -183,8 +218,18 @@ const ConfigSchema = z.object({
     }),
     keep: z.number().int().min(1),
     schedule: line,
+    // Optional: a qdrant that n8c did not install, for backup, restore and rollback only.
+    qdrant: z.object({
+      unit: serviceName,
+      httpPort: port.default(6333),
+      storagePath: plainPath,
+      snapshotsPath: plainPath,
+    }).strict().optional(),
   }).strict(),
 }).strict().superRefine((cfg, c) => {
+  for (const [key, message] of handQdrantProblems(cfg)) {
+    c.addIssue({ code: z.ZodIssueCode.custom, path: ["backup", "qdrant", ...key], message });
+  }
   // Decision (0.2.1): the vhost of a local nginx proxies to 127.0.0.1 only, so n8n must listen
   // there when the nginx block is set. Another address is for an nginx on another host.
   if (cfg.nginx && cfg.n8n.listenAddress !== DEFAULT_LISTEN_ADDRESS) {
@@ -205,6 +250,11 @@ export type QdrantConfig = NonNullable<Config["qdrant"]>;
 export function qdrantOf(cfg: Config): QdrantConfig {
   if (!cfg.qdrant) throw new Error("the config has no qdrant block");
   return cfg.qdrant;
+}
+
+/** Whether backups of this config hold a qdrant: n8c's own, or the operator's in `backup.qdrant`. */
+export function backsUpQdrant(cfg: Config): boolean {
+  return cfg.qdrant !== undefined || cfg.backup.qdrant !== undefined;
 }
 
 /**

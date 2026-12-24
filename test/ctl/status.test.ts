@@ -5,7 +5,10 @@ import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
 import { UNFINISHED_PATH } from "../../src/ctl/core/unfinished.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
 import {
+  addHandQdrant,
   exampleConfig,
+  handQdrantConfig,
+  handUnit,
   healthyRunner,
   healthyRunnerNoNginx,
   noNginxConfig,
@@ -381,4 +384,25 @@ test("without qdrant: no qdrant check and no check of its ports, whatever runs t
   assert(!lines.some((l) => /qdrant|6333|6334/.test(l)), lines.join("\n"));
   assert(!r.calls.some((c) => c.line.includes("qdrant")));
   assert(!r.fetchLog.some((f) => f.url.includes(":6333")));
+});
+
+test("backup.qdrant: status says whether its unit is active and qdrant ready, and no more", async () => {
+  const about = async (r: FakeRunner) =>
+    (await collectStatus(r, handQdrantConfig(), NOW)).filter((c) => /qdrant|vector|633/.test(c.name));
+  const r = healthyRunner();
+  addHandQdrant(r);
+  assertEquals(await about(r), [
+    { name: "service vector-db.service", ok: true, detail: "active" },
+    { name: "qdrant readiness", ok: true, detail: "ready" },
+  ]);
+  assert(!r.calls.some((c) => c.line === "qdrant --version"));
+  r.on(/^systemctl show vector-db\.service /, { stdout: handUnit({ ActiveState: "failed" }) });
+  r.responses.delete("GET http://127.0.0.1:6333/readyz");
+  r.responses.delete("http://127.0.0.1:6333/readyz");
+  assertEquals(await about(r), [
+    { name: "service vector-db.service", ok: false, detail: "not active" },
+    { name: "qdrant readiness", ok: false, detail: "no answer" },
+  ]);
+  r.on(/^systemctl show vector-db\.service /, { stdout: "LoadState=not-found\n" });
+  assertEquals((await about(r))[0].detail, "not installed");
 });

@@ -3,7 +3,10 @@ import type { FileOptions, Runner } from "./runner.ts";
 import { NotFoundError } from "./errors.ts";
 import { NOT_A_MAPPING, NOT_A_NAME, settingProblem } from "./extra-env.ts";
 
-/** Secrets the operator writes by hand (root 600): the SMTP password and extra n8n settings. */
+/**
+ * Secrets the operator writes by hand (root 600): the SMTP password, extra n8n settings
+ * and the API key of the qdrant in `backup.qdrant`.
+ */
 export const OPERATOR_SECRETS_PATH = "/etc/n8nctl/secrets.yaml";
 
 /** A random secret as lowercase hex: `bytes` random bytes, so 2 * bytes characters. */
@@ -61,6 +64,8 @@ export interface OperatorSecrets {
   smtpPassword?: string;
   /** Extra settings of n8n whose values are secrets. */
   n8nEnv?: Record<string, string>;
+  /** The API key of the qdrant that `backup.qdrant` describes. */
+  qdrantApiKey?: string;
 }
 
 const isMapping = (v: unknown): v is Record<string, unknown> =>
@@ -128,6 +133,17 @@ export async function readOperatorSecrets(
   for (const [key, value] of Object.entries(raw)) {
     if (key === "n8nEnv") {
       out.n8nEnv = extraSecrets(path, value);
+      continue;
+    }
+    if (key === "qdrantApiKey") {
+      // It travels in a header; an error about a value that no header can carry would quote it.
+      if (typeof value !== "string" || !/^[\x21-\x7e]+$/.test(value)) {
+        throw new Error(
+          `${path}: qdrantApiKey must be a string in quotes, of printable ASCII characters ` +
+            "without spaces",
+        );
+      }
+      out.qdrantApiKey = value;
       continue;
     }
     if (key !== "smtpPassword") throw new Error(`${path}: unknown key ${key}`);

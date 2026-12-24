@@ -8,6 +8,7 @@ import { n8nChecks } from "../modules/n8n.ts";
 import { nginxChecks } from "../modules/nginx.ts";
 import { postgresChecks } from "../modules/postgres.ts";
 import { qdrantChecks } from "../modules/qdrant.ts";
+import { handQdrantChecks } from "../modules/qdrant-target.ts";
 import { portChecks, type PortSpec, resourceChecks } from "../modules/system.ts";
 
 /** Run one group of checks; an unexpected error becomes one failed item for the group. */
@@ -22,7 +23,8 @@ async function group(name: string, checks: () => Promise<CheckItem[]>): Promise<
 /**
  * Every check of the host, in report order. Read-only. Without the `nginx` block there are
  * no nginx checks and no checks of ports 80 and 443: an nginx on another host is in front.
- * Without the `qdrant` block there are no qdrant checks and no checks of its ports.
+ * Without the `qdrant` block there are no qdrant checks and no checks of its ports;
+ * `backup.qdrant` adds whether that qdrant runs and is ready.
  */
 export async function collectStatus(runner: Runner, cfg: Config, now: Date): Promise<CheckItem[]> {
   const ports: PortSpec[] = [
@@ -59,6 +61,9 @@ export async function collectStatus(runner: Runner, cfg: Config, now: Date): Pro
     ...await group("n8n", () => n8nChecks(runner, cfg)),
     ...await group("postgres", () => postgresChecks(runner)),
     ...(cfg.qdrant ? await group("qdrant", () => qdrantChecks(runner, cfg)) : []),
+    ...(cfg.backup.qdrant
+      ? await group("qdrant", () => handQdrantChecks(runner, cfg))
+      : []),
     ...(cfg.nginx ? await group("nginx", () => nginxChecks(runner)) : []),
     ...await group("ports", () => portChecks(runner, ports)),
     ...await group("resources", () => resourceChecks(runner, cfg.system.swapSize !== 0)),

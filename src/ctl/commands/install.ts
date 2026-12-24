@@ -99,8 +99,8 @@ async function secretsProblems(ctx: InstallContext): Promise<string[]> {
   } catch (e) {
     return [e instanceof Error ? e.message : String(e)];
   }
-  // Without smtp the file matters only for what it holds under n8nEnv.
-  if (exposed && secrets.n8nEnv) return [exposed];
+  // Without smtp the file matters only for the other secrets it holds.
+  if (exposed && (secrets.n8nEnv || secrets.qdrantApiKey)) return [exposed];
   const both = inBothFiles(ctx.cfg.n8n.env, secrets, path);
   if (both) return [both];
   if (!smtp || secrets.smtpPassword) return [];

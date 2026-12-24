@@ -58,6 +58,13 @@
   qdrant snapshot (its manifest says `"qdrantVersion": "none"`). A qdrant that runs on the host for
   other uses is left alone. `restore` and `rollback` leave qdrant as it is when the config has no block
   or the backup no snapshot, with a `NOTE` when only one of the two has qdrant.
+- **`backup.qdrant` puts a qdrant that you installed yourself into the backups:** the release binary under
+  a systemd unit of yours. The block names the unit, the port and the two folders; an API key goes into
+  `/etc/n8nctl/secrets.yaml` as `qdrantApiKey`. `backup` takes a snapshot while qdrant runs, `restore`
+  and `rollback` put it back, and `status` says whether the unit is active and qdrant ready. Nothing else
+  changes that qdrant, and its unit file is never edited. A restore replaces all of its data, also what
+  programs other than n8n stored there. Guide:
+  [docs/ctl/backup-restore.md](docs/ctl/backup-restore.md#1a-a-qdrant-that-you-installed-yourself).
 - `n8c ctl discover` writes an `n8n.env` block with the settings of the running n8n that `n8c ctl` does
   not write itself. It writes no value of a setting that looks like a secret, and none of an address
   with a user or password in it: the header names each, for `n8nEnv`. A setting that the config would
@@ -100,6 +107,9 @@
   on other hosts and not on Ubuntu 22.04. Try `adopt --dry-run` first; it changes nothing.
 - `adopt` takes over only n8n and its Postgres on the same host. Its other limits are in
   [docs/ctl/adopt.md](docs/ctl/adopt.md#7-known-limits).
+- `restore` refuses, before any change, a qdrant of `backup.qdrant` whose unit has `Environment=`,
+  `DynamicUser=` or a wrapper in `ExecStart=`, and a storage folder that is a mount point. `backup` does
+  not check this: run `restore <name> --dry-run` once after the first backup.
 
 ## 0.8.2
 

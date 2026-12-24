@@ -14,7 +14,7 @@ it is root:root 600.
 | `db.dump` | The n8n database (`pg_dump -Fc` as the n8n role), read back with `pg_restore -l` |
 | `etc-n8n.tar.gz` | `/etc/n8n`: **the encryption key and the database password** |
 | `var-lib-n8n.tar.gz` | `/var/lib/n8n`: n8n's own files, community nodes, binary data |
-| `qdrant.snapshot` | Only with the `qdrant` block in the config. Every qdrant collection and alias: a full snapshot through the qdrant API, checked against qdrant's sha256 |
+| `qdrant.snapshot` | Only with the `qdrant` block or `backup.qdrant` (section 1a) in the config. Every qdrant collection and alias: a full snapshot through the qdrant API, checked against qdrant's sha256 |
 | `manifest.json` | Versions, size and sha256 of each file, `complete` or `incomplete` |
 
 The two archives hold the folders' contents, also when a folder is a symbolic link to another disk.
@@ -29,7 +29,7 @@ on the server's own disk: a lost disk loses them too. Copying them off the host 
 How a backup runs:
 
 - n8n, Postgres and qdrant keep running. Nothing is stopped or restarted.
-- Without the `qdrant` block, a backup does not look at qdrant, holds no `qdrant.snapshot` and is
+- With neither the `qdrant` block nor `backup.qdrant`, a backup does not look at qdrant, holds no `qdrant.snapshot` and is
   complete without it. Its manifest says `"qdrantVersion": "none"`.
 - It checks free disk first: the size of the database, of `/etc/n8n`, `/var/lib/n8n` and qdrant's
   storage, plus 256 MB. When there is not enough, it stops before writing anything and says how
@@ -43,6 +43,73 @@ How a backup runs:
 
 The manifest's field `n8nctlVersion` holds the version of the tool that made the backup: n8c's
 version since n8c 0.8.0, n8nctl's before. The name stays so that every backup reads the same way.
+
+## 1a. A qdrant that you installed yourself
+
+A qdrant on this server that `n8c ctl` did not install, its release binary under a systemd unit of
+yours, can go into the same backups. Describe it under `backup:` and leave the `qdrant` block out:
+
+```yaml
+backup:
+  directory: /var/backups/n8n
+  keep: 7
+  schedule: "*-*-* 02:30:00"
+  qdrant:
+    unit: vector-db.service
+    httpPort: 6333
+    storagePath: /opt/vector-db/storage
+    snapshotsPath: /opt/vector-db/snapshots
+```
+
+The two folders are `storage_path` and `snapshots_path` under `storage:` in qdrant's own config. Without
+them qdrant uses `./storage` and `./snapshots`, which start at the unit's `WorkingDirectory=`. If this
+qdrant needs an API key, put it into `/etc/n8nctl/secrets.yaml` (root:root 600;
+[install.md](install.md), section 3):
+
+```yaml
+qdrantApiKey: '<the API key>'
+```
+
+Then check both directions. The second line needs a backup that holds the snapshot, and changes nothing:
+
+```bash
+sudo n8c ctl backup
+```
+
+```bash
+sudo n8c ctl restore <name> --dry-run
+```
+
+What `n8c ctl` does with this qdrant:
+
+- **Backup:** `qdrant.snapshot` as in the table above, while qdrant runs. The manifest has the version
+  that the running qdrant reports. The backup stops before it writes anything when the unit is not
+  active, qdrant does not answer on `127.0.0.1:<httpPort>`, refuses the key, or a folder is not there.
+  A backup needs this qdrant from then on: while it is down, there is no nightly backup of n8n either.
+- **Restore and rollback replace its data** with the backup's, as step 4 in section 4 says. What was
+  stored in this qdrant since the backup is lost, **also what programs other than n8n stored there**.
+  To put back n8n alone, take `backup.qdrant` out of the config for that run.
+- `status` says whether the unit is active and qdrant ready.
+- Nothing else. `install`, `upgrade` and `adopt` do not change this qdrant, and `n8c ctl` never edits its
+  unit, binary or config. `discover` does not write this block: add it yourself.
+
+A restore loads the snapshot with a qdrant that it starts for that time in the transient unit
+`n8nctl-qdrant-restore`. It runs as yours does: the program and arguments of `ExecStart=`, `User=`,
+`Group=`, `EnvironmentFile=` and `WorkingDirectory=`. The new storage folder gets the owner and mode of
+the old one. Some units cannot be run like that. `restore` refuses them before it changes anything;
+`backup` does not look, so run the dry run above once:
+
+| The unit has | What to do |
+| --- | --- |
+| `Environment=` | Move the settings into a file and name it with `EnvironmentFile=` |
+| `DynamicUser=` | Give it a user of its own with `User=` |
+| `PassEnvironment=`, `RootDirectory=`, `RootImage=` or `BindPaths=` | Not supported |
+| `ExecStart=` with a variable, an argument with a space, a script, Docker or another wrapper | Name the qdrant program and plain arguments in `ExecStart=` |
+| A file that systemd has not read, or a qdrant that has not been restarted since `ExecStart=` changed | `sudo systemctl daemon-reload`, and a restart of the unit |
+
+`User=` is optional: without it, qdrant runs as root. `StateDirectory=` and a relative `storage_path` work.
+A `storagePath` that is a mount point is refused, because a restore renames the folder. A qdrant that
+does not run can be restored; a `NOTE` then says that its version and key were not checked.
 
 ## 2. The first backup and the timer
 
@@ -139,8 +206,9 @@ What it does, in order:
    starts n8n and says `nothing was changed; n8n was started again`.
 3. Renames `/etc/n8n` and `/var/lib/n8n` to `<path>.pre-restore-<time>` and unpacks the archives.
 4. Stops qdrant, renames `/var/lib/qdrant/storage` to `storage.pre-restore-<time>`, loads the
-   snapshot into an empty storage, and starts qdrant. This step needs both the `qdrant` block in
-   the config and a snapshot in the backup (below).
+   snapshot into an empty storage, and starts qdrant. With `backup.qdrant` that is your unit and your
+   `storagePath`. This step needs a qdrant in the config, in either block, and a snapshot in the
+   backup (below).
 5. Sets the n8n database role's password to the one in the restored `/etc/n8n/n8n.env`.
 6. Lets n8n start again, starts it and waits until it is ready (up to 15 minutes: an older backup
    means migrations). Then it prints `restore complete from <name>`, the `kept` lines below and the
@@ -155,6 +223,10 @@ qdrant as it is, says so in one line and exits as it does otherwise:
 
 - `NOTE <name> holds a qdrant snapshot, but the config has no qdrant block; qdrant is left as it is`
 - `NOTE <name> holds no qdrant snapshot; qdrant is left as it is`
+
+A snapshot does not say who installed its qdrant. A backup made with the `qdrant` block restores into a
+qdrant of `backup.qdrant`, and the other way round, unless the snapshot is of a newer qdrant than the one
+there. The API key is not part of it: each qdrant keeps its own.
 
 It refuses, before it changes anything, a backup that is incomplete, has a file whose size or
 sha256 differs from the manifest, holds another database than `postgres.database`, or was made by a
@@ -264,6 +336,12 @@ timer's unit instead: `sudo systemctl start n8nctl-backup.service`.
 | Message | Meaning |
 | --- | --- |
 | `ERROR preflight: qdrant is not ready` | qdrant is down; `systemctl status qdrant` |
+| `ERROR preflight: vector-db.service (backup.qdrant.unit) is not active`, `qdrant (vector-db.service) is not ready: ...` | Your own qdrant is down, or `httpPort` is wrong |
+| `ERROR preflight: qdrant (<unit>) answers HTTP 401 to GET /collections; ...` | Put its API key into `/etc/n8nctl/secrets.yaml` as `qdrantApiKey` |
+| `ERROR preflight: <path> (backup.qdrant.storagePath) has no folder collections in it, ...` | Name the folder that holds `collections`, often one level further down |
+| `ERROR preflight: n8c installed qdrant on this host, ...` | Use the `qdrant` block, not `backup.qdrant` |
+| `ERROR preflight: <unit> cannot be restored: ...` | See the table in section 1a |
+| `ERROR backup failed at "qdrant (<unit>): qdrant.snapshot": qdrant wrote <file>, but it is not in <folder>; ...` | `snapshotsPath` is wrong. The snapshot was deleted again through qdrant's API |
 | `ERROR preflight: postgres does not accept connections` | Postgres is down |
 | `ERROR preflight: not enough free disk on <mount> for a backup: needs about N MB ...` | Free space, or lower `backup.keep` |
 | `ERROR preflight: <dir> (backup.directory) does not exist; run ...` | Run `sudo n8c ctl install` first |
@@ -281,7 +359,14 @@ timer's unit instead: `sudo systemctl start n8nctl-backup.service`.
 - A backup while n8n runs is not one point in time: the database is dumped first, the files and
   qdrant seconds later. The backup that `upgrade` makes stops n8n first.
 - Backups stay on the server's disk. Copies elsewhere are up to you.
-- When `/etc/n8n`, `/var/lib/n8n` or `/var/lib/qdrant/storage` is a symbolic link, a restore renames
+- `backup.qdrant` is for one qdrant on this server that answers over plain HTTP on 127.0.0.1. It is not
+  for a qdrant cluster, one that keeps its snapshots in S3, or an old one that reports no sha256 for a
+  snapshot.
+- A unit that requires the one in `backup.qdrant` (`Requires=`) stops with it during a restore, and
+  systemd does not start it again: start it yourself.
+- The qdrant that loads the snapshot has no limits of your unit, such as `LimitNOFILE=`, and none of its
+  sandbox settings.
+- When `/etc/n8n`, `/var/lib/n8n` or qdrant's storage folder is a symbolic link, a restore renames
   the link and puts a real folder in its place. Removing the kept `.pre-restore-<time>` then removes
   only the link; the old data stays where it pointed. The free-disk check counts such a folder as 0.
 - `npm run e2e:ctl:backup` runs backup and restore in containers (Ubuntu 24.04, and 22.04 with

@@ -19,6 +19,8 @@ import {
   EXAMPLE_YAML,
   exampleConfig,
   exampleYamlWith,
+  HAND_QDRANT,
+  handQdrantConfig,
   noNginxConfig,
   noQdrantConfig,
 } from "./helpers/helpers.ts";
@@ -731,4 +733,77 @@ test("the qdrant block is optional; its webUi needs the block, and a block needs
   assertEquals(p, ["qdrant.version: Required", "qdrant.sha256: Required"]);
   // The keys are still checked one by one, as discover does.
   assertEquals(valueProblem(["qdrant", "httpPort"], 6333), null);
+});
+
+/** The problems of the example config with `backup.qdrant` changed by `over`. */
+function handProblems(over: Record<string, unknown>, keepBlock = false): string[] {
+  return problems(exampleYamlWith((raw) => {
+    if (!keepBlock) delete raw.qdrant;
+    raw.backup.qdrant = { ...HAND_QDRANT, ...over };
+  }));
+}
+
+test("backup.qdrant describes a qdrant that n8c did not install", () => {
+  assertEquals(handQdrantConfig().backup.qdrant, HAND_QDRANT);
+  assertEquals(exampleConfig().backup.qdrant, undefined);
+  const text = exampleYamlWith((raw) => {
+    delete raw.qdrant;
+    raw.backup.qdrant = { ...HAND_QDRANT, httpPort: undefined, unit: "vector@1.service" };
+  });
+  assertEquals(parseConfig(text).backup.qdrant!.httpPort, 6333);
+});
+
+test("backup.qdrant refuses unknown keys, odd unit names and paths that are not plain", () => {
+  assert(handProblems({ version: "1.18.1" })[0].startsWith("backup.qdrant: Unrecognized key"));
+  for (const unit of ["vector-db", "vector-db.timer", "-x.service", "a b.service", "a;b.service", ".service"]) {
+    assertEquals(handProblems({ unit }), [
+      "backup.qdrant.unit: must be the name of a systemd unit that ends in .service",
+    ], unit);
+  }
+  for (const key of ["storagePath", "snapshotsPath"]) {
+    for (const path of ["storage", "/opt/x y"]) {
+      assertEquals(handProblems({ [key]: path }), [
+        `backup.qdrant.${key}: must be an absolute path of letters, digits, . _ - /`,
+      ], path);
+    }
+    for (const path of ["/opt/q/", "/opt//q", "/opt/../q"]) {
+      assertEquals(handProblems({ [key]: path }), [
+        `backup.qdrant.${key}: must be a plain absolute path: no trailing /, //, . or ..`,
+      ], path);
+    }
+  }
+});
+
+test("backup.qdrant and the qdrant block exclude each other", () => {
+  assertEquals(handProblems({}, true), [
+    "backup.qdrant: cannot stand beside the qdrant block, which means that n8c installs qdrant and " +
+    "backs it up; keep the one that is true for this host",
+  ]);
+});
+
+test("backup.qdrant refuses folders that a backup or restore would move along with something else", () => {
+  assertEquals(handProblems({ snapshotsPath: `${HAND_QDRANT.storagePath}/snapshots` }), [
+    "backup.qdrant.snapshotsPath: must not be in storagePath, which a restore replaces",
+  ]);
+  assertEquals(handProblems({ snapshotsPath: HAND_QDRANT.storagePath }).length, 1);
+  for (const [path, tree] of [
+    ["/var/lib/n8n/qdrant", "/var/lib/n8n"],
+    ["/etc/n8n", "/etc/n8n"],
+    ["/var/backups/n8n/qdrant", "/var/backups/n8n"],
+    ["/var/backups", "/var/backups/n8n"],
+  ]) {
+    assertEquals(handProblems({ storagePath: path }), [
+      `backup.qdrant.storagePath: must not be, hold or be in ${tree}`,
+    ]);
+  }
+  // Where a qdrant that was installed by hand may well be.
+  const ok = exampleYamlWith((raw) => {
+    delete raw.qdrant;
+    raw.backup.qdrant = {
+      ...HAND_QDRANT,
+      storagePath: "/var/lib/qdrant/storage",
+      snapshotsPath: "/var/lib/qdrant/snapshots",
+    };
+  });
+  assertEquals(parseConfig(ok).backup.qdrant!.storagePath, "/var/lib/qdrant/storage");
 });

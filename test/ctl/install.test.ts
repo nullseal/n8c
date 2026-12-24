@@ -2,6 +2,7 @@ import { test } from "node:test";
 import { assert, assertEquals } from "./helpers/assert.ts";
 import { installSteps, preflight, runInstall } from "../../src/ctl/commands/install.ts";
 import { MemoryLogger } from "../../src/ctl/core/log.ts";
+import type { Config } from "../../src/ctl/core/config.ts";
 import { N8N_ENV_PATH } from "../../src/ctl/core/db-password.ts";
 import { OPERATOR_SECRETS_PATH } from "../../src/ctl/core/secrets.ts";
 import { STATE_PATH } from "../../src/ctl/core/state.ts";
@@ -9,8 +10,10 @@ import type { Step } from "../../src/ctl/core/step.ts";
 import { N8N_KEY_PATH } from "../../src/ctl/modules/n8n.ts";
 import { npmVersionUrl } from "../../src/ctl/modules/system.ts";
 import {
+  addHandQdrant,
   ctxFor,
   freshHost,
+  handQdrantConfig,
   healthyRunner,
   N8N_REGISTRY_ANSWER,
   noNginxConfig,
@@ -705,4 +708,26 @@ test("runInstall says nothing of qdrant when the block is gone and n8c never ins
   const ctx = ctxFor(freshHost(), log, noQdrantConfig());
   assertEquals(await runInstall(ctx, { dryRun: true }), 0);
   assert(!log.lines.some((l) => l.includes("qdrant")), log.lines.join("\n"));
+});
+
+test("preflight refuses a readable secrets file that holds a qdrantApiKey", async () => {
+  const r = freshHost();
+  const cfg = handQdrantConfig();
+  delete cfg.n8n.smtp;
+  r.files.set(OPERATOR_SECRETS_PATH, "qdrantApiKey: 'MARKER'\n");
+  assertEquals(await preflight(ctxFor(r, undefined, cfg)), []);
+  r.fileOptions.set(OPERATOR_SECRETS_PATH, { mode: 0o644, owner: "root:root" });
+  const [line, ...more] = await preflight(ctxFor(r, undefined, cfg));
+  assertEquals(more, []);
+  assert(line.includes("must be owned by root with mode 600"), line);
+  assert(!line.includes("MARKER"));
+});
+
+test("install does nothing to the qdrant of backup.qdrant", async () => {
+  const r = freshHost();
+  addHandQdrant(r);
+  const names = (cfg: Config) => installSteps(ctxFor(r, undefined, cfg)).map((s) => s.name);
+  assertEquals(names(handQdrantConfig()), names(noQdrantConfig()));
+  assertEquals(await preflight(ctxFor(r, undefined, handQdrantConfig())), []);
+  assert(!r.calls.some((c) => c.line.includes("vector-db")));
 });
