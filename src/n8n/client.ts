@@ -1,5 +1,6 @@
 import { debugRequest, debugResponse } from '../debug.ts';
 import { registerSecret, maskSecrets } from '../mask.ts';
+import { checkServerVersion, serverVersion } from './server-version.ts';
 
 // The unmasked text of each error req threw, out of reach of anything that prints.
 // n8c reads n8n's words in a few places to decide what to do (a retry, a success, a
@@ -57,7 +58,7 @@ function masked(e: unknown): Error {
 // How many GET /workflows/{id} listWorkflows({ descriptions: true }) runs at once.
 const DESCRIPTION_FETCHES = 8;
 
-// n8n 2.47+ can limit its API per key. It refuses such a request with 429 before
+// n8n can limit its API per key. It refuses such a request with 429 before
 // doing anything, so sending it again is safe for reads and writes alike.
 const RATE_LIMIT_WAITS = 5; // per request
 
@@ -75,9 +76,24 @@ function retryDelay(headers: Headers, now: number): number {
 
 export type ClientOptions = { wait?: (ms: number) => Promise<void>; now?: () => number };
 
-// Version-independent plumbing shared by the n8n 2.x / 3.x API clients.
-// Subclasses supply only the verbs whose behavior differs between versions.
-export abstract class N8nClientBase {
+// A workflow or credential n8n just made, handed over before anything else is done
+// with it, so its ID can be saved first.
+export type OnCreated = (made: { id: string; updatedAt?: string }) => Promise<void>;
+
+// Sends a create. When the answer does not say whether n8n made the item (the
+// connection was lost, the request timed out, a 5xx, a body that is not JSON) the
+// error says so with `unclear`: sending the create again could make a second one.
+// Any other HTTP status is a refusal: nothing was made.
+async function sendCreate<T>(send: () => Promise<T>): Promise<T> {
+  try { return await send(); }
+  catch (e: any) {
+    if (e?.status === undefined || e.status === 408 || e.status >= 500) e.unclear = true;
+    throw e;
+  }
+}
+
+// The n8n Public API, for n8n 2.49 and later and 3.x alike.
+export class N8nClient {
   protected baseUrl: string;
   protected apiKey: string;
   protected fetchImpl: typeof fetch;
@@ -101,11 +117,19 @@ export abstract class N8nClientBase {
   // a cause is replaced by a masked copy (see maskedCause).
   protected async req(method: string, path: string, body?: unknown): Promise<any> {
     // A credential's secret values are registered the moment they are sent (create
-    // and update alike, whichever client version sends them).
+    // and update alike).
     if (path.startsWith('/api/v1/credentials')) registerSecret((body as any)?.data);
-    try { return await this.send(method, path, body); }
-    catch (e) { throw masked(e); }
+    try {
+      await this.checkVersion();
+      return await this.send(method, path, body);
+    } catch (e) { throw masked(e); }
   }
+
+  // Throws when this n8n is older than n8c supports. Every request asks this first; a
+  // caller that would go on after a failed request asks it itself. n8n is asked once.
+  async checkVersion(): Promise<void> { return checkServerVersion(this.fetchImpl, this.baseUrl); }
+  // The version n8n states, or undefined when it could not be read.
+  async serverVersion(): Promise<string | undefined> { return (await serverVersion(this.fetchImpl, this.baseUrl))?.version; }
 
   private async send(method: string, path: string, body?: unknown): Promise<any> {
     let res: Response;
@@ -130,8 +154,7 @@ export abstract class N8nClientBase {
       throw e;
     }
     debugResponse(res.status);
-    // 204 No Content has no body, and .json() rejects an empty one (n8n answers a
-    // workflow transfer this way).
+    // 204 No Content has no body, and .json() rejects an empty one.
     if (res.status === 204) return undefined;
     try { return await res.json(); }
     catch (e) {
@@ -165,24 +188,28 @@ export abstract class N8nClientBase {
     return out;
   }
 
-  // The version-specific verbs. Everything else is shared.
-  abstract createWorkflow(body: unknown): Promise<{ id: string }>;
-  abstract createCredential(body: unknown): Promise<{ id: string; updatedAt?: string }>;
-  abstract activateWorkflow(id: string): Promise<any>;
-  abstract deactivateWorkflow(id: string): Promise<any>;
+  // Both go into the configured project.
+  async createWorkflow(body: unknown, onCreated?: OnCreated): Promise<{ id: string }> { return this.createInProject('/api/v1/workflows', body, onCreated); }
+  async createCredential(body: unknown, onCreated?: OnCreated): Promise<{ id: string; updatedAt?: string }> { return this.createInProject('/api/v1/credentials', body, onCreated); }
+  private async createInProject(path: string, body: unknown, onCreated?: OnCreated): Promise<any> {
+    const created = await sendCreate(() => this.req('POST', path, this.projectId ? { ...(body as any), projectId: this.projectId } : body));
+    if (created?.id) await onCreated?.(created);
+    return created;
+  }
+  async activateWorkflow(id: string): Promise<any> { return this.req('POST', `/api/v1/workflows/${id}/publish`); }
+  async deactivateWorkflow(id: string): Promise<any> { return this.req('POST', `/api/v1/workflows/${id}/unpublish`); }
 
-  // Concrete (subclasses override and call super): an abstract method cannot be
-  // reached through `super`, which V2's normalizing override needs.
-  //
-  // n8n's workflow list never includes `description` (live at 2.14.2, 2.48.6 and
-  // 3.3.0); GET /workflows/{id} does, as null when there is none. `descriptions`
-  // completes every row that lacks the key from that GET, for pull and plan.
-  // Callers that need only ids/updatedAt/active (the drift baseline) leave it off.
+  // n8n's workflow list never includes `description` (live at 3.3.0); GET /workflows/{id}
+  // does, as null when there is none. `descriptions` completes every row that lacks the
+  // key from that GET, for pull and plan. Callers that need only ids/updatedAt/active
+  // (the drift baseline) leave it off.
   async listWorkflows(opts: { descriptions?: boolean } = {}): Promise<any[]> {
     // scope to the configured project so pull/plan don't mix other projects.
     const rows = await this.reqAll(this.projectId ? `/api/v1/workflows?projectId=${encodeURIComponent(this.projectId)}` : '/api/v1/workflows');
     if (opts.descriptions) await this.fillDescriptions(rows);
-    return rows;
+    // `active` is deprecated; activeVersionId is the truth. Normalize so plan/pull never
+    // read the deprecated field.
+    return rows.map((w: any) => ('activeVersionId' in w ? { ...w, active: w.activeVersionId != null } : w));
   }
   async getWorkflow(id: string): Promise<any> { return this.req('GET', `/api/v1/workflows/${id}`); }
 
@@ -200,11 +227,23 @@ export abstract class N8nClientBase {
     };
     await Promise.all(Array.from({ length: Math.min(DESCRIPTION_FETCHES, todo.length) }, worker));
   }
-  async updateWorkflow(id: string, body: unknown): Promise<any> { return this.req('PUT', `/api/v1/workflows/${id}`, body); }
-  // Moves a workflow to another project. n8n answers 204 with no body.
-  async transferWorkflow(id: string, destinationProjectId: string): Promise<any> { return this.req('PUT', `/api/v1/workflows/${id}/transfer`, { destinationProjectId }); }
-  // Moves a credential to another project (n8n 2.0+, needs credential:move). 204, no body.
-  async transferCredential(id: string, destinationProjectId: string): Promise<any> { return this.req('PUT', `/api/v1/credentials/${id}/transfer`, { destinationProjectId }); }
+  async updateWorkflow(id: string, body: unknown): Promise<any> {
+    try {
+      return await this.req('PUT', `/api/v1/workflows/${id}`, body);
+    } catch (e: any) {
+      // A PUT on a published workflow also re-publishes it. When n8n refuses that
+      // publish for a missing permission it still keeps the new version as a draft,
+      // so say so, but only when its 403 body names the permission. Any other 403
+      // (e.g. no workflow:update: nothing was saved) and every other error pass
+      // through as the same object.
+      if (e?.status === 403 && /workflow:(activate|publish)/.test(rawMessage(e))) {
+        const err: any = new Error(`n8n saved the new version of workflow ${id} as a DRAFT and refused to publish it because the API key lacks the workflow:activate / workflow:publish permission. Grant it and re-run \`n8c apply\` on the SAME saved plan — a fresh \`n8c plan\` compares against n8n's saved draft and will show no change — or, to deploy without publishing, unpublish the workflow in n8n first AND set \`active: false\` in its file, then run \`n8c pull\` to record the version n8n already saved. (${e.message})`, { cause: e });
+        err.status = e.status;
+        throw err;
+      }
+      throw e;
+    }
+  }
   async deleteWorkflow(id: string): Promise<any> { return this.req('DELETE', `/api/v1/workflows/${id}`); }
   async archiveWorkflow(id: string): Promise<any> { return this.req('POST', `/api/v1/workflows/${id}/archive`); }
 
@@ -214,19 +253,14 @@ export abstract class N8nClientBase {
   async setWorkflowTags(id: string, tagIds: string[]): Promise<any> { return this.req('PUT', `/api/v1/workflows/${id}/tags`, tagIds.map((t) => ({ id: t }))); }
 
   // Data tables: definitions only. n8c calls no endpoint that reads or writes rows, and
-  // none that deletes a table or a column. n8n 2.7 to 2.10 list the key's personal
-  // project alone; no version needs telling which project is meant, as each table says it.
+  // none that deletes a table or a column. n8n lists every table the key can see, and
+  // each table says its project.
   async listDataTables(): Promise<any[]> {
     const all = await this.reqAll('/api/v1/data-tables?sortBy=name%3Aasc');
     return this.projectId ? all.filter((t) => t.projectId === this.projectId) : all;
   }
   async createDataTable(table: { name: string; columns: { name: string; type: string }[] }): Promise<any> {
-    const made = await this.req('POST', '/api/v1/data-tables', this.projectId ? { ...table, projectId: this.projectId } : table);
-    if (this.projectId && made?.id && made.projectId !== this.projectId) {
-      // status: an answer that says what n8n did, so no lost one (see noClearAnswer).
-      throw Object.assign(new Error(`n8n made this data table (ID ${made.id}) in the API key's personal project, not in n8nProjectId ${this.projectId}: n8n before 2.18 takes no project for one. n8c deletes no data table — move it in n8n, or delete it there`), { status: 201 });
-    }
-    return made;
+    return this.req('POST', '/api/v1/data-tables', this.projectId ? { ...table, projectId: this.projectId } : table);
   }
   async renameDataTable(id: string, name: string): Promise<any> { return this.req('PATCH', `/api/v1/data-tables/${id}`, { name }); }
   async addDataTableColumn(id: string, column: { name: string; type: string; index: number }): Promise<any> { return this.req('POST', `/api/v1/data-tables/${id}/columns`, column); }
@@ -259,27 +293,5 @@ export abstract class N8nClientBase {
       this.noPublicationStatus = true;
       return undefined;
     }
-  }
-
-  // The version n8n states in its API definition (from 2.49 on), which it serves without
-  // a key. Only the start of the file is read: it is over 1 MB, and the version is in
-  // `info:`, before `paths:`. It only serves a notice, so any problem is "unknown".
-  async serverVersion(): Promise<string | undefined> {
-    const path = '/api/v1/openapi.yml';
-    const stated = (text: string) => /^ +x-n8n-version: *['"]?(\d[\w.+-]*)['"]? *\r?\n/m.exec(text.split(/^paths:/m)[0])?.[1];
-    try {
-      debugRequest('GET', path);
-      const res = await this.fetchImpl(this.baseUrl + path, { signal: AbortSignal.timeout(10_000) });
-      debugResponse(res.status);
-      if (!res.ok || !res.body) return undefined;
-      const decoder = new TextDecoder();
-      let text = '';
-      for await (const chunk of res.body) {
-        text += decoder.decode(chunk, { stream: true });
-        const version = stated(text);
-        if (version !== undefined || /^paths:/m.test(text)) return version;
-      }
-      return stated(`${text}\n`);
-    } catch { return undefined; }
   }
 }

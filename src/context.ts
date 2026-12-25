@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join, normalize } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createStore } from './store/factory.ts';
-import { createN8nClient, resolveN8nVersion, type N8nVersion } from './n8n/index.ts';
+import { N8nClient, checkN8nVersion } from './n8n/index.ts';
 import { readEnv } from './env.ts';
 import { createVars } from './vars.ts';
 import { registerSecret } from './mask.ts';
@@ -15,11 +15,11 @@ const ENV_SETTINGS = ['n8nVersion', 'n8nProjectId'];
 
 // Every entry is validated whichever environment is active: a typo in prod's entry
 // fails a staging run too, instead of waiting for the next production deploy.
-function envSettings(config: any, env: string): { n8nVersion: N8nVersion; n8nProjectId?: string } {
+function envSettings(config: any, env: string): { n8nProjectId?: string } {
   // Validated unconditionally: a bad n8nVersion fails every command that builds a project context, even DB-only ones.
-  const n8nVersion = resolveN8nVersion(config.n8nVersion);
+  checkN8nVersion(config.n8nVersion);
   const envs = config.environments;
-  if (envs === undefined) return { n8nVersion, n8nProjectId: config.n8nProjectId || undefined };
+  if (envs === undefined) return { n8nProjectId: config.n8nProjectId || undefined };
   const isObject = (v: unknown) => !!v && typeof v === 'object' && !Array.isArray(v);
   if (!isObject(envs)) throw new Error('n8c.config.json: "environments" must be an object of environment name → { n8nVersion, n8nProjectId }');
   for (const [name, entry] of Object.entries<any>(envs)) {
@@ -29,7 +29,7 @@ function envSettings(config: any, env: string): { n8nVersion: N8nVersion; n8nPro
       if (!ENV_SETTINGS.includes(k)) throw new Error(`${where}.${k} is not a per-environment setting (only n8nVersion and n8nProjectId are): move it to the top level`);
     }
     if ('n8nVersion' in entry) {
-      try { resolveN8nVersion(entry.n8nVersion); } catch (e: any) { throw new Error(`${where}.n8nVersion: ${e.message}`); }
+      try { checkN8nVersion(entry.n8nVersion); } catch (e: any) { throw new Error(`${where}.n8nVersion: ${e.message}`); }
     }
     if ('n8nProjectId' in entry && typeof entry.n8nProjectId !== 'string') {
       throw new Error(`${where}.n8nProjectId must be a string: the n8n project ID, or "" for the API key's default project`);
@@ -38,7 +38,6 @@ function envSettings(config: any, env: string): { n8nVersion: N8nVersion; n8nPro
   // hasOwn: an environment named like an Object.prototype key is not an entry.
   const own = Object.hasOwn(envs, env) ? envs[env] : {};
   return {
-    n8nVersion: 'n8nVersion' in own ? resolveN8nVersion(own.n8nVersion) : n8nVersion,
     // "" overrides a top-level project with the API key's default one.
     n8nProjectId: ('n8nProjectId' in own ? own.n8nProjectId : config.n8nProjectId) || undefined,
   };
@@ -150,7 +149,7 @@ export async function buildContext(cwd: string, kind: string, envFlag?: string, 
   const root = join(cwd, config.root ?? 'n8c');
   const desc = entityByKind[kind];
   const store = await createStore(database, vars, { collectionPrefix: config.collectionPrefix, collections: config.collections, sqlite: config.sqlite }, { missing: opts.missingDatabase });
-  const n8n = vars.N8N_BASE ? createN8nClient(settings.n8nVersion, vars.N8N_BASE, vars.N8N_API_KEY ?? '', undefined, settings.n8nProjectId) : undefined;
+  const n8n = vars.N8N_BASE ? new N8nClient(vars.N8N_BASE, vars.N8N_API_KEY ?? '', undefined, settings.n8nProjectId) : undefined;
   const ctx: EntityContext = {
     env,
     encrypted: config.credentials?.encrypted !== false,

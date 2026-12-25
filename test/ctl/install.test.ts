@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import { assert, assertEquals } from "./helpers/assert.ts";
-import { installSteps, preflight, runInstall } from "../../src/ctl/commands/install.ts";
+import { installSteps, preflight, runInstall, versionProblems } from "../../src/ctl/commands/install.ts";
+import { DEFAULT_CONFIG_PATH } from "../../src/ctl/core/config.ts";
 import { MemoryLogger } from "../../src/ctl/core/log.ts";
 import type { Config } from "../../src/ctl/core/config.ts";
 import { N8N_ENV_PATH } from "../../src/ctl/core/db-password.ts";
@@ -20,6 +21,7 @@ import {
   noNginxConfig,
   UBUNTU_24,
   noQdrantConfig,
+  exampleConfig,
 } from "./helpers/helpers.ts";
 
 test("preflight passes on a fresh Ubuntu 22.04 or 24.04 host as root", async () => {
@@ -322,6 +324,32 @@ function step(name: string, apply: () => Promise<void>): Step {
     },
   };
 }
+
+test("install refuses an n8n.version older than 2.49.0, before it changes anything", async () => {
+  const old = (version: string) => ({ ...exampleConfig(), n8n: { ...exampleConfig().n8n, version } });
+  const log = new MemoryLogger();
+  const r = freshHost();
+  assertEquals(await runInstall(ctxFor(r, log, old("2.48.8")), { dryRun: false, steps: [] }), 1);
+  assertEquals(log.lines.slice(-2), [
+    `ERROR preflight: n8n.version in ${DEFAULT_CONFIG_PATH} is 2.48.8, and n8c ctl supports n8n 2.49.0 and later; ` +
+    "set it to 2.49.0 or a later version",
+    "ERROR install stopped before changing anything",
+  ]);
+  assertEquals(await versionProblems(ctxFor(freshHost(), log, old("2.49.0"))), []);
+  assertEquals(await versionProblems(ctxFor(freshHost(), log, old("3.0.0"))), []);
+});
+
+test("install tells an n8n of its own that is older than 2.49.0 to upgrade", async () => {
+  const r = freshHost();
+  r.files.set("/usr/lib/node_modules/n8n/package.json", '{"version":"2.40.3"}');
+  const cfg = { ...exampleConfig(), n8n: { ...exampleConfig().n8n, version: "2.40.3" } };
+  const ctx = ctxFor(r, new MemoryLogger(), cfg);
+  await ctx.state.record("n8n", ctx.now());
+  assertEquals(await versionProblems(ctx), [
+    "n8n 2.40.3 is installed, and n8c ctl supports n8n 2.49.0 and later; move it on with " +
+    "`n8c ctl upgrade <version>`, to 2.49.0 or a later version",
+  ]);
+});
 
 test("runInstall names the failed step and exits 1 without a status report", async () => {
   const log = new MemoryLogger();

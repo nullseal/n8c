@@ -4,8 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildContext } from '../src/context.ts';
-import { N8nClientV2 } from '../src/n8n/v2.ts';
-import { N8nClientV3 } from '../src/n8n/v3.ts';
+import { N8nClient } from '../src/n8n/client.ts';
 import { MongoClient } from 'mongodb';
 import { maskSecrets } from '../src/mask.ts';
 import { readTree } from '../src/engine/apply.ts';
@@ -31,36 +30,24 @@ function config(c: Record<string, unknown>) {
   writeFileSync(join(cwd, 'n8c.config.json'), JSON.stringify(c));
 }
 
-test('no n8nVersion in config -> v3 client', async () => {
-  config({});
-  const { ctx, store } = await buildContext(cwd, 'workflow');
-  try { assert.ok(ctx.n8n instanceof N8nClientV3); } finally { await store.close?.(); }
-});
-
-test('n8nVersion "2" -> v2 client, not v3', async () => {
-  config({ n8nVersion: '2' });
-  const { ctx, store } = await buildContext(cwd, 'workflow');
-  try {
-    assert.ok(ctx.n8n instanceof N8nClientV2);
-    assert.ok(!(ctx.n8n instanceof N8nClientV3));
-  } finally { await store.close?.(); }
-});
-
-test('n8nVersion 3 (number) -> v3 client', async () => {
-  config({ n8nVersion: 3 });
-  const { ctx, store } = await buildContext(cwd, 'workflow');
-  try { assert.ok(ctx.n8n instanceof N8nClientV3); } finally { await store.close?.(); }
+test('n8nVersion "2" and "3", as text or number, and none at all give the same client', async () => {
+  for (const n8nVersion of [undefined, '2', 2, '3', 3]) {
+    config({ n8nVersion, environments: { default: { n8nVersion: '2' } } });
+    const { ctx, store } = await buildContext(cwd, 'workflow');
+    await store.close?.();
+    assert.ok(ctx.n8n instanceof N8nClient);
+  }
 });
 
 test('n8nVersion "1" is a hard error', async () => {
   config({ n8nVersion: '1' });
-  await assert.rejects(buildContext(cwd, 'workflow'), /unsupported n8nVersion "1" — n8c supports n8n 2 and 3/);
+  await assert.rejects(buildContext(cwd, 'workflow'), /unsupported n8nVersion "1" — write "2" or "3", which mean the same: n8c supports n8n 2\.49 and later, and 3\.x/);
 });
 
 test('n8nVersion "1" errors even with no N8N_BASE set', async () => {
   delete process.env.N8N_BASE;
   config({ n8nVersion: '1' });
-  await assert.rejects(buildContext(cwd, 'workflow'), /n8c supports n8n 2 and 3/);
+  await assert.rejects(buildContext(cwd, 'workflow'), /unsupported n8nVersion "1"/);
 });
 
 // --- environments ------------------------------------------------------------
@@ -80,14 +67,6 @@ async function ctxOf(envFlag?: string, opts?: { allowShellEnv?: boolean }) {
 }
 const projectIdOf = (ctx: any) => ctx.n8n?.projectId;
 
-test('environments.<name>.n8nVersion overrides the top-level n8nVersion for that environment only', async () => {
-  config({ n8nVersion: '3', defaultEnv: 'legacy', environments: { legacy: { n8nVersion: '2' } } });
-  const legacy = await ctxOf();
-  assert.ok(legacy.ctx.n8n instanceof N8nClientV2 && !(legacy.ctx.n8n instanceof N8nClientV3));
-  const other = await ctxOf('modern', { allowShellEnv: true });
-  assert.ok(other.ctx.n8n instanceof N8nClientV3);
-});
-
 test('environments.<name>.n8nProjectId overrides the top-level one; "" means the API key\'s default project', async () => {
   config({ n8nProjectId: 'P-top', environments: { staging: { n8nProjectId: 'P-staging' }, prod: { n8nProjectId: '' } } });
   assert.equal(projectIdOf((await ctxOf()).ctx), 'P-top');
@@ -98,13 +77,12 @@ test('environments.<name>.n8nProjectId overrides the top-level one; "" means the
 test('an environment with no entry uses the top-level settings', async () => {
   config({ n8nVersion: '2', n8nProjectId: 'P-top', environments: { other: { n8nVersion: '3' } } });
   const { ctx } = await ctxOf();
-  assert.ok(ctx.n8n instanceof N8nClientV2 && !(ctx.n8n instanceof N8nClientV3));
   assert.equal(projectIdOf(ctx), 'P-top');
 });
 
 test('a bad n8nVersion in any environment is an error naming where, even when another one is active', async () => {
   config({ environments: { prod: { n8nVersion: '1' } } });
-  await assert.rejects(buildContext(cwd, 'workflow'), /environments\.prod\.n8nVersion: unsupported n8nVersion "1" — n8c supports n8n 2 and 3/);
+  await assert.rejects(buildContext(cwd, 'workflow'), /environments\.prod\.n8nVersion: unsupported n8nVersion "1" — write "2" or "3"/);
 });
 
 test('n8nProjectId in an environment must be a string', async () => {
@@ -133,9 +111,9 @@ test('environments must be an object of objects', async () => {
 });
 
 test('a name that only exists on Object.prototype is not an environment entry', async () => {
-  config({ n8nVersion: '2', environments: {} });
+  config({ n8nProjectId: 'P-top', environments: {} });
   const { ctx } = await ctxOf('constructor', { allowShellEnv: true });
-  assert.ok(ctx.n8n instanceof N8nClientV2);
+  assert.equal(projectIdOf(ctx), 'P-top');
 });
 
 // --- choosing the environment through buildContext -----------------------------

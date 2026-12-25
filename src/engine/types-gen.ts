@@ -38,7 +38,7 @@ export function jsonSchemaToTs(schema: any, depth = 0): string {
   }
   if (Array.isArray(schema.allOf) && schema.allOf.length) {
     const parts = schema.allOf.map((s: any) => jsonSchemaToTs(s, depth + 1));
-    // A schema with its own fields plus an allOf of rules only (n8n 2.22 adds an
+    // A schema with its own fields plus an allOf of rules only (n8n adds an
     // if/then/else "allowedDomains is required when ..." next to the properties):
     // the rules have no shape to model, so the own fields stay and the rules drop out.
     if (schema.properties && typeof schema.properties === 'object') {

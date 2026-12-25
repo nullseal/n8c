@@ -13,7 +13,7 @@ const DEFAULT_CONFIG = {
   sqlite: { file: 'n8c.sqlite' },
   root: 'n8c',
   defaultEnv: 'default',
-  n8nVersion: '3', // n8n major to talk to: '2' | '3'
+  n8nVersion: '3', // '2' | '3', which mean the same: n8n 2.49 and later, and 3.x
   n8nProjectId: '', // '' = the API key's default project; set to scope to one n8n project
   workflowRefs: 'token', // how files name another workflow: 'token' | 'id' (raw n8n IDs, the default without this key)
   collectionPrefix: 'n8c_',

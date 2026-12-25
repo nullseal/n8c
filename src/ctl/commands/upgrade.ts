@@ -3,7 +3,7 @@ import { ConfigEditError, setN8nVersion, writeN8nVersion } from "../core/config-
 import type { InstallContext } from "../core/context.ts";
 import type { UpgradeRecord } from "../core/state.ts";
 import type { Step } from "../core/step.ts";
-import { compareVersions, parseVersion } from "../core/version.ts";
+import { compareVersions, n8nTooOld, OLDEST_N8N, parseVersion } from "../core/version.ts";
 import {
   installedN8nVersion,
   N8N_PACKAGE_JSON,
@@ -94,6 +94,7 @@ function targetProblems(from: string, target: string, allowMajor: boolean): stri
       "with the data it had, use `n8c ctl rollback`",
     ];
   }
+  if (n8nTooOld(target)) return [`n8n ${target} is older than ${OLDEST_N8N}, the oldest n8n that n8c ctl supports`];
   if (b[0] !== a[0] && !allowMajor) {
     return [
       `n8n ${target} is a new major version (${from} is installed); read n8n's release notes ` +

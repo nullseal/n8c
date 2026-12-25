@@ -33,6 +33,7 @@ async function startFake() {
     req.on('end', () => {
       const method = req.method!; const url = req.url!;
       const body = raw ? JSON.parse(raw) : undefined;
+      if (url === '/api/v1/openapi.yml') { res.statusCode = 404; return res.end(); }
       calls.push({ method, url, body });
       const send = (status: number, payload: unknown) => {
         res.statusCode = status;
@@ -48,18 +49,16 @@ async function startFake() {
         workflows.push(w);
         return send(200, w);
       }
-      // n8n answers an item transfer 204 with no body
-      if (method === 'PUT' && /^\/api\/v1\/(workflows|credentials)\/[^/]+\/transfer$/.test(url)) return send(204, undefined);
       if (method === 'DELETE' && url.startsWith('/api/v1/workflows/')) {
         const i = workflows.findIndex((x) => x.id === url.split('/').pop());
         if (i < 0) return send(404, { message: 'workflow not found' });
         return send(200, workflows.splice(i, 1)[0]);
       }
-      const toggle = /^\/api\/v1\/workflows\/([^/]+)\/(activate|publish|deactivate|unpublish)$/.exec(url);
+      const toggle = /^\/api\/v1\/workflows\/([^/]+)\/(publish|unpublish)$/.exec(url);
       if (method === 'POST' && toggle) {
         const w = workflows.find((x) => x.id === toggle[1]);
         if (!w) return send(404, { message: 'workflow not found' });
-        w.active = toggle[2] === 'activate' || toggle[2] === 'publish';
+        w.active = toggle[2] === 'publish';
         return send(200, w);
       }
       if (method === 'PUT' && url.startsWith('/api/v1/workflows/')) {
@@ -190,28 +189,20 @@ test('retrying a partially-applied plan does not create its credential a second 
   assert.deepEqual(await store.getDefinitions('default', 'credentials'), { c1: { id: cred.id, name: 'API', updatedAt: cred.updatedAt } });
 });
 
-test('a failed move into n8nProjectId (n8n 2.x) fails the row, leaves no workflow behind, and a retry of the saved plan creates exactly one', async (t) => {
-  const { root, fake, store, ctx } = await setup(t, { n8nVersion: '2', n8nProjectId: 'PROJ' });
+test('with n8nProjectId both are created in that project, and a refused create leaves nothing: a retry of the saved plan creates exactly one', async (t) => {
+  const { root, fake, store, ctx } = await setup(t, { n8nProjectId: 'PROJ' });
   const plan = await computePlan(store, root, ctx, { version: '0' });
 
-  // attempt 1: the credential is created and moved, then the key lacks workflow:move
-  fake.failing.add('PUT /api/v1/workflows/');
+  fake.failing.add('POST /api/v1/workflows');
   const first = await applyFromState(store, root, ctx, plan);
-  assert.deepEqual(first.applied!.ok, ['c1']);
   assert.deepEqual(first.applied!.failed.map((f) => f.localId), ['w1']);
-  assert.match(first.applied!.failed[0].error, /workflow:move/);
-  assert.equal(fake.workflows.length, 0, 'the rollback deleted the half-created workflow');
-  assert.equal(fake.count('DELETE', '/api/v1/workflows/W1'), 1);
-  assert.equal(fake.count('PUT', '/api/v1/credentials/C1/transfer'), 1, 'the credential was moved into the project');
   assert.deepEqual(await store.getDefinitions('default', 'workflows'), {}, 'no mapping recorded for the failed row');
 
-  // attempt 2: the same saved plan, after the key is fixed
   fake.failing.clear();
   const retry = await applyFromState(store, root, ctx, roundTrip(first));
-  assert.deepEqual(retry.applied!.ok, ['w1']);
-  assert.deepEqual(retry.applied!.failed, []);
-  assert.equal(fake.workflows.length, 1, 'exactly one workflow, no orphan from attempt 1');
-  assert.equal(fake.credentials.length, 1);
+  assert.deepEqual([retry.applied!.ok, retry.applied!.failed], [['w1'], []]);
+  assert.deepEqual([fake.workflows.length, fake.credentials.length], [1, 1]);
+  for (const c of fake.calls.filter((c) => c.method === 'POST')) assert.equal(c.body.projectId, 'PROJ', c.url);
 });
 
 test('a workflow created but not activated keeps its id: the row fails, the mapping is stored, and a retry of the saved plan updates instead of creating', async (t) => {

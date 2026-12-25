@@ -65,6 +65,9 @@ const CASES: Case[] = [
     h.on("apt-get install -s postgresql-contrib", { code: 100, stderr: "E: Unable to locate package" });
   }, ["Unable to locate package", "sudo apt-get update"]],
   ["only a versioned Postgres package", {}, (h) => h.installed = ["postgresql-16"], ["only postgresql-16", "second cluster"]],
+  ["an n8n older than 2.49.0", {}, (h) => h.files.set(`${h.pkg}/package.json`, '{"name":"n8n","version":"2.48.8"}'), [
+    "n8n 2.48.8 runs here, and n8c ctl supports n8n 2.49.0 and later; upgrade this n8n to 2.49.0 or a later version, the way it was installed, and run adopt again",
+  ]],
   ["a setting into the old folder", { yaml: adoptYaml((r) => r.n8n.env.N8N_BINARY_DATA_STORAGE_PATH = "/home/node/.n8n/binaryData") }, null, [
     "N8N_BINARY_DATA_STORAGE_PATH in n8n.env",
     "/home/node/.n8n",
@@ -224,6 +227,13 @@ const CASES: Case[] = [
   ["a foreign swap file", yaml((r) => r.system.swapSize = "4G"), (h) => h.files.set("/swapfile", "x"), ["/swapfile exists but was not created by n8c"]],
   ["a bad schedule", {}, (h) => h.on(/^systemd-analyze /, { code: 1, stderr: "bad" }), ["backup.schedule is not a valid"]],
 ];
+
+test("an n8n older than 2.49.0 is not told to put its version into the config", async () => {
+  const h = await adoptHost({});
+  h.files.set(`${h.pkg}/package.json`, '{"name":"n8n","version":"2.48.8"}');
+  const { lines } = await ctl(h, ["adopt"]);
+  assert(!lines.some((l) => l.includes("set n8n.version to 2.48.8")), lines.join("\n"));
+});
 
 for (const [name, host, setup, says] of CASES) {
   test(`adopt refuses, before any change: ${name}`, async () => {

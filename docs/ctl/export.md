@@ -181,6 +181,7 @@ Exit codes: 0 done or planned, 1 refused or failed, 2 wrong options or an unexpe
 | `no running n8n was found; …` | Start n8n: its settings are read from the running process |
 | `could not see whether n8n runs …`, `the environment of n8n … could not be read …`, `the user that n8n runs as could not be read …`, `export could not see the address …` | n8n was starting or stopping. Run export again |
 | `<N> n8n processes run here …` | Stop the ones that are not the one to move |
+| `n8n X runs here, and n8c ctl supports n8n 2.49.0 and later; …` | Upgrade that n8n to 2.49.0 or later first, the way it was installed, then run export again |
 | `n8n (pid N) runs in a container …`, `n8n's database is sqlite …` | Not supported. [discover.md](discover.md), section 4, says what can be moved by hand |
 | `n8n runs in queue mode here …` | `n8c ctl` runs n8n as one process. Let the queue finish and change to the regular mode |
 | `n8n reads settings from the files of N8N_CONFIG_FILES …`, `n8n reads <names> from files …`, `<path>/.env … could not be read …` | Set those values in n8n's environment and restart n8n |

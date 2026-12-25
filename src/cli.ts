@@ -73,7 +73,7 @@ export function renderPlanOrphans(orphans: { kind: string; name: string; archive
   const lines = [danger(`\n! ${orphans.length} ${one ? 'entity exists' : 'entities exist'} on n8n/in the DB but ${one ? 'no longer has a file' : 'no longer have files'}:`)];
   for (const o of orphans) lines.push(danger(`    ${KIND_TO_SINGULAR[o.kind] ?? o.kind}  ${o.name}${o.archived ? '  (already archived on n8n)' : ''}`));
   lines.push(dim(`  re-run with \`--destroy\` to plan ${one ? 'its' : 'their'} removal.`));
-  if (orphans.some((o) => o.archived)) lines.push(dim('  an already-archived workflow is deleted permanently; a live one is archived first (deleted permanently on n8n before 2.15, which has no archive endpoint).'));
+  if (orphans.some((o) => o.archived)) lines.push(dim('  an already-archived workflow is deleted permanently; a live one is archived first.'));
   return lines.join('\n');
 }
 
@@ -172,21 +172,21 @@ async function finishApply(ctx: EntityContext, done: State, unconfirmed: Set<Res
   printApplied(done, await unconfirmedWarning(ctx, unconfirmed));
 }
 
-// Only n8n 2.40 to 3.6 starts triggers after it has answered without reporting on them,
-// unless that is turned off there, which n8c cannot see. n8n before 2.40 starts them
-// before it answers, and refuses a publish that fails: nothing to tell. So does n8n 3.7
-// and later where it has no report; there only a key that may not read the report is
-// worth a word. n8n before 2.49 does not state its version: n8c cannot know.
+// n8n up to 3.6 starts triggers after it has answered without reporting on them, unless
+// that is turned off there, which n8c cannot see. n8n 3.7 and later without a report starts
+// them before it answers, and refuses a publish that fails: nothing to tell. There only a
+// key that may not read the report is worth a word. Nor is there anything to tell when the
+// version could not be read: n8c cannot know which of the two this is.
 async function unconfirmedWarning(ctx: EntityContext, unconfirmed: Set<Resource>): Promise<string | undefined> {
   if (!unconfirmed.size) return undefined;
   const version = await ctx.n8n!.serverVersion();
-  const [major, minor] = (version ?? '0.0').split('.').map(Number);
+  if (version === undefined) return undefined;
+  const [major, minor] = version.split('.').map(Number);
   const names = [...unconfirmed].map((r) => `"${r.name}"`).join(', ');
   if (major > 3 || (major === 3 && minor >= 7)) {
     const refused = ctx.n8n!.statusRefused;
     return refused && `  ⚠ n8n refused to tell this API key whether triggers started (${refused}), so n8c could not confirm that these workflows run: ${names}. Check them in n8n, or give the key the scope workflow:read.`;
   }
-  if (major !== 3 && !(major === 2 && minor >= 40)) return undefined;
   return `  ⚠ n8n ${version} does not report through its API whether triggers started (n8n 3.7 and later do), and by default it starts them after it has answered. n8c could not confirm that these workflows run: ${names}. Check them in n8n.`;
 }
 
@@ -309,6 +309,7 @@ export function renderGeneration(g: Generation, full: boolean): string {
 // (live docs + whatever n8n can list), so the editor knows each credential's real
 // `data` fields. Returns the file path.
 async function writeTypesFile(store: any, ctx: any, root: string): Promise<string> {
+  await ctx.n8n?.checkVersion?.(); // n8n's refusals below only leave types out
   const { fetchCredentialTypes, renderTypesFile, renderTsconfig } = await import('./engine/types-gen.ts');
   // `init` creates no root and pull writes types before any entity file, so a fresh project has none yet
   mkdirSync(root, { recursive: true });
@@ -453,7 +454,7 @@ export function buildProgram(): Command {
   program.command('apply')
     .description('execute the saved plan from `n8c plan` (push to n8n, then commit the DB); one that stopped is continued by running it again')
     .option('--force', 'compute a fresh plan and apply it in one step (no saved plan needed, like `terraform apply`)')
-    .option('--destroy', 'with --force: include workflow deletes for server-only workflows: archived (deleted permanently on n8n before 2.15, which has no archive endpoint)')
+    .option('--destroy', 'with --force: include workflow deletes for server-only workflows: archived')
     .option('-m, --message <msg>', 'note recorded on the release (shown in `n8c list`)')
     .option('--no-verify', 're-check nothing on n8n before applying (not recommended)')
     .action(async (opts) => {
@@ -714,6 +715,11 @@ export function buildProgram(): Command {
         // without --force; what --apply deployed then would not be the release.
         const writes = ctx.isDefaultEnv !== false || !!opts.force;
         if (opts.apply && !writes) throw new Error(`restore --apply deploys the files it restored, and from "${ctx.env}", which is not the default environment, restore writes no file without --force — add --force`);
+        if (opts.apply) {
+          // Before any file changes. A host the overlay forbids is asked nothing: the plan refuses it.
+          const { overlay } = await readTree(root, ctx, {}, []);
+          if (!hostLines(ctx, overlay?.forbid ?? []).length) await ctx.n8n?.checkVersion();
+        }
         // Every kind is worked out before the first file changes, and all are written
         // in one go: a rollback that stops halfway would leave no release at all.
         const units = await builtUnits(root);

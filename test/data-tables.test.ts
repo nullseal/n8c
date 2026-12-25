@@ -10,8 +10,7 @@ import { workspace, node, type EnvName, type Workspace } from './helpers/workspa
 // Data tables: the definition (name and columns) is kept in data-tables/<localId>/, made
 // and extended by apply, and never used to delete anything. Rows are n8n's alone.
 
-const VERSIONS: FakeN8nVersion[] = ['2.14', '2.22', '2.49', '3.3', '3.8'];
-const NEWER = VERSIONS.slice(1); // n8n changes the columns of a table through its API from 2.19 on
+const VERSIONS: FakeN8nVersion[] = ['2.49', '3.3', '3.8'];
 const columns = (spec: string) => spec.split(' ').filter(Boolean).map((c) => { const [name, type = 'string'] = c.split(':'); return { name, type }; });
 const table = (name: string, spec: string) => ({ name, columns: columns(spec) });
 const token = (localId: string) => `{{n8c:dataTable:${localId}}}`;
@@ -56,7 +55,7 @@ for (const version of VERSIONS) test(`n8n ${version}: apply creates a table with
   noRows(e.fake);
 }));
 
-for (const version of NEWER) test(`n8n ${version}: a new column is added where the files have it, and the rows stay`, () => run(async (p) => {
+for (const version of VERSIONS) test(`n8n ${version}: a new column is added where the files have it, and the rows stay`, () => run(async (p) => {
   const e = environment(version);
   p.table('orders', table('Orders', 'sku qty:number'));
   await deploy(p.root, e);
@@ -71,17 +70,6 @@ for (const version of NEWER) test(`n8n ${version}: a new column is added where t
   assert.deepEqual(tableOn(e.fake, 'Orders').rows, ROWS.map((r) => ({ ...r, first: null, note: null, last: null })));
   assert.deepEqual(changes(await plan(p.root, e)), []);
   noRows(e.fake);
-}));
-
-test('n8n before 2.19 cannot add a column through its API: the row says to add it in n8n, and the plan is clean once it is there', () => run(async (p) => {
-  const e = environment('2.14');
-  p.table('orders', table('Orders', 'sku'));
-  await deploy(p.root, e);
-  p.table('orders', table('Orders', 'sku note'));
-  const done = await apply(p.root, e, await plan(p.root, e));
-  assert.match(errorsOf(done).orders, /this n8n cannot add a column to a data table through its API \(n8n can from 2\.19 on\) — add the column "note" \(string\) in n8n, then run `n8c plan` again/);
-  made(e.fake, 'Orders', 'sku note', { id: tableOn(e.fake, 'Orders').id });
-  assert.deepEqual(changes(await plan(p.root, e)), []);
 }));
 
 test('a new name in the files renames the table: it is known by its ID here, and keeps its rows', () => run(async (p) => {
@@ -233,18 +221,6 @@ test('with n8nProjectId a table is made in that project', () => run(async (p) =>
   assert.deepEqual(changes(await plan(p.root, e)), []);
 }));
 
-test('an n8n that ignores the project says so after the create, and nothing is deleted', () => run(async (p) => {
-  const e = environment('2.14', { projectId: 'team' });
-  p.table('orders', table('Orders', 'sku'));
-  const done = await apply(p.root, e, await plan(p.root, e));
-  const { id } = tableOn(e.fake, 'Orders');
-  assert.match(errorsOf(done).orders, new RegExp(`n8n made this data table \\(ID ${id}\\) in the API key's personal project, not in n8nProjectId team: n8n before 2\\.18 takes no project for one\\. n8c deletes no data table — move it in n8n, or delete it there`));
-  assert.deepEqual(await e.store.getDefinitions('default', 'dataTables'), {});
-  // It is not in the project's list, and n8n refuses a second one of that name.
-  const again = await apply(p.root, e, await plan(p.root, e));
-  assert.match(errorsOf(again).orders, /already exists in this project/);
-}));
-
 // ---- names and types -------------------------------------------------------------
 
 test('a definition n8n would refuse stops the plan, with every problem', () => run(async (p) => {
@@ -282,7 +258,7 @@ test('a project without data tables asks n8n nothing about them', () => run(asyn
   assert.ok(!e.fake.calls.some((c) => c.path.includes('data-tables')));
 }));
 
-for (const [status, why] of [[403, /the API key may not list them \(403\) — it needs the scopes dataTable:list, dataTable:create, dataTable:update and dataTableColumn:create/], [404, /this n8n has no data tables in its API \(404\) — n8n has them from 2\.7 on/]] as const) {
+for (const [status, why] of [[403, /the API key may not list them \(403\) — it needs the scopes dataTable:list, dataTable:create, dataTable:update and dataTableColumn:create/], [404, /this n8n does not offer data tables through its API \(404\)/]] as const) {
   test(`an n8n that answers ${status}: tables are left out with a message, and the rest deploys`, () => run(async (p) => {
     const e = environment('3.3');
     p.table('orders', table('Orders', 'sku'));
@@ -488,7 +464,7 @@ test('an n8n that stops listing tables loses neither the files nor the recorded 
   await w.cli('pull', '-y');
   const [files, ids] = [w.files(), await recorded(w, 'default')];
   w.n8n.default.fail({ method: 'GET', path: /data-tables/ }, { status: 404, body: { message: 'not found' } });
-  assert.match(await w.cli('pull', '-y'), /data tables were not pulled: this n8n has no data tables in its API \(404\)[\s\S]*nothing changed/);
+  assert.match(await w.cli('pull', '-y'), /data tables were not pulled: this n8n does not offer data tables through its API \(404\)[\s\S]*nothing changed/);
   assert.deepEqual([w.files(), await recorded(w, 'default')], [files, ids]);
 });
 

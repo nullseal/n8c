@@ -85,22 +85,6 @@ export interface Prepared {
   notices: string[];  // worth telling; never block
 }
 
-// n8n before 2.16 stores no workflow description, and nothing in its answers tells that
-// from a description someone removed. So a push that had to leave one out records which
-// one, per environment under this kind, and the plan does not list that same
-// description as a change again.
-export const REFUSED_DESCRIPTIONS = 'refusedDescriptions';
-// Never the same for two workflows: a store keeps each recorded value once.
-export function descriptionMark(localId: string, description: unknown): string {
-  return checksum([localId, stripManagedMarker(description)]);
-}
-
-// The same for settings.timeSavedMode, which n8n before 2.33 refuses.
-export const REFUSED_SETTINGS = 'refusedSettings';
-export function settingMark(localId: string, value: unknown): string {
-  return checksum([localId, 'settings.timeSavedMode', value]);
-}
-
 // Workflows that n8n lists as published and whose start apply could not confirm:
 // "failed" when n8n reported that triggers did not start, "unclear" when it did not say
 // how it went. Plan lists such a workflow until an apply confirms it, and sending it
@@ -132,7 +116,7 @@ export async function prepareWorkflow(ctx: EntityContext, localId: string, body:
   const r = resolveRefs(writableOnly(b), lookups);
   const t = resolveTables(r.body, lookups.tables);
   const out = t.body;
-  // 2.14 and 2.22 refuse nodeGroups, even empty; n8n returns [] when there are none.
+  // n8n returns [] when there are none: not worth sending.
   if (Array.isArray(out.nodeGroups) && !out.nodeGroups.length) delete out.nodeGroups;
   // n8n reads callerIds as a comma-separated string: no entry is the empty string.
   if (isRecord(out.settings) && Object.hasOwn(out.settings, 'callerIds')) {
@@ -140,16 +124,6 @@ export async function prepareWorkflow(ctx: EntityContext, localId: string, body:
     if (ids === null || (typeof ids === 'string' && ids.trim() === '')) out.settings.callerIds = '';
   }
   if (isRecord(out.settings)) for (const k of removedFromFiles(opts.previous, out, opts.server).unset) out.settings[k] = UNSET_SETTINGS[k];
-  if (opts.plan && opts.server !== undefined && hasDescription(out) && !hasDescription(opts.server)) {
-    if ((await ctx.getDefinitions(REFUSED_DESCRIPTIONS))[localId] === descriptionMark(localId, out.description)) delete out.description;
-  }
-  // A refused setting cannot be changed on this n8n, whatever it stores: no change.
-  if (opts.plan && opts.server !== undefined && has(out.settings, 'timeSavedMode')) {
-    if ((await ctx.getDefinitions(REFUSED_SETTINGS))[localId] === settingMark(localId, out.settings.timeSavedMode)) {
-      const theirs = (opts.server as any).settings?.timeSavedMode;
-      if (theirs === undefined) delete out.settings.timeSavedMode; else out.settings.timeSavedMode = theirs;
-    }
-  }
   const label = `workflow "${localId}"`;
   const tags = tagsOf(b);
   const lines = refLines(label, ctx.env, r, lookups);
@@ -221,7 +195,7 @@ export const workflow: EntityDescriptor = {
         settings: w.settings ?? {},
         meta: { ...(w.meta ?? {}), [META_KEY]: localId },
       };
-      // n8n reports "no description" as null, and 2.16+ reject a null one on a push
+      // n8n reports "no description" as null, and rejects a null one on a push
       // (400 "Expected string, received null"): keep only real text.
       if (typeof w.description === 'string' && w.description !== '') body.description = w.description;
       const tags = serverTags(w);

@@ -3,6 +3,7 @@ import type { InstallContext } from "../core/context.ts";
 import { failure } from "../core/exec.ts";
 import { inBothFiles, OPERATOR_SECRETS_PATH, readOperatorSecrets } from "../core/secrets.ts";
 import type { Component } from "../core/state.ts";
+import { n8nTooOld, OLDEST_N8N } from "../core/version.ts";
 import { runSteps, type Step, StepError } from "../core/step.ts";
 import { backupDirectoryCheck, backupTimerInstallSteps } from "../modules/backup.ts";
 import {
@@ -248,6 +249,20 @@ export async function preflight(ctx: InstallContext): Promise<string[]> {
   return problems;
 }
 
+/** An n8n older than the oldest one n8c ctl supports: in the config, or installed in that version. */
+export async function versionProblems(ctx: InstallContext): Promise<string[]> {
+  const wanted = ctx.cfg.n8n.version;
+  if (!n8nTooOld(wanted)) return [];
+  const supports = `n8c ctl supports n8n ${OLDEST_N8N} and later`;
+  if (await installedN8nVersion(ctx.runner) === wanted) {
+    return [
+      `n8n ${wanted} is installed, and ${supports}; move it on with \`n8c ctl upgrade <version>\`, ` +
+      `to ${OLDEST_N8N} or a later version`,
+    ];
+  }
+  return [`n8n.version in ${ctx.configPath} is ${wanted}, and ${supports}; set it to ${OLDEST_N8N} or a later version`];
+}
+
 /**
  * Preflight, then the install steps, then the status report. Returns the exit
  * code: 0 done (or the dry run planned), 1 preflight, a step or status failed.
@@ -258,7 +273,7 @@ export async function runInstall(
   opts: { dryRun: boolean; steps?: Step[] },
 ): Promise<number> {
   const { log } = ctx;
-  const problems = await preflight(ctx);
+  const problems = [...await preflight(ctx), ...await versionProblems(ctx)];
   if (problems.length > 0) {
     for (const p of problems) log.error(`preflight: ${p}`);
     log.error("install stopped before changing anything");

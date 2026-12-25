@@ -315,7 +315,7 @@ test('planDiff: an empty nodeGroups n8n returns is not a change; nodeGroups the 
   assert.equal(planDiff(named('W'), named('W', { nodeGroups: [{ id: 'g', nodeIds: ['n1'] }] })).status, 'identical', 'not sent, so n8n keeps them');
   const r = planDiff(named('W', { nodeGroups: [{ id: 'g', nodeIds: ['n1'] }] }), named('W', { nodeGroups: [] }));
   assert.deepEqual(r.fields, ['nodeGroups']);
-  assert.equal(planDiff(named('W', { nodeGroups: [{ id: 'g' }] }), named('W')).status, 'changed', 'a 2.x answer has no nodeGroups');
+  assert.equal(planDiff(named('W', { nodeGroups: [{ id: 'g' }] }), named('W')).status, 'changed', 'also where an answer has no nodeGroups');
 });
 
 test('planDiff: a setting sent at a value n8n does not store reads back as no setting', () => {

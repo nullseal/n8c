@@ -17,7 +17,7 @@ export interface Refused { refused: string; status: number; }
 // `any`: any other error too, for a project that has no tables to lose sight of.
 export function tablesRefused(e: any, any = false): Refused {
   if (e?.status === 403) return { refused: `the API key may not list them (403) — ${SCOPES}`, status: 403 };
-  if (e?.status === 404 || e?.status === 405) return { refused: `this n8n has no data tables in its API (${e.status}) — n8n has them from 2.7 on`, status: e.status };
+  if (e?.status === 404 || e?.status === 405) return { refused: `this n8n does not offer data tables through its API (${e.status})`, status: e.status };
   if (any) return { refused: String(e?.message ?? e), status: 0 };
   throw e;
 }
@@ -127,14 +127,11 @@ export async function sendTable(run: ApplyRun, row: Resource, doc: Doc, tree: Tr
     const diff = tableDiff(def, tableDef(table));
     if (diff.problems.length) throw new Error(diff.problems.join('; '));
     if (diff.rename) await run.call(row, () => run.n8n.renameDataTable(table.id, def.name));
-    for (const c of diff.add) await run.call(row, () => run.n8n.addDataTableColumn(table.id, c)).catch((e) => { throw noColumns(e, c); });
+    for (const c of diff.add) await run.call(row, () => run.n8n.addDataTableColumn(table.id, c));
   } catch (e: any) {
     throw e?.status === 403 ? explained(e, `n8n refuses the API key (403) — ${SCOPES}`) : e;
   }
 }
-const noColumns = (e: any, c: { name: string; type: string }): unknown =>
-  ((e?.status === 404 && !/data table/i.test(e.message.split('-> 404')[1])) || e?.status === 405
-    ? explained(e, `this n8n cannot add a column to a data table through its API (n8n can from 2.19 on) — add the column "${c.name}" (${c.type}) in n8n, then run \`n8c plan\` again`) : e);
 
 // Before a release is written: the live documents become the definitions of the files that
 // n8n holds. A table whose folder is gone leaves them, and stays on n8n.

@@ -36,6 +36,8 @@ export type { ApplyOptions } from './apply-run.ts';
 // all kinds to one coherent point (see cli restore). Kinds with no live docs are
 // skipped (nothing to snapshot).
 export async function applyFromState(store: Store, root: string, ctx: EntityContext, state: State, opts: ApplyOptions = {}): Promise<State> {
+  // First of all: from here on a refused request ends one row, not the apply.
+  await ctx.n8n?.checkVersion?.();
   const kinds = activeKinds(ctx);
   const rows = pendingRows(state).filter((r) => kinds.includes(r.kind));
   // Credentials and workflows can only be deployed to n8n. Without a client (e.g.
@@ -139,7 +141,7 @@ async function carryOut(run: ApplyRun, { of, docs, items, listed, waiting, tree 
   const waits = (r: Resource) => waiting.has(`${r.kind} ${r.localId}`);
   for (const r of prompts.filter((r) => !waits(r))) await run.attempt(r, async () => (r.action === 'delete' ? run.removed(r) : run.done(r, docOf(r))));
   for (const r of of('workflows', 'create', 'update')) if (!items.has(r.localId)) await run.attempt(r, async () => { docOf(r); });
-  await createShells(run, items, listed);
+  await createShells(run, items);
   for (const r of prompts.filter(waits)) {
     await run.attempt(r, async () => {
       const failed = run.failedOf(waiting.get(`${r.kind} ${r.localId}`)!.filter((w) => run.mapping.workflows[w] === undefined).map((w) => ['workflows', w]));
@@ -169,12 +171,11 @@ const idOf = (mapped: any): string | undefined => (mapped === undefined || mappe
 
 // Creates or updates one credential. A create whose credential has an ID here already
 // was carried out by a run that stopped, or is to replace one that n8n lost: an update
-// tells which, and completes the first.
+// tells which.
 async function sendCredential(run: ApplyRun, r: Resource, doc: Doc): Promise<void> {
   const { name, type } = doc.body as { name: string; type: string };
   const isNew = r.action === 'create';
   const id = idOf(run.mapping.credentials[r.localId]);
-  let place = isNew;
   let lost = id === undefined;
   if (id !== undefined) {
     try {
@@ -187,9 +188,8 @@ async function sendCredential(run: ApplyRun, r: Resource, doc: Doc): Promise<voi
   }
   if (lost) {
     if (!isNew) throw new Error('no n8n ID is recorded for it in this environment — run `n8c plan` again');
-    place = await run.create(r, { name, type }, (keep) => pushCredential(run.ctx, doc, undefined, keep, { gone: id !== undefined }));
+    await run.create(r, { name, type }, (keep) => pushCredential(run.ctx, doc, undefined, keep, { gone: id !== undefined }));
   }
-  if (place && run.n8n.createsElsewhere) await run.call(r, () => run.n8n.placeCredential(idOf(run.mapping.credentials[r.localId])!));
 }
 
 // Every kind under one new version. Its ID is saved first, so a run that stops in

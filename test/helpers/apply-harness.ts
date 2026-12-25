@@ -6,7 +6,7 @@ import { computePlan, planMisfit, type State } from '../../src/engine/state.ts';
 import { applyFromState, type ApplyOptions } from '../../src/engine/apply-state.ts';
 import { verifyBeforeApply } from '../../src/engine/verify.ts';
 import { MemoryStore } from '../../src/store/memory.ts';
-import { createN8nClient, type N8nVersion } from '../../src/n8n/index.ts';
+import { N8nClient } from '../../src/n8n/index.ts';
 import { createVars } from '../../src/vars.ts';
 import { fakeN8n, type FakeFailure, type FakeN8n, type FakeN8nVersion } from './fake-n8n.ts';
 
@@ -47,9 +47,6 @@ export function project() {
 
 // ---- an environment --------------------------------------------------------------
 
-// The client a project's n8nVersion gives for each n8n.
-export const CLIENT: Record<FakeN8nVersion, N8nVersion> = { '2.14': '2', '2.22': '2', '2.49': '2', '3.3': '3', '3.8': '3' };
-
 // server: what answers the client, the fake or the fake with projects. home: the project
 // of each item; one that is not in here belongs to the API key's own project.
 export interface Env {
@@ -57,31 +54,27 @@ export interface Env {
   projectId?: string; home: Map<string, string>;
 }
 
-export function environment(version: FakeN8nVersion = '3.3', opts: { name?: string; client?: N8nVersion; idPrefix?: string; projectId?: string; tagsDisabled?: boolean } = {}): Env {
+export function environment(version: FakeN8nVersion = '3.3', opts: { name?: string; idPrefix?: string; projectId?: string; tagsDisabled?: boolean } = {}): Env {
   const name = opts.name ?? 'default';
   const fake = fakeN8n({ base: `https://${name}.example.com`, version, idPrefix: opts.idPrefix ?? 'Def', tagsDisabled: opts.tagsDisabled });
   const store = new MemoryStore();
   const e: Env = { name, fake, server: fake.fetch, fetch: fake.fetch, store, saved: undefined, ctx: undefined, projectId: opts.projectId, home: new Map() };
   if (opts.projectId) e.server = projects(e);
-  connect(e, e.server, opts.client ?? CLIENT[version]);
+  connect(e, e.server);
   return e;
 }
 
-// What the fake does not model: a project's own list of workflows, and moving an item
-// into a project.
+// What the fake does not model: a project's own list of workflows, and making a workflow
+// or a credential in a project.
 function projects(e: Env): typeof fetch {
   const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
   return (async (url: any, init: any) => {
     const at = new URL(String(url));
-    const move = /\/(workflows|credentials)\/([^/]+)\/transfer$/.exec(at.pathname);
-    if (move) {
-      e.fake.calls.push({ method: init.method, path: at.pathname, body: JSON.parse(init.body) });
-      const [, kind, id] = move;
-      const to = JSON.parse(init.body).destinationProjectId;
-      if (!e.fake[kind as 'workflows'].has(id)) return json(404, { message: 'Not Found' });
-      if (e.home.get(id) === to) return json(400, { message: "You can't transfer it into a project that's already owning it." });
-      e.home.set(id, to);
-      return new Response(null, { status: 204 });
+    const { projectId, ...body } = init?.method === 'POST' && init.body ? JSON.parse(init.body) : {} as any;
+    if (projectId && /\/(workflows|credentials)$/.test(at.pathname)) {
+      const res = await e.fake.fetch(url, { ...init, body: JSON.stringify(body) });
+      if (res.ok) e.home.set((await res.clone().json()).id, projectId);
+      return res;
     }
     const only = at.searchParams.get('projectId');
     if (!only) return e.fake.fetch(url, init);
@@ -92,12 +85,11 @@ function projects(e: Env): typeof fetch {
 }
 
 // A new process: a client of its own, as each run of the CLI makes one.
-export function connect(e: Env, fetchImpl: typeof fetch, client?: N8nVersion): void {
-  const version = client ?? e.ctx.client;
+export function connect(e: Env, fetchImpl: typeof fetch): void {
   e.fetch = fetchImpl;
   e.ctx = {
-    env: e.name, encrypted: false, isDefaultEnv: e.name === 'default', client: version,
-    n8n: createN8nClient(version, e.fake.base, 'test-key', fetchImpl, e.projectId),
+    env: e.name, encrypted: false, isDefaultEnv: e.name === 'default',
+    n8n: new N8nClient(e.fake.base, 'test-key', fetchImpl, e.projectId),
     n8nHost: new URL(e.fake.base).host, databaseId: `db-${e.name}`,
     files: { env: e.name, vars: createVars({}, 'the env file') },
     getDefinitions: (k: string) => e.store.getDefinitions(e.name, k),
@@ -106,7 +98,7 @@ export function connect(e: Env, fetchImpl: typeof fetch, client?: N8nVersion): v
 
 // The same n8n and database again, so that one prepared start serves many runs.
 export function copy(e: Env, version: FakeN8nVersion): Env {
-  const c = environment(version, { name: e.name, client: e.ctx.client, projectId: e.projectId });
+  const c = environment(version, { name: e.name, projectId: e.projectId });
   for (const [id, home] of e.home) c.home.set(id, home);
   for (const kind of ['workflows', 'credentials', 'tags', 'dataTables'] as const) for (const [id, row] of structuredClone(e.fake[kind] as Map<string, any>)) (c.fake[kind] as Map<string, any>).set(id, row);
   Object.assign(c.store, structuredClone({ ...e.store }));
@@ -139,11 +131,10 @@ export async function deploy(root: string, e: Env, opts: { destroy?: boolean } =
   return done;
 }
 
-// A call with names for IDs, and one word for what each n8n calls publishing:
+// A call with names for IDs:
 // "POST workflows Main", "PUT Main", "POST Main/publish".
 function named(e: Env, c: { method: string; path: string; body?: any }): string {
-  const [, kind, id, action] = c.path.replace('/api/v1', '').split('/');
-  const word = action === 'activate' ? 'publish' : action === 'deactivate' ? 'unpublish' : action;
+  const [, kind, id, word] = c.path.replace('/api/v1', '').split('/');
   const name = id ? (e.fake.workflows.get(id) ?? e.fake.credentials.get(id) ?? e.fake.dataTables.get(id))?.name ?? id : `${kind} ${c.body?.name}`;
   return `${c.method} ${name}${word ? `/${word}` : ''}${word === 'columns' ? ` ${c.body.name}` : ''}`;
 }
@@ -220,7 +211,6 @@ export async function stopped(root: string, e: Env, state: State, stop: Stop): P
   let die = () => {};
   const dead = new Promise<void>((r) => { die = r; });
   const never = new Promise<never>(() => {});
-  const client = e.ctx.client;
   const hit = () => { const now = seen++ === stop.n; reached ||= now; return now; };
   if (stop.what === 'call') {
     connect(e, (async (url: any, init: any) => {
@@ -229,7 +219,7 @@ export async function stopped(root: string, e: Env, state: State, stop: Stop): P
       if (stop.how.startsWith('lost')) throw new TypeError('fetch failed');
       die();
       return never;
-    }) as typeof fetch, client);
+    }) as typeof fetch);
   }
   e.saved = JSON.stringify(state);
   const run = applyFromState(e.store, root, e.ctx, JSON.parse(e.saved), {
@@ -244,6 +234,6 @@ export async function stopped(root: string, e: Env, state: State, stop: Stop): P
   });
   // A call lost before the first write ends the run with an error, as it should.
   await Promise.race([run.catch((err) => { if (!reached) throw err; }), dead]);
-  connect(e, e.server, client);
+  connect(e, e.server);
   return { reached, seen };
 }

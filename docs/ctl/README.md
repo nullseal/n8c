@@ -24,6 +24,10 @@ The guides, in the order of work:
 
 ## What it does, and what it does not
 
+- **It supports n8n 2.49.0 and later.** `install` refuses an older `n8n.version`, `upgrade` an older
+  target, and `adopt` and `export` an older n8n that runs on the host. A host that n8c installed with
+  an older n8n keeps its `status`, `backup`, `restore` and `rollback`; `sudo n8c ctl upgrade <version>`
+  moves it to a supported version.
 - `install` sets up a fresh host: swap, Node.js from NodeSource (the major the pinned n8n needs),
   Postgres from apt, n8n from npm at the exact version of the config, qdrant from its release with a
   checked sha256 (only with the `qdrant` block), nginx with the n8n server block (only with the

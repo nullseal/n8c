@@ -105,6 +105,7 @@ export async function verifyBeforeApply(
   ctx: EntityContext,
   state: { serverFacts?: ServerFacts; serverListed?: boolean; resources: { kind: string; localId: string; name: string; action: string }[] },
 ): Promise<VerifyOutcome> {
+  await ctx?.n8n?.checkVersion?.(); // its refusal is no failed check: it ends the command
   let fresh: ServerFacts;
   let defsByKind: Record<string, Record<string, any>>;
   try {

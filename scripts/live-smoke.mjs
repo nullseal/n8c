@@ -6,14 +6,14 @@
 //
 //   npm run build
 //   node scripts/live-smoke.mjs <n8n version> <host port> <n8nVersion 2|3>
-//   e.g. node scripts/live-smoke.mjs 3.3.0 5681 3
+//   e.g. node scripts/live-smoke.mjs 3.8.2 5681 3
+// for n8n 2.49 and later, and 3.x. The last argument goes into n8c.config.json; both values
+// mean the same.
 //
 // Needs the docker CLI pointed at a running engine (DOCKER_HOST or a docker
 // context); the first run of a version pulls its n8nio/n8n image (about 2 GB).
-// Checks for features an n8n version lacks are adjusted by version: no workflow
-// description before 2.16, no archive endpoint before 2.15, no settings.timeSavedMode
-// before 2.33, no endpoint for the columns of a data table before 2.19. The check of a trigger that cannot start goes by what this n8n does:
-// it reports the start (3.7+), refuses the publish at once, or does neither. Exits 1
+// The check of a trigger that cannot start goes by what this n8n does: it reports the
+// start (3.7+), refuses the publish at once, or does neither. Exits 1
 // when any check fails. The full log (every n8c command and its output) goes to a
 // temp folder.
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
@@ -25,17 +25,9 @@ import { randomBytes, randomUUID } from 'node:crypto';
 
 const [TAG, PORT, API] = process.argv.slice(2);
 if (!/^\d+\.\d+\.\d+$/.test(TAG ?? '') || !/^\d+$/.test(PORT ?? '') || !['2', '3'].includes(API)) {
-  console.error('usage: node scripts/live-smoke.mjs <n8n version, e.g. 3.3.0> <host port> <n8nVersion 2|3>');
+  console.error('usage: node scripts/live-smoke.mjs <n8n version, e.g. 3.8.2> <host port> <n8nVersion 2|3>');
   process.exit(2);
 }
-const [MAJ, MIN] = TAG.split('.').map(Number);
-const atLeast = (maj, min) => MAJ > maj || (MAJ === maj && MIN >= min);
-// Whether n8n stores a workflow's description at all. 2.17 to about 2.41 refuse one when
-// creating and take it when updating, which is how n8c sends it.
-const HAS_DESCRIPTION = atLeast(2, 16);
-const HAS_ARCHIVE = atLeast(2, 15);     // POST /workflows/{id}/archive arrived in 2.15
-const HAS_TABLE_COLUMNS = atLeast(2, 19); // POST /data-tables/{id}/columns
-const HAS_TIME_SAVED_MODE = atLeast(2, 33); // settings.timeSavedMode: older n8n refuses the key
 const CLI = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 if (!existsSync(CLI)) { console.error(`${CLI} not found: run \`npm run build\` first`); process.exit(2); }
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -251,8 +243,7 @@ await step('plan + apply creates both on n8n and publishes the workflow', async 
   const js = byName['Shape']?.parameters?.jsCode ?? '';
   check('Shape jsCode is the src unit, inlined (helper v1, no import left)', /smoke: 'v1'/.test(js) && !/\bimport\b/.test(js), js);
   check('connections Every Hour → Call API → Shape → Done', wf1.connections?.['Every Hour']?.main?.[0]?.[0]?.node === 'Call API' && wf1.connections?.['Call API']?.main?.[0]?.[0]?.node === 'Shape' && wf1.connections?.['Shape']?.main?.[0]?.[0]?.node === 'Done', JSON.stringify(wf1.connections));
-  if (HAS_DESCRIPTION) check('description carries the [n8c-managed] marker', /\[n8c-managed\]/.test(wf1.description ?? ''), `description=${JSON.stringify(wf1.description)}`);
-  else check('n8n before 2.16: the content was sent again without description, with no warning (only the marker was dropped)', a.calls.filter((c) => c === `PUT /api/v1/workflows/${wf1.id}`).length === 2 && wf1.description == null && !/saved without its description/.test(a.out), JSON.stringify({ description: wf1.description, writes: a.calls.filter((c) => !c.startsWith('GET')) }));
+  check('description carries the [n8c-managed] marker', /\[n8c-managed\]/.test(wf1.description ?? ''), `description=${JSON.stringify(wf1.description)}`);
   check('the workflow was created once, before its content was sent', a.calls.filter((c) => c === 'POST /api/v1/workflows').length === 1, a.calls.join(' | '));
   const listed = (await workflows()).find((w) => w.id === wf1.id);
   info(`GET /workflows (the list n8c plans and pulls from) returns description: ${listed && 'description' in listed ? JSON.stringify(listed.description) : 'NO such key'}; GET /workflows/{id} returns ${JSON.stringify(wf1.description)}`);
@@ -295,7 +286,7 @@ await step('rename + settings.timezone reach n8n', async () => {
   check('plan afterwards is clean', p2.changes.length === 0, p2.changes.join('; '));
 });
 
-await step('settings.timeSavedMode reaches n8n, or is left out where n8n refuses it; plan then settles', async () => {
+await step('settings.timeSavedMode reaches n8n; plan then settles', async () => {
   const env = { SMOKE_API_TOKEN: SECRET1 };
   editJson(join(wfDir, 'metadata.json'), (m) => ({ ...m, settings: { ...m.settings, timeSavedMode: 'dynamic' } }));
   const p = await plan(P1, [], env);
@@ -303,18 +294,15 @@ await step('settings.timeSavedMode reaches n8n, or is left out where n8n refuses
   const a = await n8c(P1, ['apply', '-m', 'smoke-3b-time-saved-mode'], env);
   check('apply exits 0', a.code === 0, a.out);
   const w = await getWf(wf1.id);
-  const warned = /workflow "Smoke Main Renamed" was saved without settings\.timeSavedMode/.test(a.out);
-  if (HAS_TIME_SAVED_MODE) check('n8n stores timeSavedMode "dynamic", and n8c has nothing to warn about', w.settings?.timeSavedMode === 'dynamic' && !warned, `${JSON.stringify(w.settings)} ${a.out}`);
-  else check('n8n before 2.33: the workflow was saved without it, with a warning that names the workflow', w.settings?.timeSavedMode === undefined && warned, `${JSON.stringify(w.settings)} ${a.out}`);
+  check('n8n stores timeSavedMode "dynamic", and n8c has nothing to warn about', w.settings?.timeSavedMode === 'dynamic' && !/⚠/.test(a.stderr.replace(/^.*could not confirm that these workflows run.*$/gm, '')), `${JSON.stringify(w.settings)} ${a.out}`);
   check('the other settings are untouched, and the workflow is still published at its current version', w.settings?.timezone === 'Europe/Berlin' && published(w) && isCurrent(w), JSON.stringify(w.settings));
   const p2 = await plan(P1, [], env);
   check('plan afterwards is clean', p2.changes.length === 0, p2.changes.join('; '));
 
   // Taken out of the files again. n8n keeps a setting that an update leaves out, so n8c
-  // sends "fixed", n8n's default, where n8n has the setting.
+  // sends "fixed", n8n's default.
   editJson(join(wfDir, 'metadata.json'), (m) => { const { timeSavedMode: _, ...settings } = m.settings; return { ...m, settings }; });
   const p3 = await plan(P1, [], env);
-  if (!HAS_TIME_SAVED_MODE) { check('n8n before 2.33 has nothing to clear: plan is clean', p3.changes.length === 0, p3.changes.join('; ')); return; }
   check('plan: taking it out of the files is an update of settings.timeSavedMode', p3.changes.length === 1 && /\(settings\.timeSavedMode\)/.test(p3.changes[0]), p3.changes.join('; ') || p3.r.out);
   const a3 = await n8c(P1, ['apply', '-m', 'smoke-3c-time-saved-mode-cleared'], env);
   const w3 = await getWf(wf1.id);
@@ -324,7 +312,7 @@ await step('settings.timeSavedMode reaches n8n, or is left out where n8n refuses
 });
 
 await step('active:false unpublishes; active:true publishes again', async () => {
-  const [off, on] = API === '3' ? ['/unpublish', '/publish'] : ['/deactivate', '/activate'];
+  const [off, on] = ['/unpublish', '/publish'];
   editJson(join(wfDir, 'metadata.json'), (m) => ({ ...m, active: false }));
   let p = await plan(P1, [], { SMOKE_API_TOKEN: SECRET1 });
   check('plan: update with setActive=false only', p.changes.length === 1 && / setActive=false$/.test(p.changes[0]) && !/nodes\[|\(/.test(p.changes[0]), p.changes.join('; '));
@@ -356,8 +344,8 @@ await step('rotating the secret PATCHes the same credential in place', async () 
 });
 
 await step('a credential edited in the n8n UI is detected and restored from the file', async () => {
-  // n8n 2.22 refuses a body without allowedDomains (its schema's allOf if/then/else), as the
-  // UI form would never send one; send it only where the schema has the field (2.14 does not).
+  // n8n refuses a body without allowedDomains where its schema has the field, as the UI form
+  // would never send one.
   const schema = await api('GET', '/credentials/schema/httpHeaderAuth');
   const uiEdit = { name: 'X-Edited-In-UI', value: 'edited', ...(schema?.properties?.allowedDomains ? { allowedDomains: '*' } : {}) };
   await api('PATCH', `/credentials/${cred1.id}`, { type: 'httpHeaderAuth', data: uiEdit });
@@ -441,7 +429,7 @@ await step('list + restore --apply rolls n8n back to an earlier release', async 
   const l = await n8c(P1, ['list', '--pipe']);
   const gens = [...l.out.matchAll(/^([* ]) ([0-9a-f]{8}): (smoke-[\w-]+)/gm)].map((m) => ({ active: m[1] === '*', hash: m[2], msg: m[3] }));
   const heads = l.out.split('\n').filter((x) => /^[* ] [0-9a-f]{8}/.test(x));
-  const tagged = ['smoke-5-drift', 'smoke-4-rotate', ...(HAS_TIME_SAVED_MODE ? ['smoke-3c-time-saved-mode-cleared'] : []), 'smoke-3b-time-saved-mode', 'smoke-3-rename', 'smoke-2-unit', 'smoke-1-create'];
+  const tagged = ['smoke-5-drift', 'smoke-4-rotate', 'smoke-3c-time-saved-mode-cleared', 'smoke-3b-time-saved-mode', 'smoke-3-rename', 'smoke-2-unit', 'smoke-1-create'];
   check(`list shows the ${tagged.length} tagged releases newest first, and only the newest release is active`, l.code === 0 && gens.map((g) => g.msg).join() === tagged.join() && heads[0]?.startsWith('* ') && heads.filter((x) => x.startsWith('* ')).length === 1, l.out);
   info(`releases so far: ${heads.length} (${heads.map((x) => x.trim()).join(' | ')})`);
   const g2 = gens.find((g) => g.msg === 'smoke-2-unit');
@@ -482,15 +470,6 @@ await step('flat layout: a description set in metadata.json reaches n8n, and pla
   const a = await n8c(P1, ['apply', '-m', 'smoke-7-description'], env);
   const w = await getWf(wf1.id);
   const p2 = await plan(P1, [], env);
-  if (!HAS_DESCRIPTION) {
-    check('n8n before 2.16: apply exits 0, saved without the description, and n8c says so', a.code === 0 && w.description == null && /workflow "Smoke Main" was saved without its description: this n8n refuses workflow descriptions/.test(a.out), a.out);
-    check('…plan does not list that description again, as the warning says', p2.changes.length === 0, p2.changes.join('; '));
-    editJson(meta, (m) => ({ ...m, description: 'Edited' }));
-    const p3 = await plan(P1, [], env);
-    check('…and lists an edited one', p3.changes.length === 1 && /\(description\)/.test(p3.changes[0]), p3.changes.join('; ') || 'no change');
-    editJson(meta, (m) => ({ ...m, description: '' }));
-    return;
-  }
   check('apply exits 0; n8n has exactly the description', a.code === 0 && w.description === 'Live smoke test', a.code ? a.out : JSON.stringify(w.description));
   check('plan right after that apply is clean', p2.changes.length === 0, p2.changes.join('; '));
   editJson(meta, (m) => ({ ...m, description: '' }));
@@ -504,7 +483,6 @@ await step('flat layout: a description set in metadata.json reaches n8n, and pla
 });
 
 await step('nodes/ layout: a description deploys with the marker, and removing it leaves only the marker', async () => {
-  if (!HAS_DESCRIPTION) { info('skipped: n8n before 2.16 has no workflow descriptions'); return; }
   const env = { SMOKE_API_TOKEN: SECRET2 };
   const W3 = idOf(await n8c(P1, ['create', 'workflow', '--name', 'Smoke Described', '--description', 'Exploded description']));
   await n8c(P1, ['create', 'node', '--workflow', W3, '--name', 'Start', '--type', 'n8n-nodes-base.manualTrigger']);
@@ -545,8 +523,7 @@ await step('n8nProjectId = the personal project: creates land there, one copy ea
   const a = await n8c(P1, ['apply', '-m', 'smoke-6-project', '--debug'], env);
   check('apply exits 0', a.code === 0, a.out);
   info(`writes: ${a.calls.filter((c) => !c.startsWith('GET')).join(' | ')}`);
-  if (API === '3') check('3.x: projectId sent in both create bodies, no transfer call', (a.stderr.match(/"projectId": "/g) ?? []).length === 2 && !a.calls.some((c) => c.endsWith('/transfer')), a.calls.join(' | '));
-  else check('2.x: each create is followed by PUT …/transfer', a.calls.filter((c) => c.endsWith('/transfer')).length === 2, a.calls.join(' | '));
+  check('projectId sent in both create bodies', (a.stderr.match(/"projectId": "/g) ?? []).length === 2, a.calls.join(' | '));
   const creds = (await credentials()).filter((c) => c.name === 'Smoke Project Key');
   const wfs = (await workflows()).filter((w) => w.name === 'Smoke Project');
   check('exactly one copy of each on n8n', creds.length === 1 && wfs.length === 1, `credentials ${creds.length}, workflows ${wfs.length}`);
@@ -579,13 +556,6 @@ await step('plan --destroy archives a file-less workflow and deletes the credent
   check('apply exits 0', a.code === 0, a.out);
   const w = await getWf(project.wfId).catch((e) => ({ error: e.status }));
   check('credential deleted on n8n', !(await credentials()).some((c) => c.id === project.credId));
-  if (!HAS_ARCHIVE) {
-    // n8n 2.0–2.14 have no archive endpoint (405): n8c must notice and delete for good, saying so.
-    check('2.0–2.14: archive answers 405, n8c deletes the workflow permanently and warns', a.calls.includes(`POST /api/v1/workflows/${project.wfId}/archive`) && a.calls.includes(`DELETE /api/v1/workflows/${project.wfId}`) && w.error === 404 && /permanently deleted because this n8n has no archive endpoint/.test(a.out), JSON.stringify({ error: w.error, calls: a.calls.filter((c) => !c.startsWith('GET')) }));
-    const p3 = await plan(P1, [], env);
-    check('plan afterwards is clean, no orphans', p3.changes.length === 0 && !(p3.st?.orphans ?? []).length, `${p3.changes.join('; ')} orphans=${JSON.stringify(p3.st?.orphans)}`);
-    return;
-  }
   check('workflow archived on n8n via POST …/archive', a.calls.includes(`POST /api/v1/workflows/${project.wfId}/archive`) && w.isArchived === true, JSON.stringify({ isArchived: w.isArchived, error: w.error, calls: a.calls.filter((c) => !c.startsWith('GET')) }));
   const p2 = await plan(P1, ['--destroy'], env);
   check('second plan --destroy: delete the archived workflow', p2.changes.length === 1 && /^delete workflows Smoke Project.* archived$/.test(p2.changes[0]), p2.changes.join('; '));
@@ -602,7 +572,7 @@ await step('a second, empty project pulls from n8n and plans clean', async () =>
   const NODE_KEYS = ['id', 'name', 'webhookId', 'disabled', 'notesInFlow', 'notes', 'type', 'typeVersion', 'executeOnce', 'alwaysOutputData', 'retryOnFail', 'maxTries', 'waitBetweenTries', 'continueOnFail', 'onError', 'position', 'parameters', 'credentials'];
   const nodes = cur.nodes.map((n) => Object.fromEntries(Object.entries(n).filter(([k]) => NODE_KEYS.includes(k))));
   const settings = Object.fromEntries(Object.entries(cur.settings ?? {}).filter(([k]) => ['executionOrder', 'timezone'].includes(k)));
-  if (HAS_DESCRIPTION) await api('PUT', `/workflows/${wf1.id}`, { name: cur.name, description: 'Described in the n8n UI', nodes, connections: cur.connections, settings });
+  await api('PUT', `/workflows/${wf1.id}`, { name: cur.name, description: 'Described in the n8n UI', nodes, connections: cur.connections, settings });
   info(`n8n description before the pull: ${JSON.stringify((await getWf(wf1.id)).description)}`);
   const P2 = join(RUN_DIR, 'clone'); mkdirSync(P2);
   await n8c(P2, ['init']);
@@ -616,7 +586,7 @@ await step('a second, empty project pulls from n8n and plans clean', async () =>
   const wfChanges = p.st ? p.st.resources.filter((r) => r.kind === 'workflows' && r.action !== 'noop').map(describe) : ['(no state written)'];
   check('plan right after pull: no workflow changes', p.r.code === 0 && wfChanges.length === 0, wfChanges.join('; ') || p.r.out);
   info(`plan right after pull, every row that is not a noop: ${p.changes.join('; ') || 'none'}`);
-  if (HAS_DESCRIPTION) check('pull kept the description written in the n8n UI, in metadata.json', grepTree(join(P2, 'n8c', 'workflows'), 'Described in the n8n UI').some((f) => f.endsWith('/metadata.json')), `files: ${grepTree(join(P2, 'n8c', 'workflows'), 'Described in the n8n UI').join(', ')}`);
+  check('pull kept the description written in the n8n UI, in metadata.json', grepTree(join(P2, 'n8c', 'workflows'), 'Described in the n8n UI').some((f) => f.endsWith('/metadata.json')), `files: ${grepTree(join(P2, 'n8c', 'workflows'), 'Described in the n8n UI').join(', ')}`);
   // Deploy an unrelated change from the pulled project: n8n's description must survive it.
   // The workflow that holds Call API's URL (Smoke Main), not merely the first folder: other
   // workflows exist by now, and folder names are random UUIDs.
@@ -627,7 +597,7 @@ await step('a second, empty project pulls from n8n and plans clean', async () =>
   const a = await n8c(P2, ['apply']);
   const w = await getWf(wf1.id);
   check('an unrelated change deployed from the pulled project reaches n8n', a.code === 0 && w.nodes.find((n) => n.name === 'Call API')?.parameters?.url === 'https://example.invalid/ping-from-clone', `${p2.changes.join('; ')} | ${a.code ? a.out : w.nodes.find((n) => n.name === 'Call API')?.parameters?.url}`);
-  if (HAS_DESCRIPTION) check('…and leaves the description written in the n8n UI in place', /^Described in the n8n UI/.test(w.description ?? ''), JSON.stringify(w.description));
+  check('…and leaves the description written in the n8n UI in place', /^Described in the n8n UI/.test(w.description ?? ''), JSON.stringify(w.description));
 });
 
 // A Telegram trigger with a made-up token: n8n cannot register its webhook with Telegram,
@@ -692,17 +662,16 @@ await step('a published workflow whose trigger cannot start: apply reports what 
     check('this n8n refused the publish itself: apply exits 1 with n8n\'s reason on the row, and the workflow is not published', a.code === 1 && row.test(a.out), a.out);
     await again();
   } else {
-    // n8n 2.40 to 3.6 with background publishing: it lists the workflow as published and
-    // reports nothing. n8c names the workflow where n8n states its version (2.49+).
+    // n8n up to 3.6 with background publishing: it lists the workflow as published and
+    // reports nothing. n8c names the workflow.
     const told = /n8c could not confirm that these workflows run: "Smoke Bot Updates"\. Check them in n8n\./.test(a.stderr);
     check('apply exits 0: this n8n lists the workflow as published and reports nothing more', a.code === 0, a.out);
-    if (atLeast(2, 49)) check('…and n8c says on stderr that it could not confirm the workflow; stdout still ends with "Apply complete"', told && a.stdout.trimEnd().endsWith('Apply complete: 2 applied, 0 failed.'), a.stderr.split('\n').filter((l) => !/^[→←{} ]/.test(l) || l.includes('⚠')).join('\n'));
-    else check('…and n8c says nothing: this n8n does not state its version', !told, a.out);
+    check('…and n8c says on stderr that it could not confirm the workflow; stdout still ends with "Apply complete"', told && a.stdout.trimEnd().endsWith('Apply complete: 2 applied, 0 failed.'), a.stderr.split('\n').filter((l) => !/^[→←{} ]/.test(l) || l.includes('⚠')).join('\n'));
   }
 
   // Off n8n again, through its API: the steps above and below count what n8n holds.
-  for (const path of ['unpublish', 'deactivate']) { try { await api('POST', `/workflows/${w.id}/${path}`); break; } catch {} }
-  // n8n 2.49+ does not finish unpublishing before it answers, and refuses the delete until
+  await api('POST', `/workflows/${w.id}/unpublish`).catch(() => {}); // refused when it was never published
+  // n8n does not finish unpublishing before it answers, and refuses the delete until
   // then. A trigger that never reached its service takes it some 20 seconds to give up on.
   for (let i = 0; ; i++) { try { await api('DELETE', `/workflows/${w.id}`); break; } catch (e) { if (e.status !== 409 || i >= 90) throw e; await sleep(1000); } }
   for (const c of (await credentials()).filter((x) => x.name === 'Smoke Bot')) await api('DELETE', `/credentials/${c.id}`);
@@ -777,7 +746,7 @@ await step('workflow tags: created, compared, changed alone, pulled, restored, a
     const n = await n8c(T, ['apply'], { N8N_API_KEY: narrow });
     check('a key without the tag scopes: the row fails with the scopes named, and the other workflow deploys', n.code === 1 && /Smoke Tagged — .*its tags were not set: n8n refuses the API key \(403\) — it needs the scopes tag:list, tag:create and workflowTags:update/.test(n.out) && /1 applied, 1 failed/.test(n.out), n.out);
   }
-  for (const name of ['Smoke Tagged', 'Smoke Untagged']) { const w = await byName(name); await api('POST', `/workflows/${w.id}/${API === '3' ? 'unpublish' : 'deactivate'}`); }
+  for (const name of ['Smoke Tagged', 'Smoke Untagged']) { const w = await byName(name); await api('POST', `/workflows/${w.id}/unpublish`); }
 });
 
 await step('data tables: created, extended, renamed, used by a workflow, pulled and restored; rows and columns are never lost', async () => {
@@ -807,25 +776,18 @@ await step('data tables: created, extended, renamed, used by a workflow, pulled 
   check('plan afterwards is clean', p2.changes.length === 0, p2.changes.join('; '));
 
   await api('POST', `/data-tables/${t1.id}/rows`, { data: [{ sku: 'one', qty: 1 }, { sku: 'two', qty: 2 }] });
-  if (!HAS_TABLE_COLUMNS) {
-    define(D, 'orders', 'Smoke Orders', ['sku', 'note', 'qty:number', 'due:date', 'open:boolean']);
-    await plan(D);
-    const no = await n8c(D, ['apply']);
-    check('n8n before 2.19: a new column fails the row, which says to add it in n8n', no.code === 1 && /this n8n cannot add a column to a data table through its API \(n8n can from 2\.19 on\) — add the column "note" \(string\) in n8n/.test(no.out), no.out);
-  }
-  const note = HAS_TABLE_COLUMNS ? ['note'] : [];
-  define(D, 'orders', 'Smoke Sales', ['sku', ...note, 'qty:number', 'due:date', 'open:boolean']);
+  define(D, 'orders', 'Smoke Sales', ['sku', 'note', 'qty:number', 'due:date', 'open:boolean']);
   const p3 = await plan(D);
-  check(`plan: the new name${HAS_TABLE_COLUMNS ? ' and the new column' : ''}`, p3.changes.join() === `update dataTables Smoke Sales (name${HAS_TABLE_COLUMNS ? ',column note' : ''})`, p3.changes.join('; ') || p3.r.out);
+  check('plan: the new name and the new column', p3.changes.join() === 'update dataTables Smoke Sales (name,column note)', p3.changes.join('; ') || p3.r.out);
   const a3 = await n8c(D, ['apply', '-m', 'tables-2', '--debug']);
   const t3 = await tableOf('Smoke Sales');
-  check(`apply renames the same table${HAS_TABLE_COLUMNS ? ' and adds the column in its place' : ''}`, a3.code === 0 && t3?.id === t1.id && shape(t3) === ['sku:string', ...note.map((n) => `${n}:string`), 'qty:number', 'due:date', 'open:boolean'].join(), `${shape(t3)} ${a3.out}`);
+  check('apply renames the same table and adds the column in its place', a3.code === 0 && t3?.id === t1.id && shape(t3) === ['sku:string', 'note:string', 'qty:number', 'due:date', 'open:boolean'].join(), `${shape(t3)} ${a3.out}`);
   check('the rows are as they were', await rows(t1.id) === 'one,1 two,2', await rows(t1.id));
 
-  define(D, 'orders', 'Smoke Sales', ['sku', ...note, 'due:date', 'open:boolean']);
+  define(D, 'orders', 'Smoke Sales', ['sku', 'note', 'due:date', 'open:boolean']);
   const p4 = await plan(D);
   check('a column taken out of the files stays: no change, and plan says so', p4.changes.length === 0 && /column "qty" is on n8n and not in the files\. n8c leaves it there/.test(p4.r.out), p4.r.out);
-  define(D, 'orders', 'Smoke Sales', ['sku', ...note, 'qty', 'due:date', 'open:boolean']);
+  define(D, 'orders', 'Smoke Sales', ['sku', 'note', 'qty', 'due:date', 'open:boolean']);
   const p5 = await n8c(D, ['plan']);
   check('another type for a column stops the plan', p5.code !== 0 && /column "qty" is number on n8n and string in the files/.test(p5.out), p5.out);
   rmSync(join(D, 'n8c', 'data-tables', 'orders'), { recursive: true });
@@ -860,7 +822,7 @@ await step('data tables: created, extended, renamed, used by a workflow, pulled 
     check('a key without the data table scopes: plan goes on, and names them', n.code === 0 && /the data tables in the files are not deployed: the API key may not list them \(403\) — it needs the scopes dataTable:list/.test(n.out), n.out);
   }
   const reader = await byName('Smoke Reader');
-  await api('POST', `/workflows/${reader.id}/${API === '3' ? 'unpublish' : 'deactivate'}`);
+  await api('POST', `/workflows/${reader.id}/unpublish`);
 });
 
 await step('a wrong API key fails loudly', async () => {

@@ -24,11 +24,11 @@ export const NOUN: Record<string, string> = { workflows: 'workflow', credentials
 export type MappedKind = TouchedKind | 'dataTables';
 
 // n8n may have carried the call out: the connection was lost, it timed out, or a 5xx
-// came back. A failed move of a new item says itself what became of it (see v2.ts).
+// came back.
 export const noClearAnswer = (e: any): boolean =>
-  !!e?.unclear || (e?.removed === undefined && (e?.status === undefined || e.status === 408 || e.status >= 500));
+  !!e?.unclear || e?.status === undefined || e.status === 408 || e.status >= 500;
 
-// n8n 2.49 and 3.x publish and unpublish in the background, so what depends on it may
+// n8n publishes and unpublishes in the background, so what depends on it may
 // be refused for a moment.
 const PAUSES = [250, 500, 1000, 2000];
 // How long n8n gets to start the triggers of a published workflow: a trigger that
@@ -146,7 +146,7 @@ export class ApplyRun {
     return send();
   }
 
-  // n8n 2.40+ answers a publish, and an update of a published workflow, before it has
+  // n8n answers a publish, and an update of a published workflow, before it has
   // started the triggers, and lists the workflow as published even when they do not
   // start. Waits for n8n's report (3.7+) on the version just sent; throws unless that
   // version runs with all its triggers. `sent`: the workflow as n8n answered it.
@@ -188,9 +188,8 @@ export class ApplyRun {
 
   // Creates one workflow or credential, once. `send` hands the new item to `keep` as
   // soon as n8n returns it. When an answer was lost, now or in a run that stopped, what
-  // n8n made is looked up instead of made again. True: found that way, so it may not be
-  // in its project yet.
-  async create(row: Resource, item: { name: string; type?: string }, send: (keep: (made: any) => Promise<void>) => Promise<unknown>): Promise<boolean> {
+  // n8n made is looked up instead of made again.
+  async create(row: Resource, item: { name: string; type?: string }, send: (keep: (made: any) => Promise<void>) => Promise<unknown>): Promise<void> {
     const kind = row.kind as TouchedKind;
     const label = `${NOUN[kind]} "${item.name}"`;
     let kept = false;
@@ -202,7 +201,7 @@ export class ApplyRun {
       kept = true;
     };
     const earlier = row.startedAt ? await this.lookUp(kind, label, item) : undefined;
-    if (earlier) { await keep(earlier); return true; }
+    if (earlier) { await keep(earlier); return; }
     try {
       await this.call(row, async () => {
         const made: any = await send(keep);
@@ -210,10 +209,7 @@ export class ApplyRun {
         if (!made?.id) throw Object.assign(new Error('n8n answered the create without an ID'), { unclear: true });
         await keep(made);
       });
-      return false;
     } catch (e: any) {
-      // Deleted again, because it could not be moved into the project.
-      if (e?.removed) await this.saveId(kind, row.localId, undefined);
       if (!e?.unclear) throw e;
       let found: any;
       try { found = await this.lookUp(kind, label, item); }
@@ -225,13 +221,12 @@ export class ApplyRun {
       }
       if (!found) throw new Error(`${errorText(e)} — n8n gave no clear answer when ${label} was created, and lists no new one now. Look for it on n8n, then run \`n8c apply\` again: it uses the one n8n has by then, or creates it`);
       await keep(found);
-      return true;
     }
   }
   // The one item of that name that n8n got since the plan was made and that belongs to
   // nothing yet; undefined when there is none. More than one cannot be told apart.
   private async lookUp(kind: TouchedKind, label: string, item: { name: string; type?: string }): Promise<any> {
-    const all = kind === 'credentials' ? await this.n8n.listCredentials() : await this.n8n.listWorkflows(this.n8n.createsElsewhere ? { everywhere: true } : {});
+    const all = kind === 'credentials' ? await this.n8n.listCredentials() : await this.n8n.listWorkflows();
     const known = new Set([...(this.state.known?.[kind] ?? []), ...Object.values(this.mapping[kind]).map((v) => String(v?.id ?? v))]);
     const found = all.filter((x) => x.name === item.name && !known.has(String(x.id))
       && (kind === 'credentials' ? x.type === item.type : !isPublished(x) && !x.isArchived));

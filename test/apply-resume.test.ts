@@ -2,18 +2,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { State } from '../src/engine/state.ts';
 import { verifyBeforeApply } from '../src/engine/verify.ts';
-import type { N8nVersion } from '../src/n8n/index.ts';
 import type { FakeN8nVersion } from './helpers/fake-n8n.ts';
 import { apply, call, changes, connect, copy, deploy, endState, environment, failOn, idOf, onError, plan, project, ref, savedState, set, start, stopped, wf, type Env, type Stop } from './helpers/apply-harness.ts';
 
 // An apply that is stopped anywhere and run again ends as one that was never stopped:
 // the same on n8n and in the store, with nothing made twice.
 
-const CLIENTS: [FakeN8nVersion, N8nVersion][] = [['2.14', '2'], ['2.22', '2'], ['2.49', '2'], ['2.49', '3'], ['3.3', '3'], ['3.8', '3']];
+const VERSIONS: FakeN8nVersion[] = ['2.49', '3.3', '3.8'];
 const cred = (name: string, value: string) => ({ name, type: 'httpHeaderAuth', data: { name: 'X-Api-Key', value } });
 const using = (id: string, extra: any = {}) => set(`Use ${id}`, {}, { credentials: { httpHeaderAuth: { id, name: id } }, ...extra });
 
-// Said once per run by the descriptions of old n8n versions; thousands of runs here.
+// Whatever a run says on stderr; there are thousands of runs here.
 async function muted(fn: () => Promise<void>): Promise<void> {
   const error = console.error;
   console.error = () => {};
@@ -100,21 +99,21 @@ async function everyStop(p: ReturnType<typeof project>, e: Env, version: FakeN8n
   }
 }
 
-for (const [version, client] of CLIENTS) {
-  test(`n8n ${version} (client ${client}): an empty instance, stopped after every single call, ends as if never stopped`, () => muted(async () => {
+for (const version of VERSIONS) {
+  test(`n8n ${version}: an empty instance, stopped after every single call, ends as if never stopped`, () => muted(async () => {
     const p = project();
     try {
       emptyInstance(p);
-      const e = environment(version, { client });
+      const e = environment(version);
       await everyStop(p, e, version, await plan(p.root, e));
     } finally { p.done(); }
   }));
 
-  test(`n8n ${version} (client ${client}): a mixed instance, stopped after every single call, ends as if never stopped`, () => muted(async () => {
+  test(`n8n ${version}: a mixed instance, stopped after every single call, ends as if never stopped`, () => muted(async () => {
     const p = project();
     try {
       before(p);
-      const e = environment(version, { client });
+      const e = environment(version);
       await deploy(p.root, e);
       after(p);
       await everyStop(p, e, version, await plan(p.root, e, { destroy: true }));
@@ -122,17 +121,15 @@ for (const [version, client] of CLIENTS) {
   }));
 }
 
-// n8n 2.x makes a new workflow or credential outside the project and then moves it, so
-// what a stopped create made is not in the project's own list.
-for (const version of ['2.14', '2.22'] as const) {
-  test(`n8n ${version}, in a project: stopped after every single call, also between making an item and moving it`, () => muted(async () => {
+for (const version of ['2.49', '3.8'] as const) {
+  test(`n8n ${version}, in a project: stopped after every single call`, () => muted(async () => {
     const p = project();
     try {
       p.credential('api', cred('Api', 'token-one'));
       p.workflow('a', wf('A', [start, using('api'), call('b')]));
       p.workflow('b', wf('B', [start, call('a')]));
       p.workflow('c', wf('C', [start], { active: false }));
-      const e = environment(version, { client: '2', projectId: 'PROJ' });
+      const e = environment(version, { projectId: 'PROJ' });
       // Another project has workflows of the same names: those are never taken.
       for (const id of ['THEIRS-1', 'THEIRS-2']) {
         e.fake.workflows.set(id, { id, name: id === 'THEIRS-1' ? 'A' : 'B', active: false, activeVersionId: null, versionId: 'v', nodes: [], connections: {}, settings: {}, updatedAt: 'T' });
@@ -144,7 +141,7 @@ for (const version of ['2.14', '2.22'] as const) {
 }
 
 // A repeatable sequence of stops, each in the run that goes on from the one before.
-for (const version of ['2.14', '3.3'] as const) {
+for (const version of ['2.49', '3.3'] as const) {
   test(`n8n ${version}: stopped again and again, the last run ends as if never stopped`, () => muted(async () => {
     const p = project();
     try {

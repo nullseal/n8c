@@ -34,6 +34,7 @@ import {
 import { type PostgresFacts, postgresFacts, sqlIdent } from "../modules/postgres.ts";
 import { installedNode, parseProperties, SWAP_FILE, swapListed } from "../modules/system.ts";
 import { type EnvConfig, n8nEnv, templateSetting, webhookUrlName } from "../templates/n8n.ts";
+import { n8nTooOld, OLDEST_N8N } from "../core/version.ts";
 import { isRoot, spaceProblems } from "./backup.ts";
 import {
   ALL,
@@ -936,6 +937,12 @@ export function runningProblems(old: Old, problems: string[]): string | null {
         `${reader === "adopt" ? `; ${SCOPE}` : ""}. When it is one from npm, ${execStart}`,
     );
   }
+  if (runs !== null && n8nTooOld(runs)) {
+    problems.push(
+      `n8n ${runs} runs here, and n8c ctl supports n8n ${OLDEST_N8N} and later; upgrade this n8n to ` +
+        `${OLDEST_N8N} or a later version, the way it was installed, and run ${reader} again`,
+    );
+  }
   if (facts.listenAddress === null) {
     problems.push(
       `${reader} could not see the address on which n8n (pid ${old.pid}) listens on port ${facts.port}; ` +
@@ -983,7 +990,8 @@ function settingsProblems(
   }
 
   const runs = runningProblems(old, problems);
-  if (runs !== null && runs !== cfg.n8n.version) {
+  // An n8n that is too old has its own line, and its version is none for the config.
+  if (runs !== null && runs !== cfg.n8n.version && !n8nTooOld(runs)) {
     problems.push(
       `n8n ${runs} runs here, and n8n.version in the config is ${cfg.n8n.version}; adopt never changes ` +
         `the version: set n8n.version to ${runs}, and move on later with \`n8c ctl upgrade\``,

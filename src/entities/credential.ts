@@ -2,7 +2,7 @@ import type { EntityDescriptor, EntityContext } from './types.ts';
 import { encryptSecret, decryptSecret, isEncrypted } from '../crypto.ts';
 import { credIndex, resolveCredLocalId } from '../engine/cred-map.ts';
 import { dim } from '../style.ts';
-import { rawMessage } from '../n8n/base.ts';
+import { rawMessage } from '../n8n/client.ts';
 import { maskSecrets } from '../mask.ts';
 
 // The credential `apply.ts` references its secret as `process.env.<VAR>`, which
@@ -125,8 +125,8 @@ export interface CredentialMapping { id: string; name: string; updatedAt?: strin
 
 // Push one credential and return its mapping. With an `id` it is updated in place;
 // without, created, and `onMapping` gets the new mapping before anything else can
-// fail. An error keeps what it says about the call (see v2.ts): `status`, `unclear`
-// and `removed`. `gone`: it had an ID that n8n no longer has.
+// fail. An error keeps what it says about the call (see n8n/client.ts): `status` and
+// `unclear`. `gone`: it had an ID that n8n no longer has.
 export async function pushCredential(
   ctx: EntityContext, d: { name: string; body: unknown }, id: string | undefined,
   onMapping?: (m: CredentialMapping) => Promise<void>, opts: { gone?: boolean } = {},
@@ -176,7 +176,7 @@ export async function pushCredential(
     // already explained (create path) — don't prefix it twice
     if (msg.startsWith('credential "')) throw e;
     const err: any = new Error(explainCredentialError(d.name, plain.type, plain.data !== undefined, rawMessage(e)), { cause: e });
-    for (const k of ['status', 'unclear', 'removed']) if (e?.[k] !== undefined) err[k] = e[k];
+    for (const k of ['status', 'unclear']) if (e?.[k] !== undefined) err[k] = e[k];
     throw err;
   }
 }

@@ -69,7 +69,7 @@ success — so a failed deploy never leaves the database claiming it worked. And
   built-in `node:sqlite`. Switch to **MongoDB** for a shared/team store or the runtime prompt-content
   feature (a replica set is recommended there so `apply` can snapshot atomically). See
   [Storage backends](#storage-backends).
-- **n8n** with the **Public API** enabled on **n8n 2.x or 3.x** (Public API v1) and an API key. Some features need a later 2.x release; see [n8n versions](#n8n-versions).
+- **n8n 2.49 or later, or 3.x**, with the **Public API** (v1) enabled and an API key. See [n8n versions](#n8n-versions).
 
 ## Install
 
@@ -207,13 +207,11 @@ Code-node units under `src/<unit>` are inlined into their target nodes *before* 
 `apply` needs an n8n connection (`N8N_BASE` + `N8N_API_KEY`) whenever the plan changes a workflow or credential: without one it stops before writing anything, rather than recording a release that was never deployed. `apply` saves its progress after every step (each new n8n ID as soon as n8n returns it, and the state file after every row). If an `apply` fails or is stopped partway, re-run it on the same saved plan: rows it already applied are skipped, a create whose answer was lost is looked up on n8n instead of sent again (nothing is created twice), and only the failed or unreached rows run again. See [Resuming an apply](#resuming-an-apply).
 
 - **Workflow `active` state is managed** — pulled, diffed, and reached via n8n's
-  `activate` / `deactivate` endpoints with `"n8nVersion": "2"`, or `publish` / `unpublish` with `"3"`
-  (see [n8n versions](#n8n-versions)).
+  `publish` / `unpublish` endpoints (see [n8n versions](#n8n-versions)).
 - **Credentials reconcile in place** via `PATCH`, using the server's `updatedAt` as a change token —
   no duplicates; missing-on-server is recreated.
 - **`plan --destroy`** plans deletes for everything that has no file, not just workflows. Read the plan before you apply it (see [Limits in 0.8.0](#limits-in-080)). `apply`
-  **archives** a live workflow (soft, recoverable; on n8n 2.0 to 2.14, which have no archive endpoint, it is
-  deleted permanently instead) but hard-deletes one that's already archived (see
+  **archives** a live workflow (soft, recoverable) but hard-deletes one that's already archived (see
   [Archived workflows](#archived-workflows)), **permanently deletes credentials** from n8n, and
   removes prompts / prompt-contents from the DB's live docs (their history stays).
 
@@ -295,7 +293,7 @@ A workflow's tags are a list of names in its `metadata.json`, in both layouts:
 - `replace` and `forbid` of the [overlay](#the-overlay-what-differs-in-one-environment) also reach
   tag names. Only `metadata.json` declares tags: a `tags` that `apply.ts` returns is ignored.
 
-Tags work with every n8n 2.x and 3.x, without a paid license. The API key needs the scopes `tag:list`,
+Tags work without a paid license. The API key needs the scopes `tag:list`,
 `tag:create` and `workflowTags:update`. When n8n refuses the tags (403, or 404 where its API has none),
 the workflows whose tags change are still deployed, and their rows fail with a message that says so; every
 other workflow is not affected. On an n8n with tags turned off (`N8N_WORKFLOW_TAGS_DISABLED`), `plan` and
@@ -355,11 +353,8 @@ What `apply` does with a difference between the files and n8n:
 - `replace` of the overlay reaches a table's name and not its columns; `exclude` and `forbid` work as for
   every other kind.
 
-Data tables need **n8n 2.7 or later**. (`pull`, and `apply` without `--force` or `--no-verify`, need 2.8 as before: see
-[n8n versions](#n8n-versions).) Adding a column needs 2.19 (before that the row fails, and says to add it
-in n8n), and creating a table in `n8nProjectId` needs 2.18. The API key needs the scopes `dataTable:list`,
-`dataTable:create`, `dataTable:update` and `dataTableColumn:create`. On an older n8n, or with a key that may not
-list tables, a project without data tables is not affected; one that has them gets a warning in `plan`, its
+The API key needs the scopes `dataTable:list`, `dataTable:create`, `dataTable:update` and
+`dataTableColumn:create`. With a key that may not list tables, or an n8n that does not offer them, a project without data tables is not affected; one that has them gets a warning in `plan`, its
 tables are left out, and the rest deploys. A workflow that names a table with no ID here then stops the plan.
 Before it changes a table, `apply` reads it again and does only what is still missing, so data tables are
 not part of the [stale-plan check](#stale-plan-protection). An update of a table that is gone by then fails.
@@ -370,7 +365,7 @@ not part of the [stale-plan check](#stale-plan-protection). An update of a table
 archived workflow still has a local file whose content differs, `plan` skips it and
 prints a line naming it; unarchive it in n8n to let the change apply. An archived
 workflow whose local file you deleted is still removable: `plan --destroy` plans a
-hard delete for it (a live workflow is archived instead, which is recoverable; on n8n 2.0 to 2.14 it is deleted permanently).
+hard delete for it (a live workflow is archived instead, which is recoverable).
 
 Removing a file-less workflow therefore takes two rounds, by design: the first
 `--destroy` archives it, and because n8n keeps listing archived workflows, `plan`
@@ -545,57 +540,35 @@ Use `--debug` to see the exact payload (with secrets redacted) if a credential i
 By default n8c uses the API key's default (personal) project. If your workflows live in a **team
 project**, set `n8nProjectId` in `n8c.config.json` — n8c then scopes `pull` / `plan` to that project
 and creates new workflows and credentials in it. Both `n8nProjectId` and `n8nVersion` can be set per
-environment under `environments` (see [Configuration](#configuration)). With `"n8nVersion": "3"` the create call names the
-project; with `"2"` n8c creates the item, then moves it to the project (`PUT …/transfer`), on every n8n 2.x.
-For that move the API key needs the `workflow:move` / `credential:move` scopes. If the move fails (a missing
-scope, say), n8c deletes the new item again and the row fails with an error naming the scope, so re-running
-`apply` on the saved plan does not leave a second copy; if that delete fails too, the error names the item to
-remove by hand. A move into the project that already owns the item (the key's own personal project) counts as done.
+environment under `environments` (see [Configuration](#configuration)).
 
 ## n8n versions
 
-`n8nVersion` in `n8c.config.json` picks which n8n API n8c speaks: `"2"` or `"3"` (the number `2` / `3` also
-works). It defaults to `"3"` when absent, and `n8c init` writes it explicitly. Any other value, `"1"`
-included, makes these commands stop with `unsupported n8nVersion "<v>" — n8c supports n8n 2 and 3`:
+n8c supports **n8n 2.49 and later, and 3.x**. n8c 0.10.0 is the last version for older n8n.
+
+Before its first request to n8n, a command reads the version that n8n states in its API definition
+(`/api/v1/openapi.yml`, which n8n serves without a key), once for each n8n. On an n8n before 2.49 the command
+stops there, before anything is sent or changed:
+
+```text
+n8n at n8n.example.com is older than 2.49 (it states no version in its API definition, which n8n does from 2.49.0 on): n8c supports n8n 2.49 and later. Upgrade n8n, or use n8c 0.10.0, the last version for older n8n.
+```
+
+When the version cannot be read (n8n is still starting, or a proxy does not let the definition through), n8c
+goes on without a word, and the request itself works or fails. `apply` then cannot say either which workflows it
+could not confirm (see the table below).
+
+**The setting `n8nVersion`** in `n8c.config.json` takes `"2"` or `"3"` (the number `2` / `3` also works). Both
+mean the same: n8c talks to every supported n8n in one way, so a project on n8n 2.50 can write either, or leave the
+setting out. `n8c init` writes `"3"`. Any other value, `"1"` included, makes these commands stop with
+`unsupported n8nVersion "<v>" — write "2" or "3", which mean the same: n8c supports n8n 2.49 and later, and 3.x`:
 `plan`, `apply`, `pull`, `list`, `types`, `db export`, `db import`, `restore` and `drop`. `init` and
 `create` never check it, and neither does `mcp` at startup (each MCP tool call runs one of those
 commands, so the call does).
 
-| `n8nVersion` | Use with | Activate / deactivate | New workflow or credential when `n8nProjectId` is set |
-|---|---|---|---|
-| `"2"` | n8n 2.x (minimums per feature below) | `POST /workflows/{id}/activate`, `…/deactivate` | `POST`, then `PUT /{workflows,credentials}/{id}/transfer` to the project |
-| `"3"` (default) | n8n 3.x, and n8n 2.33+ | `POST /workflows/{id}/publish`, `…/unpublish` | `POST` with `projectId` in the body, no transfer |
-
-**n8n 1.x is no longer supported.** **Upgrading:** a repo pointed at an n8n 2.x server must set
-`"n8nVersion": "2"`. A config without `n8nVersion` is read as `"3"`, which uses endpoints that n8n 2.x
-before 2.33 does not have.
-
-`"2"` works with n8n 2.x. Workflows themselves (create, update, list, activate, transfer) work on every 2.x
-release, and so does `--destroy`: n8n 2.15 and later archive the workflow (recoverable in n8n), while 2.0 to 2.14
-have no archive endpoint, so `apply` permanently deletes it there and prints a warning. Some features need a later release, and
-workflow descriptions depend on the n8n version:
-
-- n8n before 2.16 refuses a workflow description on every create and every update.
-- n8n 2.16 takes it on both.
-- n8n 2.17 to about 2.41 refuse it when a workflow is created and take it when the workflow is
-  updated.
-- Later versions take it on both.
-
-n8c creates a new workflow as a shell without a description and sends the description with the
-content, so the version that refuses it only on create works. When n8n answers a description with
-`400 request/body must NOT have additional properties`, n8c sends the request again without it, and
-remembers the refusal separately for creating and for updating. Its own `[n8c-managed]` marker is dropped
-without a word; a description you wrote gets a warning naming the workflow. After a refused update, n8c
-remembers that exact description for that workflow and environment, and `plan` does not list it as a
-change until you edit it. After n8n is upgraded, that description is still not sent until it is edited or
-something else in the workflow changes. Other features that need a later release:
-
-- credential updates (`PATCH /credentials/{id}`): n8n 2.4.0 or later;
-- credential listing (`GET /credentials`, used by `pull`, `plan` and apply's drift check): n8n 2.8.0 or later.
-
-n8n 2.x and 3.x replaced "active" with **save vs publish**: saving a workflow stores a version, publishing
+n8n has replaced "active" with **save vs publish**: saving a workflow stores a version, publishing
 makes it the live one. n8c maps its `active` flag onto that: activating publishes, deactivating unpublishes
-(through the endpoints in the table), and n8c reads a workflow as active when n8n reports an active version
+(`POST /workflows/{id}/publish` and `…/unpublish`), and n8c reads a workflow as active when n8n reports an active version
 (`activeVersionId`), not the deprecated `active` field.
 
 **API key permissions.** Updating a published workflow makes n8n re-publish it. When n8n refuses that publish
@@ -603,7 +576,7 @@ with a 403 whose message names `workflow:activate` or `workflow:publish`, it **s
 draft**, and n8c says so: grant the API key that permission and re-run `n8c apply` on the **same saved plan** (a
 fresh `n8c plan` compares against n8n's saved draft and will show no change), or, to deploy without publishing,
 unpublish the workflow in n8n first **and** set `active: false` in its file (the PUT would otherwise re-publish
-it and hit the same 403 before any deactivate step), then run `n8c pull` to record the version n8n already saved
+it and hit the same 403 before any unpublish step), then run `n8c pull` to record the version n8n already saved
 (a fresh `plan` is a no-op there, so n8c's database would never learn of it). Any other 403 (for example a key
 without `workflow:update`, where n8n saved nothing) comes back as n8n's own error, unchanged.
 
@@ -612,12 +585,8 @@ its triggers. What `apply` learns about that depends on the n8n version:
 
 | n8n | What n8n does | What `apply` does |
 |---|---|---|
-| up to 2.39 | Starts the triggers before it answers, and refuses the call when one does not start. | The row fails with n8n's error. |
-| 2.40 to 3.6 | Answers first and starts the triggers afterwards (its default). It lists the workflow as published whatever happens, and its API does not report how the start went. | It cannot check. It ends with one line that names the workflows it published, or updated while they were published: `⚠ n8n 2.50.18 does not report through its API whether triggers started …`. Check those in n8n. |
+| up to 3.6 | Answers first and starts the triggers afterwards (its default). It lists the workflow as published whatever happens, and its API does not report how the start went. | It cannot check. It ends with one line that names the workflows it published, or updated while they were published: `⚠ n8n 2.50.18 does not report through its API whether triggers started …`. Check those in n8n. |
 | 3.7 and later | The same, and it reports the start through `GET /workflows/{id}/publication-status`. | It reads that report after every publish and every update of a published workflow, and waits for the result for up to 120 seconds. |
-
-The line on n8n 2.40 to 3.6 needs n8n to state its version, which it does from 2.49 on (in
-`/api/v1/openapi.yml`). On n8n 2.40 to 2.48 n8c cannot tell and says nothing.
 
 On n8n 3.7 and later:
 
@@ -639,22 +608,14 @@ On n8n 3.7 and later:
   with a line that says n8n refused to tell.
 
 An n8n server that runs with `N8N_USE_WORKFLOW_PUBLICATION_SERVICE=false` starts the triggers before it
-answers, as n8n up to 2.39 does, and refuses a publish that fails. n8c cannot see that setting, so on
-n8n 2.49 to 3.6 it prints its line all the same.
+answers, and refuses a publish that fails. n8c cannot see that setting, so on
+n8n up to 3.6 it prints its line all the same.
 
-**Workflow settings.** n8c sends the settings that n8n's API takes and leaves out the rest. Two of them
-depend on the n8n version:
+**Workflow settings.** n8c sends the settings that n8n's API takes and leaves out the rest. It does not send
+`redactCallerExecutions`: an n8n without a paid license stores it when a workflow is created and ignores it on
+every update, so a `plan` with it would never settle. Set it in n8n.
 
-- `timeSavedMode` is taken from n8n 2.33 on. Older versions refuse the key, so n8c sends the workflow
-  again without it and warns: `workflow "X" was saved without settings.timeSavedMode`. It remembers the
-  refused value for that workflow and environment, and `plan` does not list it as a change again.
-  `fixed`, n8n's default, means the same as no setting: it is no change against an n8n without the
-  setting, and it is dropped without a warning.
-- `redactCallerExecutions` (n8n 2.46 and later) is not sent. An n8n without a paid license stores it
-  when a workflow is created and ignores it on every update, so a `plan` with it would never settle.
-  Set it in n8n.
-
-**Rate limit.** n8n 2.47 and later can limit the API calls of a key (off by default). When n8n answers
+**Rate limit.** n8n can limit the API calls of a key (off by default). When n8n answers
 429, n8c prints `⚠ n8n's rate limit is reached: waiting 60 s`, waits as long as n8n asks (between
 1 second and 2 minutes each time) and sends the request again. Requests that run at the same time share
 one wait. After 5 waits for the same request n8c gives up, with n8n's error. n8n refuses such a request
@@ -754,7 +715,7 @@ missing field like `allowedDomains`. The API key is never logged.
   "sqlite": { "file": "n8c.sqlite" },
   "root": "n8c",
   "defaultEnv": "default",
-  "n8nVersion": "3",           // "3" (default when absent): n8n 3.x and 2.33+; "2": n8n 2.x (see below); no 1.x
+  "n8nVersion": "3",           // "2" or "3", which mean the same: n8n 2.49 and later, and 3.x
   "n8nProjectId": "",          // "" = the API key's default project
   "workflowRefs": "token",     // how pull writes a call to another workflow: "token" (written by init) or "id" (the default when absent)
   "environments": {            // optional: n8nVersion and n8nProjectId per environment
@@ -1082,7 +1043,7 @@ The order of work:
    final content. If the apply stops in between, the next run finishes that. On n8n 3.7 and
    later, each workflow that goes live is confirmed before the next one is sent
    (see [n8n versions](#n8n-versions)).
-5. Workflows are unpublished, then deleted (archived on n8n 2.15 and later). Credentials are
+5. Workflows are unpublished, then archived (one that is archived already is deleted). Credentials are
    deleted last.
 
 What a run does when something goes wrong:
@@ -1168,8 +1129,9 @@ its folder in the files.
 
 ### Moving an existing project
 
-1. Upgrade n8c. If the project talks to n8n 2.x, set `"n8nVersion": "2"` in
-   `n8c.config.json`: the default is now `"3"`.
+1. Check that n8n is 2.49 or later (see [n8n versions](#n8n-versions)). If an `apply` stopped partway, finish
+   it with the n8c that started it: with `"n8nVersion": "2"` and `n8nProjectId`, n8c 0.10.0 made new items outside
+   the project and moved them afterwards, and later versions do not finish that move. Then upgrade n8c.
 2. Run `n8c plan` in the default environment and read what it newly shows (see the
    changelog). Run `n8c pull` there once: it writes `n8c/workflow-ids.json`.
 3. Run `n8c refs convert --dry-run`, then `n8c refs convert`. The files now use tokens.
@@ -1194,8 +1156,7 @@ These are known, and wait for a later release.
   these commands wrote for such IDs.
 - **`--destroy` and excluded workflows:** an excluded workflow that is on n8n with no
   recorded ID in this environment is recognised by its name only. If it was renamed on n8n,
-  `plan --destroy` lists it for deletion (n8n 2.14 and earlier delete for good; later versions
-  archive). If an excluded workflow's file cannot be evaluated in this environment,
+  `plan --destroy` lists it for deletion (`apply` archives it). If an excluded workflow's file cannot be evaluated in this environment,
   `plan --destroy` deletes no workflow that has no file and no recorded ID, and says so.
 - **A missing variable stops the plan by itself,** before the other problems are listed.
 - **A tree file that reads a variable straight from the process** (`process.env.X`) can still
@@ -1220,12 +1181,6 @@ These are known, and wait for a later release.
 - **A file whose second evaluation fails** (`pull` and `restore` evaluate it twice, see
   [above](#pull-and-restore-outside-the-default-environment)) is kept and reported as reading
   `process.env`, even when it does not.
-- **Keys an older n8n refuses** (`nodeGroups` with content, the settings `redactionPolicy` and
-  `customTelemetryTags`) are still sent, so a tree pulled from n8n 2.49 that uses them fails
-  on 2.22.
-- **n8n 2.40 to 2.48 give `apply` no way to confirm a publish,** and no way to know that: they
-  start triggers after they have answered, report nothing, and do not state their version.
-  n8c says nothing there. Check a published workflow in n8n.
 - **A workflow that stops running outside an apply** (a trigger that fails when n8n restarts,
   for example) is not seen: n8n lists it as published, and `plan` compares content.
 - **The setting `redactCallerExecutions` is not sent** (see [n8n versions](#n8n-versions)).
@@ -1287,6 +1242,9 @@ has one. Its commands are `install`, `status`, `backup`, `restore`, `upgrade`, `
 `adopt` and `export`. It runs as root
 on that host. It is n8nctl 0.5.1, moved into n8c. `ctl` has its own options and exit codes (0, 1, 2),
 and `n8c mcp` does not expose it.
+
+It supports n8n 2.49.0 and later: `install` refuses an older `n8n.version`, `upgrade` an older target,
+and `adopt` and `export` an older n8n that runs on the host.
 
 It never takes over software it did not install, with one exception that you start yourself:
 `n8c ctl adopt` takes over an n8n that was installed by hand, and its Postgres on the same host
@@ -1389,14 +1347,12 @@ It needs the docker CLI pointed at a running engine (with Rancher Desktop, set
 
 ```bash
 npm run build
-node scripts/live-smoke.mjs 3.3.0 5681 3     # n8n version, a free local port, n8nVersion
-node scripts/live-smoke.mjs 2.48.6 5682 2
-node scripts/live-smoke.mjs 2.14.2 5683 2
+node scripts/live-smoke.mjs 3.8.2 5681 3     # n8n version, a free local port, n8nVersion
+node scripts/live-smoke.mjs 2.50.20 5682 2
+node scripts/live-smoke.mjs 2.49.0 5683 2
 ```
 
-It exits 1 when any check fails and prints where its full log is. Checks for features an n8n release
-lacks are adjusted by version: no workflow description before 2.16, no archive endpoint before 2.15, no
-`settings.timeSavedMode` before 2.33. The check of a trigger that cannot start uses a Telegram trigger
+It exits 1 when any check fails and prints where its full log is. The check of a trigger that cannot start uses a Telegram trigger
 with a made-up token and goes by what that n8n does: it reports the start, refuses the publish, or does
 neither. Run it against a new n8n release before relying on n8c there.
 

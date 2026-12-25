@@ -1,17 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { N8nClientBase, rawMessage } from '../src/n8n/base.ts';
-import { N8nClientV2 } from '../src/n8n/v2.ts';
-import { N8nClientV3 } from '../src/n8n/v3.ts';
+import { N8nClient, rawMessage } from '../src/n8n/client.ts';
+import { checkN8nVersion } from '../src/n8n/index.ts';
 import { registerSecret, maskSecrets } from '../src/mask.ts';
 import { setDebug } from '../src/debug.ts';
 import { inspect } from 'node:util';
+import { noDefinition } from './helpers/no-definition.ts';
 
-class TestClient extends N8nClientBase {
-  async createWorkflow(body: unknown): Promise<{ id: string }> { return this.req('POST', '/api/v1/workflows', body); }
-  async createCredential(body: unknown): Promise<{ id: string }> { return this.req('POST', '/api/v1/credentials', body); }
-  async activateWorkflow(id: string): Promise<any> { return this.req('POST', `/api/v1/workflows/${id}/activate`); }
-  async deactivateWorkflow(id: string): Promise<any> { return this.req('POST', `/api/v1/workflows/${id}/deactivate`); }
+// A client that sees no API definition, so the tests count and answer only its requests.
+class TestClient extends N8nClient {
+  constructor(baseUrl: string, apiKey: string, fetchImpl: any = fetch, projectId?: string) {
+    super(baseUrl, apiKey, noDefinition((url, init) => fetchImpl(url, init)), projectId, { wait: async () => {} });
+  }
 }
 
 type Call = [string, string, any];
@@ -61,8 +61,7 @@ test('pagination uses & when projectId query present; non-array data tolerated',
   assert.equal(calls[1][1], 'https://n8n.test/api/v1/workflows?projectId=P%2F1&cursor=C1');
 });
 
-// n8n's workflow list never includes `description` (live at 2.14.2, 2.48.6 and
-// 3.3.0); only GET /workflows/{id} does, as null when the workflow has none.
+// n8n's workflow list never includes `description` (live at 3.3.0); only GET /workflows/{id} does, as null when the workflow has none.
 test('listWorkflows({ descriptions: true }) fills in description from GET /workflows/{id}, only for rows without it', async () => {
   const { client, calls } = make((url) => {
     if (url.endsWith('/api/v1/workflows')) return { body: { data: [{ id: 'a' }, { id: 'b', description: 'listed' }, { id: 'c' }] } };
@@ -125,25 +124,22 @@ test('workflow verbs and paths', async () => {
   await client.activateWorkflow('1');
   await client.deactivateWorkflow('1');
   await client.archiveWorkflow('1');
-  await client.transferWorkflow('1', 'DEST');
   const b = 'https://n8n.test/api/v1/workflows';
   assert.deepEqual(calls, [
     ['POST', b, { name: 'w' }],
     ['PUT', `${b}/1`, { a: 1 }],
     ['DELETE', `${b}/1`, undefined],
-    ['POST', `${b}/1/activate`, undefined],
-    ['POST', `${b}/1/deactivate`, undefined],
+    ['POST', `${b}/1/publish`, undefined],
+    ['POST', `${b}/1/unpublish`, undefined],
     ['POST', `${b}/1/archive`, undefined],
-    ['PUT', `${b}/1/transfer`, { destinationProjectId: 'DEST' }],
   ]);
 });
 
 test('a 204 No Content reply resolves to undefined instead of failing to parse an empty body', async () => {
-  // n8n answers PUT /workflows/{id}/transfer with 204 and no body. A real fetch
-  // Response rejects .json() on that, so req() must not call it.
+  // A real fetch Response rejects .json() on that, so req() must not call it.
   const fetchImpl = async () => new Response(null, { status: 204 });
   const client = new TestClient('https://n8n.test', 'K', fetchImpl as any);
-  assert.equal(await client.transferWorkflow('1', 'DEST'), undefined);
+  assert.equal(await client.deleteWorkflow('1'), undefined);
 });
 
 test('credential verbs and paths', async () => {
@@ -161,14 +157,6 @@ test('credential verbs and paths', async () => {
     ['PATCH', `${b}/9`, { name: 'D' }],
     ['DELETE', `${b}/9`, undefined],
   ]);
-});
-
-test('transferCredential PUTs destinationProjectId and resolves on 204', async () => {
-  const fetchImpl = async () => new Response(null, { status: 204 });
-  const calls: any[] = [];
-  const client = new TestClient('https://n8n.test', 'K', (async (u: string, init: any) => { calls.push([init.method, u, JSON.parse(init.body)]); return fetchImpl(); }) as any);
-  assert.equal(await client.transferCredential('9', 'DEST'), undefined);
-  assert.deepEqual(calls, [['PUT', 'https://n8n.test/api/v1/credentials/9/transfer', { destinationProjectId: 'DEST' }]]);
 });
 
 // --- secrets in n8n's answers ------------------------------------------------------
@@ -191,26 +179,24 @@ function captureDebug(): { lines: string[]; stop: () => void } {
   return { lines, stop: () => { console.error = orig; setDebug(false); } };
 }
 
-for (const [label, Client] of [['v2', N8nClientV2], ['v3', N8nClientV3]] as const) {
-  test(`${label}: a credential create that n8n rejects with the secret in its answer shows it neither in the error nor in --debug`, async () => {
-    const secret = `base-create-${label}-s3cr3t"x`;
-    const client = new Client('https://n8n.example.com', 'KEY', echoing());
-    const dbg = captureDebug();
-    let message = '';
-    try {
-      await client.createCredential({ name: 'Qdrant', type: 'httpHeaderAuth', data: { name: 'Authorization', value: secret } })
-        .catch((e: any) => { message = e.message; e.status === 400 || assert.fail('status kept'); });
-    } finally { dbg.stop(); }
-    assert.match(message, /n8n POST \/api\/v1\/credentials -> 400/);
-    assert.match(message, /\*\*\*/, 'the echoed value is masked');
-    assert.ok(!message.includes('s3cr3t'), message);
-    assert.ok(dbg.lines.length > 0, 'debug printed something');
-    for (const l of dbg.lines) assert.ok(!l.includes('s3cr3t'), l);
-  });
-}
+test('a credential create that n8n rejects with the secret in its answer shows it neither in the error nor in --debug', async () => {
+  const secret = 'base-create-s3cr3t"x';
+  const client = new TestClient('https://n8n.example.com', 'KEY', echoing());
+  const dbg = captureDebug();
+  let message = '';
+  try {
+    await client.createCredential({ name: 'Qdrant', type: 'httpHeaderAuth', data: { name: 'Authorization', value: secret } })
+      .catch((e: any) => { message = e.message; e.status === 400 || assert.fail('status kept'); });
+  } finally { dbg.stop(); }
+  assert.match(message, /n8n POST \/api\/v1\/credentials -> 400/);
+  assert.match(message, /\*\*\*/, 'the echoed value is masked');
+  assert.ok(!message.includes('s3cr3t'), message);
+  assert.ok(dbg.lines.length > 0, 'debug printed something');
+  for (const l of dbg.lines) assert.ok(!l.includes('s3cr3t'), l);
+});
 
 test('a credential update registers its data the moment it is sent', async () => {
-  const client = new N8nClientV3('https://n8n.example.com', 'KEY', echoing());
+  const client = new TestClient('https://n8n.example.com', 'KEY', echoing());
   await assert.rejects(client.updateCredential('7', { data: { password: 'base-update-pass', nested: ['base-update-list'] } }), (e: any) => {
     assert.ok(!e.message.includes('base-update'), e.message);
     return true;
@@ -219,14 +205,14 @@ test('a credential update registers its data the moment it is sent', async () =>
 });
 
 test('a workflow body is not registered: its names and parameters stay readable in errors', async () => {
-  const client = new N8nClientV3('https://n8n.example.com', 'KEY', echoing());
+  const client = new TestClient('https://n8n.example.com', 'KEY', echoing());
   await assert.rejects(client.createWorkflow({ name: 'base-visible-workflow', nodes: [], connections: {}, settings: {} }), /base-visible-workflow/);
 });
 
 test('an error from fetch itself is masked in place, keeping its class', async () => {
   registerSecret('base-fetch-pass');
   const fetchImpl = async () => { throw new TypeError('Request cannot be constructed from a URL that includes credentials: https://u:base-fetch-pass@n8n.example.com/api/v1/workflows'); };
-  const client = new N8nClientV3('https://u:base-fetch-pass@n8n.example.com', 'KEY', fetchImpl as any);
+  const client = new TestClient('https://u:base-fetch-pass@n8n.example.com', 'KEY', fetchImpl as any);
   await assert.rejects(client.listWorkflows(), (e: any) => {
     assert.ok(e instanceof TypeError);
     assert.equal(e.message, 'Request cannot be constructed from a URL that includes credentials: https://u:***@n8n.example.com/api/v1/workflows');
@@ -238,14 +224,14 @@ test('an error from fetch itself is masked in place, keeping its class', async (
 test('something thrown that is not an Error becomes a masked Error', async () => {
   registerSecret('base-thrown-string');
   const fetchImpl = async () => { throw 'gave up on base-thrown-string'; }; // eslint-disable-line no-throw-literal
-  const client = new N8nClientV3('https://n8n.example.com', 'KEY', fetchImpl as any);
+  const client = new TestClient('https://n8n.example.com', 'KEY', fetchImpl as any);
   await assert.rejects(client.listWorkflows(), (e: any) => e instanceof Error && e.message === 'gave up on ***');
 });
 
 test('a success answer that is not JSON gets n8c\'s own message, which quotes none of it', async () => {
   registerSecret('bjs1x');
   const fetchImpl = async () => new Response('bjs1x', { status: 200 });
-  const client = new N8nClientV3('https://n8n.example.com', 'KEY', fetchImpl as any);
+  const client = new TestClient('https://n8n.example.com', 'KEY', fetchImpl as any);
   await assert.rejects(client.listWorkflows(), (e: any) => {
     assert.equal(e.message, 'n8n GET /api/v1/workflows answered 200 with something that isn\'t JSON');
     return true;
@@ -254,7 +240,7 @@ test('a success answer that is not JSON gets n8c\'s own message, which quotes no
 
 test('a body that fails to arrive is not reported as "not JSON"', async () => {
   const fetchImpl = async () => ({ ok: true, status: 200, json: async () => { throw new TypeError('terminated'); } });
-  const client = new N8nClientV3('https://n8n.example.com', 'KEY', fetchImpl as any);
+  const client = new TestClient('https://n8n.example.com', 'KEY', fetchImpl as any);
   await assert.rejects(client.listWorkflows(), (e: any) => e instanceof TypeError && e.message === 'terminated');
 });
 
@@ -262,7 +248,7 @@ test('a body that fails to arrive is not reported as "not JSON"', async () => {
 // comes out must still say what it was, so a caller can recognise a timeout.
 test('a fetch timeout arrives as an error named TimeoutError, not as an unrelated TypeError', async () => {
   const fetchImpl = async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); };
-  const client = new N8nClientV3('https://n8n.example.com', 'KEY', fetchImpl as any);
+  const client = new TestClient('https://n8n.example.com', 'KEY', fetchImpl as any);
   await assert.rejects(client.listWorkflows(), (e: any) => {
     assert.equal(e.name, 'TimeoutError');
     assert.equal(e.message, 'The operation was aborted due to timeout');
@@ -279,7 +265,7 @@ test('an error with a read-only message keeps its name and status, and its text 
     get message() { return 'gateway gave up on base-readonly-secret'; }
   }
   const fetchImpl = async () => { throw new ReadOnly(); };
-  const client = new N8nClientV3('https://n8n.example.com', 'KEY', fetchImpl as any);
+  const client = new TestClient('https://n8n.example.com', 'KEY', fetchImpl as any);
   const e = await client.listWorkflows().catch((err) => err);
   assert.equal(e.name, 'GatewayError');
   assert.equal(e.status, 504);
@@ -357,7 +343,7 @@ test('a cause that is a plain object or number is passed on without anything but
   }
 });
 
-// ---- publicationStatus and serverVersion
+// ---- publicationStatus
 
 test('publicationStatus: an n8n without the endpoint is asked once, and a missing workflow is an error of its own', async () => {
   for (const answer of [{ status: 404, text: '{"message":"Version not found"}' }, { status: 405, text: '{"message":"GET method not allowed"}' }]) {
@@ -375,35 +361,142 @@ test('publicationStatus: an n8n without the endpoint is asked once, and a missin
   assert.deepEqual(await client.publicationStatus('1'), { status: 'published' });
 });
 
-// A client whose n8n answers openapi.yml in these pieces; `read` counts those taken.
-function spec(pieces: string[], status = 200) {
-  const seen = { url: '', init: undefined as any, read: 0 };
-  const body = new ReadableStream({
-    pull(c) { if (seen.read < pieces.length) c.enqueue(new TextEncoder().encode(pieces[seen.read++])); else c.close(); },
-  }, { highWaterMark: 0 });
-  const client = new TestClient('https://n8n.test', 'KEY', (async (url: string, init: any) => { Object.assign(seen, { url, init }); return new Response(body, { status }); }) as any);
-  return { client, seen };
+// ---- what the client does with n8n's answers
+
+type Reply = { status?: number; body?: unknown; text?: string };
+const API = 'https://n8n.test';
+const B = `${API}/api/v1/workflows`;
+
+// A fake fetch that records [method, url, parsed body] and answers with a REAL Response.
+function answering(responder: (method: string, url: string, body?: any) => Reply = () => ({ body: { id: 'NEW' } }), projectId?: string) {
+  const calls: Call[] = [];
+  const client = new TestClient(API, 'KEY', async (url: string, init: any) => {
+    const body = init.body === undefined ? undefined : JSON.parse(init.body);
+    calls.push([init.method, url, body]);
+    const r = responder(init.method, url, body);
+    return new Response(r.text ?? JSON.stringify(r.body ?? {}), { status: r.status ?? 200 });
+  }, projectId);
+  return { calls, client };
 }
 
-test('serverVersion reads the version n8n states, and no more of the file than that takes', async () => {
-  const { client, seen } = spec(['openapi: 3.0.0\ninfo:\n  title: n8n\n  x-n8n-ver', 'sion: 2.5', '0.18\n  license:\n', 'paths:\n', 'more']);
-  assert.equal(await client.serverVersion(), '2.50.18');
-  assert.equal(seen.url, 'https://n8n.test/api/v1/openapi.yml');
-  assert.equal(seen.init.headers?.['X-N8N-API-KEY'], undefined, 'n8n serves it without a key');
-  assert.equal(seen.read, 3);
-  assert.equal(await spec(["info:\n  x-n8n-version: '3.3.0-rc.1'\r\n"]).client.serverVersion(), '3.3.0-rc.1');
-  assert.equal(await spec(['info:\n  x-n8n-version: 3.8.0']).client.serverVersion(), '3.8.0', 'the last line of the file');
+// A client whose req() throws `err`: lets a test prove updateWorkflow passes on
+// that SAME object (identity, not a look-alike copy).
+function throwing(err: unknown): N8nClient {
+  class Throwing extends N8nClient { protected async req(): Promise<any> { throw err; } }
+  return new Throwing('https://n8n.test', 'KEY');
+}
+// Shaped like the error req() throws for a failed PUT.
+const n8nError = (status: number, body: string) => Object.assign(new Error(`n8n PUT /api/v1/workflows/W1 -> ${status} ${body}`), { status });
+const rejection = (p: Promise<unknown>): Promise<any> => p.then(() => assert.fail('expected a rejection'), (e) => e);
+const GUIDANCE = /Grant it and re-run `n8c apply` on the SAME saved plan — a fresh `n8c plan` compares against n8n's saved draft and will show no change — or, to deploy without publishing, unpublish the workflow in n8n first AND set `active: false` in its file, then run `n8c pull` to record the version n8n already saved\./;
+
+test(`update 403 whose body names workflow:activate -> DRAFT error with recovery guidance`, async () => {
+  const body = '{"message":"API key lacks workflow:activate"}';
+  const { client } = answering(() => ({ status: 403, text: body }));
+  const e = await rejection(client.updateWorkflow('W1', {}));
+  assert.match(e.message, /^n8n saved the new version of workflow W1 as a DRAFT and refused to publish it because the API key lacks the workflow:activate \/ workflow:publish permission\. /);
+  assert.match(e.message, GUIDANCE);
+  assert.ok(e.message.endsWith(`(n8n PUT /api/v1/workflows/W1 -> 403 ${body})`), 'original error text appended');
+  assert.equal(e.status, 403);
+  assert.equal(e.cause.message, `n8n PUT /api/v1/workflows/W1 -> 403 ${body}`);
 });
 
-test('serverVersion is undefined when n8n does not state it, and when it cannot be read', async () => {
-  const none = spec(['openapi: 3.0.0\ninfo:\n  title: n8n\n', 'paths:\n  x-n8n-version: 1.0.0\n', 'more']);
-  assert.equal(await none.client.serverVersion(), undefined);
-  assert.equal(none.seen.read, 2, 'nothing after paths: is read');
-  assert.equal(await spec(['<html><body>Sign in</body></html>']).client.serverVersion(), undefined);
-  assert.equal(await spec([]).client.serverVersion(), undefined);
-  assert.equal(await spec(['info:\n  x-n8n-version: 3.8.0\n'], 503).client.serverVersion(), undefined);
-  const drops = new TestClient('https://n8n.test', 'KEY', (async () => { throw new TypeError('fetch failed'); }) as any);
-  assert.equal(await drops.serverVersion(), undefined);
-  const empty = new TestClient('https://n8n.test', 'KEY', (async () => new Response(null)) as any);
-  assert.equal(await empty.serverVersion(), undefined);
+test(`update 403 whose body names workflow:publish -> DRAFT error keeping .status, .cause = the original`, async () => {
+  const original = n8nError(403, '{"message":"missing scope workflow:publish"}');
+  const e = await rejection(throwing(original).updateWorkflow('W1', {}));
+  assert.match(e.message, /as a DRAFT/);
+  assert.match(e.message, GUIDANCE);
+  assert.equal(e.status, 403);
+  assert.equal(e.cause, original);
+});
+
+test(`a 403 that does not name the publish permission is rethrown as the same object`, async () => {
+  // e.g. the key lacks workflow:update: n8n saved nothing, so there is no draft to claim.
+  const original = n8nError(403, '{"message":"Forbidden"}');
+  assert.equal(await rejection(throwing(original).updateWorkflow('W1', {})), original);
+});
+
+test(`a non-403 update error is rethrown as the same object`, async () => {
+  const original = n8nError(400, 'bad');
+  assert.equal(await rejection(throwing(original).updateWorkflow('W1', {})), original);
+});
+
+test(`update success returns the response`, async () => {
+  const { client, calls } = answering(() => ({ body: { id: 'W1' } }));
+  assert.deepEqual(await client.updateWorkflow('W1', { a: 1 }), { id: 'W1' });
+  assert.deepEqual(calls, [['PUT', `${B}/W1`, { a: 1 }]]);
+});
+
+test(`listWorkflows maps activeVersionId null/value/absent -> active false/true/raw`, async () => {
+  const { client } = answering(() => ({ body: { data: [
+    { id: 'a', activeVersionId: null, active: true },
+    { id: 'b', activeVersionId: 'v1', active: false },
+    { id: 'c', active: true },
+  ] } }));
+  assert.deepEqual(await client.listWorkflows(), [
+    { id: 'a', activeVersionId: null, active: false },
+    { id: 'b', activeVersionId: 'v1', active: true },
+    { id: 'c', active: true },
+  ]);
+});
+
+test(`listWorkflows({ descriptions: true }) fills in descriptions and still maps active`, async () => {
+  const { client, calls } = answering((m, u) => (u.endsWith('/workflows') ? { body: { data: [{ id: 'a', activeVersionId: 'v1' }] } } : { body: { description: 'from GET' } }));
+  assert.deepEqual(await client.listWorkflows({ descriptions: true }), [{ id: 'a', activeVersionId: 'v1', description: 'from GET', active: true }]);
+  assert.deepEqual(calls.map((c) => `${c[0]} ${c[1]}`), [`GET ${B}`, `GET ${B}/a`]);
+});
+
+const kinds = [
+  { kind: 'workflow', path: '/api/v1/workflows', create: (c: N8nClient, made?: any) => c.createWorkflow({ name: 'X' }, made) },
+  { kind: 'credential', path: '/api/v1/credentials', create: (c: N8nClient, made?: any) => c.createCredential({ name: 'X' }, made) },
+];
+
+for (const { kind, path, create } of kinds) {
+  test(`create ${kind} puts projectId in the body, and sends the body unchanged without one`, async () => {
+    const inProject = answering(undefined, 'PROJ1');
+    assert.deepEqual(await create(inProject.client), { id: 'NEW' });
+    assert.deepEqual(inProject.calls, [['POST', API + path, { name: 'X', projectId: 'PROJ1' }]]);
+    const without = answering();
+    await create(without.client);
+    assert.deepEqual(without.calls, [['POST', API + path, { name: 'X' }]]);
+  });
+
+  test(`create ${kind} hands over the new item, and not at all when it got no id`, async () => {
+    const seen: string[] = [];
+    const keep = async (made: any) => { seen.push(made.id); };
+    await create(answering().client, keep);
+    assert.deepEqual(await create(answering(() => ({ body: {} })).client, keep), {}, 'returned as it is');
+    assert.deepEqual(seen, ['NEW']);
+  });
+
+  // A create whose answer does not say whether n8n made the item: `unclear`.
+  test(`create ${kind}: a lost connection, a timeout, a 408, a 5xx and an answer that is not JSON are unclear; any other refusal is clear`, async (t) => {
+    t.mock.method(console, 'error', () => {}); // the 429 is sent again first, with a line for each wait
+    const failing = (thrown: unknown) => new TestClient(API, 'KEY', async () => { throw thrown; });
+    assert.equal((await rejection(create(failing(new TypeError('fetch failed'))))).unclear, true);
+    const timeout = await rejection(create(failing(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))));
+    assert.deepEqual([timeout.name, timeout.unclear], ['TimeoutError', true]);
+    for (const [reply, unclear] of [
+      [{ status: 500 }, true], [{ status: 503 }, true], [{ status: 408 }, true], [{ text: '<html>' }, true],
+      [{ status: 400 }, undefined], [{ status: 401 }, undefined], [{ status: 429 }, undefined],
+    ] as [Reply, boolean | undefined][]) {
+      assert.equal((await rejection(create(answering(() => reply).client))).unclear, unclear, JSON.stringify(reply));
+    }
+  });
+}
+
+test('archiveWorkflow sends one POST, and passes on what n8n refuses', async () => {
+  const { client, calls } = answering();
+  await client.archiveWorkflow('W1');
+  assert.deepEqual(calls, [['POST', `${B}/W1/archive`, undefined]]);
+  for (const status of [404, 405, 409, 500]) {
+    const refused = answering(() => ({ status }));
+    assert.equal((await rejection(refused.client.archiveWorkflow('W1'))).status, status);
+    assert.equal(refused.calls.length, 1, 'nothing is deleted instead');
+  }
+});
+
+test('n8nVersion: "2" and "3", as text or number, and none are taken; anything else is an error that says they mean the same', () => {
+  for (const v of [undefined, null, '2', 2, '3', 3]) checkN8nVersion(v);
+  for (const bad of ['1', 'x', 4, '2.49']) assert.throws(() => checkN8nVersion(bad), { message: `unsupported n8nVersion "${bad}" — write "2" or "3", which mean the same: n8c supports n8n 2.49 and later, and 3.x` });
 });

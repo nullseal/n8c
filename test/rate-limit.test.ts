@@ -1,12 +1,12 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { createN8nClient } from '../src/n8n/index.ts';
-import { N8nClientV3 } from '../src/n8n/v3.ts';
+import { N8nClient } from '../src/n8n/index.ts';
 import { noClearAnswer } from '../src/engine/apply-run.ts';
 import { registerSecret } from '../src/mask.ts';
 import { setDebug } from '../src/debug.ts';
+import { noDefinition } from './helpers/no-definition.ts';
 
-// n8n 2.47+ can limit its public API per key: 429, refused before anything is done.
+// n8n can limit its public API per key: 429, refused before anything is done.
 
 const BASE = 'https://n8n.example.com';
 type Call = { method: string; path: string; body?: string };
@@ -17,12 +17,12 @@ const ok: Answer = { status: 200, body: { id: 'w1' } };
 
 function server(answer: (c: Call, n: number) => Answer) {
   const calls: Call[] = [];
-  const fetchImpl = (async (url: string, init: any) => {
+  const fetchImpl = noDefinition(async (url, init) => {
     const call = { method: init.method, path: new URL(url).pathname, body: init.body };
     calls.push(call);
     const a = answer(call, calls.length);
     return new Response(JSON.stringify(a.body ?? {}), { status: a.status, headers: a.headers });
-  }) as typeof fetch;
+  });
   return { calls, fetchImpl };
 }
 
@@ -52,7 +52,7 @@ function held() {
 const settle = () => new Promise<void>((r) => setImmediate(r));
 
 const client = (fetchImpl: typeof fetch, opts: { wait?: (ms: number) => Promise<void>; now?: () => number }) =>
-  createN8nClient('3', BASE, 'KEY', fetchImpl, undefined, opts);
+  new N8nClient(BASE, 'KEY', fetchImpl, undefined, opts);
 
 test('one 429: it waits as long as n8n says, then sends the same request again', async (t) => {
   const lines = stderr(t);
@@ -98,22 +98,20 @@ test('a request started while a wait is running is sent only after it', async (t
   assert.equal(waits.length, 1);
 });
 
-for (const version of ['2', '3'] as const) {
-  test(`n8n ${version}: a 6th 429 throws, and reads as a refusal: nothing was made`, async (t) => {
-    const lines = stderr(t);
-    const { calls, fetchImpl } = refusing(Infinity);
-    const { waits, wait } = recorded();
-    const n8n = createN8nClient(version, BASE, 'KEY', fetchImpl, undefined, { wait });
-    const e = await n8n.createWorkflow({ name: 'A' }).then(() => assert.fail('must throw'), (err) => err);
-    assert.equal(e.message, 'n8n POST /api/v1/workflows -> 429 {"message":"Too many requests"}. n8n\'s rate limit was still reached after 5 waits.');
-    assert.equal(e.status, 429);
-    assert.equal(e.unclear, undefined);
-    assert.equal(noClearAnswer(e), false);
-    assert.equal(calls.length, 6);
-    assert.equal(waits.length, 5);
-    assert.equal(lines.length, 5);
-  });
-}
+test('a 6th 429 throws, and reads as a refusal: nothing was made', async (t) => {
+  const lines = stderr(t);
+  const { calls, fetchImpl } = refusing(Infinity);
+  const { waits, wait } = recorded();
+  const n8n = new N8nClient(BASE, 'KEY', fetchImpl, undefined, { wait });
+  const e = await n8n.createWorkflow({ name: 'A' }).then(() => assert.fail('must throw'), (err) => err);
+  assert.equal(e.message, 'n8n POST /api/v1/workflows -> 429 {"message":"Too many requests"}. n8n\'s rate limit was still reached after 5 waits.');
+  assert.equal(e.status, 429);
+  assert.equal(e.unclear, undefined);
+  assert.equal(noClearAnswer(e), false);
+  assert.equal(calls.length, 6);
+  assert.equal(waits.length, 5);
+  assert.equal(lines.length, 5);
+});
 
 test('the 5 waits are counted for each request on its own', async (t) => {
   stderr(t);
@@ -152,7 +150,7 @@ test('without an injected wait, it sleeps on a timer', async (t) => {
   stderr(t);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { calls, fetchImpl } = refusing(1);
-  const pending = new N8nClientV3(BASE, 'KEY', fetchImpl).getWorkflow('w1');
+  const pending = new N8nClient(BASE, 'KEY', fetchImpl).getWorkflow('w1');
   await settle();
   t.mock.timers.tick(59999);
   await settle();

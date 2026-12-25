@@ -15,7 +15,7 @@ re-check those when that code changes. The diagrams use Mermaid 11 syntax, which
 | environment | one n8n with its own database, env file and n8n ids, chosen with `-e <name>`; the **default environment** is `defaultEnv` in `n8c.config.json` (`default` when absent). Every environment shares one tree of files |
 | overlay | `n8c.overlay.<env>.ts` next to `n8c.config.json`: what differs in one environment (diagram 16) |
 | token | `{{n8c:workflow:<localId>}}`: how a file names another workflow; replaced by the environment's n8n id when a body is compared or pushed. `{{n8c:dataTable:<localId>}}` does the same for the data table a node names (diagram 20) |
-| definitions | per-env mapping localId → n8n id (credentials: `{ id, name, updatedAt }`; workflows and data tables: the id string); also three records of what an apply learned about a workflow, each under its own kind: `refusedDescriptions` (a description an n8n refused), `refusedSettings` (a `settings.timeSavedMode` an n8n refused) and `unstartedWorkflows` (a published workflow whose start was not confirmed: `failed` or `unclear`) |
+| definitions | per-env mapping localId → n8n id (credentials: `{ id, name, updatedAt }`; workflows and data tables: the id string); also `unstartedWorkflows`, what an apply learned about a published workflow whose start was not confirmed (`failed` or `unclear`) |
 | live doc | the last applied or pulled body of an entity, as stored in the DB |
 | version, generation | a snapshot of one kind's live docs under a `versionId`; one apply or pull snapshots every kind under the same `versionId`, which `n8c list` shows as one generation |
 | state file | `.states/n8c.state.json` (env `default`) or `.states/n8c.state.<env>.json`: the frozen plan, the environment, n8n host and database it was made for (`target`), its server baseline and the apply result; apply rewrites it after every step |
@@ -36,7 +36,7 @@ re-check those when that code changes. The diagrams use Mermaid 11 syntax, which
 12. [Prompts](#12-prompts)
 13. [Pull and export](#13-pull-and-export)
 14. [CLI commands and context](#14-cli-commands-and-context)
-15. [n8n API clients (2.x / 3.x)](#15-n8n-api-clients-2x--3x)
+15. [n8n API client](#15-n8n-api-client)
 16. [From a file to what n8n receives](#16-from-a-file-to-what-n8n-receives)
 17. [Apply: the order of work](#17-apply-the-order-of-work)
 18. [Resuming an apply](#18-resuming-an-apply)
@@ -80,7 +80,7 @@ flowchart TB
     GATE -->|"proceed"| AFS["applyFromState<br/>(diagrams 3, 17, 18)"]
     CP -->|"apply --force:<br/>fresh plan, no gate"| AFS
     RT -->|"apply reads the tree again<br/>(readWork)"| AFS
-    AFS -->|"push, archive, delete,<br/>activate, deactivate<br/>(n8nVersion 2: POST activate, deactivate,<br/>3: POST publish, unpublish,<br/>diagram 15). Refuses up front<br/>without an n8n client when a workflow<br/>or credential row is pending"| N8N
+    AFS -->|"push, archive, delete,<br/>publish, unpublish<br/>(diagram 15). Refuses up front<br/>without an n8n client when a workflow<br/>or credential row is pending"| N8N
     AFS -->|"upsertLive, putLive"| LIVE
     AFS -->|"putDefinitions, as soon as<br/>n8n returns an id"| DEFS
     AFS -->|"createSnapshot +<br/>markActive"| VERS
@@ -157,7 +157,7 @@ flowchart TD
   plans as identical.
 - n8n's workflow list has no `description`; only `GET /workflows/{id}` has it. So the server side asks
   `listWorkflows` for descriptions, one extra GET per workflow, or a description edit would plan forever and
-  removing one would never plan. n8n reports "none" as `null`, and n8n 2.16+ rejects `null` in a push, so
+  removing one would never plan. n8n reports "none" as `null`, and rejects `null` in a push, so
   only non-empty text is kept.
 - `plan` prints the reported fields, then the changed node names (`renderChangedParts` in `cli.ts`),
   then under each changed workflow the two groups of `splitChanges`, and after the summary what n8n keeps
@@ -166,11 +166,8 @@ flowchart TD
   which drops every key named `id`. n8n's own additions (default settings, a `webhookId`, an `id` on a
   node that had none, an empty `nodeGroups`) and a resource locator's `cachedResultName` and
   `cachedResultUrl` are no change.
-- A workflow description n8n refused in an earlier apply and that has not changed since is left out of the
-  desired body (`refusedDescriptions`, diagram 15), so it does not plan as a change again.
-- The same holds for a `settings.timeSavedMode` that n8n refused (`refusedSettings`): the desired value
-  becomes what n8n stores, or nothing. `fixed`, n8n's default, compares as no setting (`NOT_STORED`), and a
-  `timeSavedMode` the files dropped is cleared by sending `fixed` (`UNSET_SETTINGS`).
+- `settings.timeSavedMode`: `fixed`, n8n's default, compares as no setting (`NOT_STORED`), and a value
+  the files dropped is cleared by sending `fixed` (`UNSET_SETTINGS`).
 - n8n lists a workflow as published also when its triggers did not start, with the content of the files, so
   there is nothing to compare. A workflow that `unstartedWorkflows` names, that the files want active and
   that would otherwise be identical is planned as an update with the one part `triggers not started` or
@@ -222,7 +219,7 @@ flowchart TD
     subgraph DEL["A delete row"]
         direction TB
         D0["resolve the n8n id: workflows: mapping,<br/>else the plan's serverId; credentials: the<br/>mapping's id; prompts: none"] --> D1{"target"}
-        D1 -->|"live workflow"| DA["unpublish if published, then archiveWorkflow<br/>round 1: soft, recoverable<br/>(V2 on n8n before 2.15: permanent delete, diagram 15)"]
+        D1 -->|"live workflow"| DA["unpublish if published, then archiveWorkflow<br/>round 1: soft, recoverable"]
         D1 -->|"archived workflow"| DP["deleteWorkflow<br/>round 2: permanent"]
         D1 -->|"mapped credential"| DC["deleteCredential, permanent"]
         D1 -->|"no id, or a prompt"| DF
@@ -241,8 +238,7 @@ flowchart TD
   deletion when n8c has its id recorded in this environment. One that is on n8n without a recorded id
   is recognised by its name only (diagram 2; see the limits in the README).
 - "Already gone" means the error's HTTP status is 404 (`err.status`), never the message text, which also
-  carries the request path and response body. On n8n 2.0 to 2.14 `archiveWorkflow` has no endpoint to call,
-  so the V2 client deletes the workflow permanently in round 1 (diagram 15).
+  carries the request path and response body.
 - Credentials are deleted permanently in one round; prompts and prompt-contents only leave the DB.
 - The refresh and `writeState` steps belong to the CLI: `finishApply` in `cli.ts`, shared by `apply` and
   `restore --apply`. When n8n cannot be read afterwards, the answers the state already holds stay as the
@@ -265,7 +261,7 @@ flowchart TD
 - `restore --apply` saves its progress after every step the same way, and is refused outside the default
   environment without `--force` (diagram 8).
 
-**Source:** `src/engine/apply-state.ts` (`applyFromState`, `readWork`, `carryOut`, `writeRelease`, the no-client guard), `src/engine/apply-run.ts` (`ApplyRun`), `src/engine/apply-workflows.ts` (`deleteWorkflows`, `stillNamedBy`), `src/engine/state.ts` (`planMisfit`, `writeState`, `activeKinds`, `Resource.appliedAt`), `src/entities/workflow.ts` and `src/entities/credential.ts` (`pushToServer`, `pushCredential`), `src/n8n/base.ts` (`archiveWorkflow`, `deleteWorkflow`, `deleteCredential`), `src/n8n/v2.ts` (`archiveWorkflow` fallback, and `activateWorkflow` / `deactivateWorkflow` as /activate and /deactivate) and `src/n8n/v3.ts` (the same two verbs as /publish and /unpublish), `src/engine/verify.ts` (`refreshedServerFacts`), `src/cli.ts` (apply and restore handlers, `finishApply`).
+**Source:** `src/engine/apply-state.ts` (`applyFromState`, `readWork`, `carryOut`, `writeRelease`, the no-client guard), `src/engine/apply-run.ts` (`ApplyRun`), `src/engine/apply-workflows.ts` (`deleteWorkflows`, `stillNamedBy`), `src/engine/state.ts` (`planMisfit`, `writeState`, `activeKinds`, `Resource.appliedAt`), `src/entities/workflow.ts` and `src/entities/credential.ts` (`pushToServer`, `pushCredential`), `src/n8n/client.ts` (`archiveWorkflow`, `deleteWorkflow`, `deleteCredential`, and `activateWorkflow` / `deactivateWorkflow` as /publish and /unpublish), `src/engine/verify.ts` (`refreshedServerFacts`), `src/cli.ts` (apply and restore handlers, `finishApply`).
 
 ## 4. Credential secrets
 
@@ -321,7 +317,7 @@ flowchart TD
 - Every value read through `vars`, and any `data` the overlay gives, is registered with `registerSecret`, so
   it is masked in errors and in `--debug` output.
 
-**Source:** `src/context.ts` (`buildContext`), `src/env.ts` (`readEnv`), `src/vars.ts` (`createVars`), `src/overlay.ts` (`applyOverlay`), `src/layout.ts` (`readEntity`), `src/engine/validate.ts` (`validateAll`, rule 4 and the key check), `src/engine/apply.ts` (`buildDocs`), `src/entities/credential.ts` (`beforeSave`, `beforePush`, `decryptCredentialData`, `pushToServer`, `sendWithSchemaDefaults`, `fillMissingFields`, `credentialFieldDefaults`, `explainCredentialError`, `pullFromServer`), `src/crypto.ts`, `src/engine/types-gen.ts` (`collectFieldDefaults`), `src/engine/transfer.ts` (`exportDocs`, `credentialSource`), `src/n8n/base.ts` (`updateCredential`, `getCredentialSchema`), `src/n8n/v2.ts` and `src/n8n/v3.ts` (`createCredential`), `src/engine/apply-state.ts`.
+**Source:** `src/context.ts` (`buildContext`), `src/env.ts` (`readEnv`), `src/vars.ts` (`createVars`), `src/overlay.ts` (`applyOverlay`), `src/layout.ts` (`readEntity`), `src/engine/validate.ts` (`validateAll`, rule 4 and the key check), `src/engine/apply.ts` (`buildDocs`), `src/entities/credential.ts` (`beforeSave`, `beforePush`, `decryptCredentialData`, `pushToServer`, `sendWithSchemaDefaults`, `fillMissingFields`, `credentialFieldDefaults`, `explainCredentialError`, `pullFromServer`), `src/crypto.ts`, `src/engine/types-gen.ts` (`collectFieldDefaults`), `src/engine/transfer.ts` (`exportDocs`, `credentialSource`), `src/n8n/client.ts` (`updateCredential`, `getCredentialSchema`), `src/n8n/client.ts` (`createCredential`), `src/engine/apply-state.ts`.
 
 ## 5. Credential ids and node bindings
 
@@ -943,7 +939,7 @@ flowchart TB
         ENV --> PE["file values copied into process.env<br/>unless the shell set them;<br/>registerConnectionSecrets"]
         PE --> CS["createStore: sqlite (default)<br/>or mongodb (diagram 6)"]
         CFG --> VER["envSettings: n8nVersion and n8nProjectId,<br/>environments.{env} overrides; every entry<br/>is checked, whichever environment runs<br/>(runs unconditionally, even for DB-only commands)"]
-        CS --> NC["createN8nClient(version, N8N_BASE,<br/>N8N_API_KEY, n8nProjectId),<br/>only when N8N_BASE is set<br/>(diagram 15)"]
+        CS --> NC["new N8nClient(N8N_BASE,<br/>N8N_API_KEY, n8nProjectId),<br/>only when N8N_BASE is set<br/>(diagram 15)"]
         VER --> NC
         NC --> EC["ctx: env, isDefaultEnv, encrypted,<br/>encryptionKey, n8n, n8nHost, databaseId,<br/>getDefinitions, promptContentsEnabled,<br/>files { env, vars }, shellOnly"]
     end
@@ -955,106 +951,55 @@ flowchart TB
   `-e`), and no empty file is made. No other command passes it. `convertRefs` skips a prompt folder whose
   source workflow the overlay excludes, as `pull` and `restore` do, and lists it as skipped.
 - `jsonSchemaToTs` (`n8c types`): a schema with its own `properties` and a top-level `allOf` keeps its
-  fields and joins the `allOf` members that have a shape to them. The rules n8n 2.22 adds (an if/then/else
+  fields and joins the `allOf` members that have a shape to them. The rules n8n adds (an if/then/else
   "`allowedDomains` is required when ...") are not expressed in the type.
 
-**Source:** `src/cli.ts` (`runCli`, `buildProgram`, `isEntryPoint`, `writeTypesFile`, init / types / db / create / refs / mcp handlers), `src/context.ts` (`buildContext`, `readConfig`, `envSettings`), `src/env.ts` (`readEnv`, `readEnvFile`), `src/vars.ts` (`createVars`), `src/engine/refs-convert.ts` (`convertRefs`), `src/store/factory.ts` (`createStore`), `src/engine/init.ts` (`initProject`, `initDb`), `src/engine/agent-context.ts` (`renderAgentSection`, `upsertAgentsMd`), `src/engine/types-gen.ts` (`fetchCredentialTypes`, `jsonSchemaToTs`, `renderTypesFile`, `renderTsconfig`), `src/engine/backup.ts` (`dumpBackup`, `restoreBackup`), `src/engine/generate.ts` (`createEntity`; a credential's `data` from `src/engine/credential-examples.ts`), `src/style.ts`, `src/debug.ts` (`redact`, `debugRequest`, `debugResponse`), `src/n8n/index.ts` (`resolveN8nVersion`, `createN8nClient`), `src/n8n/base.ts` (constructor, `req`), `src/server.ts`.
+**Source:** `src/cli.ts` (`runCli`, `buildProgram`, `isEntryPoint`, `writeTypesFile`, init / types / db / create / refs / mcp handlers), `src/context.ts` (`buildContext`, `readConfig`, `envSettings`), `src/env.ts` (`readEnv`, `readEnvFile`), `src/vars.ts` (`createVars`), `src/engine/refs-convert.ts` (`convertRefs`), `src/store/factory.ts` (`createStore`), `src/engine/init.ts` (`initProject`, `initDb`), `src/engine/agent-context.ts` (`renderAgentSection`, `upsertAgentsMd`), `src/engine/types-gen.ts` (`fetchCredentialTypes`, `jsonSchemaToTs`, `renderTypesFile`, `renderTsconfig`), `src/engine/backup.ts` (`dumpBackup`, `restoreBackup`), `src/engine/generate.ts` (`createEntity`; a credential's `data` from `src/engine/credential-examples.ts`), `src/style.ts`, `src/debug.ts` (`redact`, `debugRequest`, `debugResponse`), `src/n8n/index.ts` (`checkN8nVersion`), `src/n8n/client.ts` (constructor, `req`), `src/server.ts`.
 
-## 15. n8n API clients (2.x / 3.x)
+## 15. n8n API client
 
-n8c talks to n8n 2.x and 3.x only. `n8nVersion` in `n8c.config.json` picks the client class; the engine never
-branches on version, it calls the same method names on either.
+n8c supports n8n 2.49 and later, and 3.x, and talks to all of them in the same way: one client class,
+`N8nClient`. `n8nVersion` in `n8c.config.json` is only checked: `"2"` and `"3"` mean the same. n8c 0.10.0 is the
+last version for older n8n.
 
 ```mermaid
 flowchart TD
-    CFGV["n8c.config.json n8nVersion<br/>absent or null: 3"] --> RES["resolveN8nVersion"]
-    RES -->|"2 or 3 as a string or a number"| OKV["version 2 or 3"]
-    RES -->|"anything else, e.g. 1"| ERR(["throws: unsupported n8nVersion,<br/>n8c supports n8n 2 and 3"])
-    OKV --> CRE["createN8nClient(version, baseUrl,<br/>apiKey, fetch, projectId)"]
-    CRE -->|"version 2"| V2["N8nClientV2"]
-    CRE -->|"version 3"| V3["N8nClientV3"]
-    V3 -->|"extends"| V2
-    V2 -->|"extends"| BASE["N8nClientBase:<br/>req (error.status, bodies per diagram 14,<br/>a 204 reply resolves to undefined),<br/>reqAll cursor pagination,<br/>listWorkflows, getWorkflow, updateWorkflow,<br/>transferWorkflow, transferCredential,<br/>deleteWorkflow, archiveWorkflow,<br/>other credential methods"]
-    BASE --> LD{"listWorkflows:<br/>descriptions asked for?<br/>(pull and plan do,<br/>the drift baseline does not)"}
+    REQ["any request: req"] --> KN{"version of this n8n<br/>read in this process?"}
+    KN -->|"no"| RD["server-version.ts: GET /api/v1/openapi.yml<br/>without the API key, up to paths:"]
+    KN -->|"yes"| V{"what came of it"}
+    RD --> V
+    V -->|"the definition states a version<br/>before 2.49, or none"| OLD(["throws: n8n at host is older than 2.49.<br/>Nothing else is sent"])
+    V -->|"2.49 or later"| SEND["send (bodies per diagram 14,<br/>429 waits, error.status,<br/>a 204 reply resolves to undefined)"]
+    V -->|"could not be read: no answer, not 200,<br/>not the definition, cut off"| SEND
+    LW["listWorkflows: reqAll, cursor pagination;<br/>when a row has activeVersionId,<br/>active = activeVersionId is not null"] --> REQ
+    LW --> LD{"descriptions asked for?<br/>(pull and plan do,<br/>the drift baseline does not)"}
     LD -->|"no"| LDR(["the listed rows"])
     LD -->|"yes"| LDG["each row without a description key:<br/>getWorkflow, 8 at a time,<br/>description copied in"]
     LDG -->|"a GET 404s:<br/>deleted since the list"| LDK(["that row kept as listed"])
     LDG -->|"any other GET error"| LDE(["rejects"])
-    V2 --> CW2["createWorkflow and createCredential:<br/>POST (a workflow through sendWorkflow),<br/>then, when n8nProjectId is set and<br/>n8n returned an id: PUT /{kind}/{id}/transfer<br/>(workflow:move / credential:move)"]
-    CW2 --> MV{"the move"}
-    MV -->|"ok, or 400: the project<br/>already owns it (credentials:<br/>already owning it, a workflow<br/>from 2.3: the same destination<br/>it already belongs to)"| MVOK(["returns the created item"])
-    MV -->|"any other error"| MVDEL["DELETE the new item"]
-    MVDEL -->|"ok"| MVERR(["throws: kind, id, project, missing scope,<br/>status and cause = the move error;<br/>no mapping recorded, a retry creates one copy"])
-    MVDEL -->|"fails too"| MVORP(["throws the same, plus: item left in the<br/>personal project, remove it by hand"])
-    V2 --> AW2["activateWorkflow: POST activate<br/>deactivateWorkflow: POST deactivate"]
-    V3 --> CW3["createWorkflow and createCredential,<br/>overridden: POST with projectId<br/>in the body when n8nProjectId<br/>is set, no transfer call"]
-    V3 --> AW3["activateWorkflow: POST publish<br/>deactivateWorkflow: POST unpublish<br/>(both overridden)"]
-    V2 --> LW["listWorkflows, V3 inherits it:<br/>when a row has activeVersionId,<br/>active = activeVersionId is not null"]
-    V2 --> ARC["archiveWorkflow, V3 inherits it:<br/>POST archive"]
-    ARC -->|"ok, or any error<br/>other than 404 or 405"| ARCR(["resolves, or rethrows<br/>the same error"])
-    ARC -->|"405 (n8n 2.0 to 2.14),<br/>or 404"| ARCG["getWorkflow"]
-    ARCG -->|"404"| ARCO(["rethrows a 404 (the archive's own,<br/>else the GET's): apply reads<br/>it as already deleted"])
-    ARCG -->|"other error"| ARCE(["rethrows the GET error,<br/>so apply fails the row"])
-    ARCG -->|"200: no archive endpoint,<br/>n8n before 2.15"| ARCD(["deleteWorkflow: permanent DELETE,<br/>then one warning line"])
-    V2 --> UW["updateWorkflow, V3 inherits it:<br/>PUT via base, through sendWorkflow"]
-    CW2 -->|"the workflow POST"| SW{"sendWorkflow: body has<br/>a description key?"}
-    UW -->|"the PUT"| SW
-    SW -->|"no"| SEND["send as is"]
-    SW -->|"yes, and this client saw it<br/>refused before for this verb<br/>(create and update are tracked apart)"| SENDN["send without it"]
-    SW -->|"yes"| SENDD["send with it"]
-    SENDD -->|"400 request/body must NOT<br/>have additional properties<br/>(create: n8n before 2.16 and 2.17 to about 2.41,<br/>update: n8n before 2.16)"| SENDN
-    SENDN -->|"ok"| SWW["remember for this verb: later calls<br/>leave it out. Warn, naming<br/>the workflow, unless it was<br/>only the n8c-managed marker.<br/>A refused update: apply records<br/>the description (refusedDescriptions)"]
-    SEND --> SWOUT(["n8n's answer goes back to the caller:<br/>create goes on to the move,<br/>update to its response check.<br/>A create that gets no clear answer<br/>(no status, 408, 5xx) fails with<br/>unclear: true, so apply looks it up<br/>instead of sending it again (diagram 18)"])
-    SENDD -->|"any other answer"| SWOUT
-    SENDN -->|"fails too: some<br/>other key was refused"| SWOUT
-    SWW --> SWOUT
+    CW["createWorkflow and createCredential:<br/>POST, with projectId in the body<br/>when n8nProjectId is set"] --> REQ
+    CW --> CWO(["onCreated gets the new item.<br/>A create that gets no clear answer<br/>(no status, 408, 5xx) fails with<br/>unclear: true, so apply looks it up<br/>instead of sending it again (diagram 18)"])
+    AW["activateWorkflow: POST publish<br/>deactivateWorkflow: POST unpublish<br/>archiveWorkflow: POST archive"] --> REQ
+    UW["updateWorkflow: PUT"] --> REQ
     UW --> R{"response"}
     R -->|"ok"| DONE(["updated"])
     R -->|"403 whose body names<br/>workflow:activate or<br/>workflow:publish"| DRAFT(["throws: n8n saved the new version<br/>as a DRAFT, with the recovery steps,<br/>status 403, cause = the original error"])
     R -->|"any other 403,<br/>any other error"| RETH(["rethrows the same<br/>error object"])
 ```
 
-- `/publish`, `/unpublish` and `projectId` on create only arrived during 2.x (publish and unpublish in 2.33), so
-  `N8nClientV2` activates, deactivates and assigns a project through `/activate`, `/deactivate` and `/transfer`
-  (workflows and credentials), which every 2.x release serves. `N8nClientV3` overrides `createWorkflow`,
-  `createCredential`, `activateWorkflow` and `deactivateWorkflow` for n8n 3.x; the endpoints it uses also exist from 2.33.
-- Other features need a later 2.x release than the workflow calls do: credential updates (`PATCH /credentials/{id}`)
-  from 2.4.0 and credential listing (`GET /credentials`) from 2.8.0. `projectId` in a credential create body is honored only
-  from 2.18.0 (before that n8n puts the credential in the API key's personal project), which is why V2 creates then moves.
-- `POST /workflows/{id}/archive` exists only from 2.15.0. Before that it answers 405 "POST method not allowed" (live
-  at 2.14.2: the path matches `GET /workflows/{id}/{versionId}`) whether or not the workflow exists; a 404 is treated
-  the same way. `N8nClientV2.archiveWorkflow` therefore GETs the workflow after either: if that 404s the workflow is
-  gone and a 404 is rethrown (the archive's own when it was one, else the GET's); if it succeeds, the workflow is
-  deleted permanently (on those releases `DELETE` is a forced delete) and a warning line is printed; any other GET
-  error is rethrown. A failing fallback `DELETE` is rethrown wrapped (with `cause`) and never as a 404, because apply
-  reads a 404 as "already deleted" and the GET just proved the workflow exists.
-- Workflow descriptions depend on the n8n version. n8n before 2.16 refuses the key in any form (text, `""` or
-  `null`) on create and on update, with 400 "request/body must NOT have additional properties" (live at
-  2.14.2); 2.16 takes it on both; 2.17 to about 2.41 refuse it when creating and take it when updating; later
-  ones take it on both. n8c sends one for every workflow built from a `nodes/` folder (the `[n8c-managed]`
-  marker). `sendWorkflow` (V2's create, and the update V3 inherits) sends such a body again without it and
-  has the client leave it out of every later call **of that verb**, so a refused create does not stop an
-  update from carrying it. The new workflow's shell has no description, and its content update carries it.
-  Dropping only the marker is silent; a description with real text gets a warning naming the workflow. When
-  an update was refused, apply records that exact description for that workflow and environment
-  (`refusedDescriptions` in the definitions), and plan leaves it out of the desired body until it is edited;
-  after an n8n upgrade it is still not sent until it is edited or something else in the workflow changes. If
-  the retry fails as well, its error propagates. n8n 3.x and 2.33+, which `N8nClientV3`'s create targets, all
-  accept a description.
-- `settings.timeSavedMode` goes the same way in `sendWorkflow`. n8n before 2.33 refuses the key with 400
-  "request/body/settings must NOT have additional properties", which does not name it; later versions word
-  an unknown settings key as "Unrecognized key(s) in object: 'x'" or "Unrecognized key: "x"", and count only
-  when they name `timeSavedMode`. The body is sent again without the key, and one flag
-  (`timeSavedModeRefused`) has every later call leave it out. Dropping `fixed` needs no warning from the
-  client. Apply records the refused value where a plan would list it again (`markSetting`,
-  `refusedSettings`), and warns itself when the files say `fixed` and n8n stores another value: an editor
-  before 2.33 could write the setting that the API refuses.
-- n8n 2.47+ can limit API calls per key and answers 429 before it does anything, so `send` repeats reads
+- n8n states its version in `info:` of its API definition from 2.49.0 on (`x-n8n-version`). n8n 2.48.8 serves the
+  definition without it. While n8n starts, it answers 200 with the editor's HTML page, so only a text that begins
+  with `openapi:` and reaches `paths:` counts as the definition. The answer is kept for the process, one for each
+  address (`serverVersion` in `server-version.ts`), whatever it was; `unconfirmedWarning` in `cli.ts` reads the same one.
+- Every request makes this check, so no command can miss it. Where a failed request does not end the command, the
+  check is also made up front (`checkVersion`): in `computePlan`, `verifyBeforeApply`, `applyFromState`,
+  `writeTypesFile`, and in `restore --apply` before it writes files.
+- n8n can limit API calls per key and answers 429 before it does anything, so `send` repeats reads
   and writes alike. It waits as long as `Retry-After` says (seconds or an HTTP date), else until
   `X-RateLimit-Reset`, else 10 seconds, each wait kept between 1 second and 2 minutes, and gives up after 5
   waits for one request. Requests that run at the same time share one wait (`pause`), with one line on
   stderr. The wait and the clock can be handed in (`ClientOptions`), which the tests do.
-- Tags have endpoints of their own, the same from n8n 2.0 on: `listTags`, `createTag` and `setWorkflowTags`
+- Tags have endpoints of their own: `listTags`, `createTag` and `setWorkflowTags`
   (`PUT /workflows/{id}/tags`, which replaces the list). A workflow body with `tags` is refused. n8n answers
   409 "Tag already exists" to every name it cannot create, also one that is empty or longer than 24
   characters, so `tagProblems` checks the names before anything is sent. An archived workflow takes tags;
@@ -1063,24 +1008,12 @@ flowchart TD
   this n8n does not report: before 3.7 the path belongs to `GET /workflows/{id}/{versionId}`, which answers
   404 "Version not found", and from 3.7 on n8n answers 404 where it starts triggers before it answers a
   publish. A 403 returns nothing too and is kept in `statusRefused`. Either is asked once per client. A 404
-  that says the workflow does not exist is an error. `serverVersion` reads the `x-n8n-version` line of
-  `/api/v1/openapi.yml` (from 2.49 on), without the API key, and only the start of that file.
-- A create that n8n may have carried out (no HTTP status, 408 or a 5xx) is marked `unclear` on the error, and a
-  failed move of a new item says with `removed` whether the item was deleted again; apply reads both
-  (`noClearAnswer`, diagram 18). With `n8nProjectId` set, `createsElsewhere` is true on V2: a new item is first
-  made in the key's own project, so `placeWorkflow` and `placeCredential` finish a move that stopped.
-- n8n's workflow list never includes `description` (live at 2.14.2, 2.48.6 and 3.3.0); `GET /workflows/{id}` does,
+  that says the workflow does not exist is an error.
+- A create that n8n may have carried out (no HTTP status, 408 or a 5xx) is marked `unclear` on the error, and
+  apply reads that (`noClearAnswer`, diagram 18).
+- n8n's workflow list never includes `description` (live at 3.3.0); `GET /workflows/{id}` does,
   as `null` when there is none. `listWorkflows({ descriptions: true })` completes the rows from that GET, 8 at a
   time; `readServerFacts` needs only `updatedAt` and `active`, so it lists without them.
-- A failed move rolls the create back (`createThenMove`): the new item is deleted, and the error names the kind, the
-  created id and the project, keeping the transfer's `status` and `cause`. On a 403 it says the key most likely lacks
-  the scope (`workflow:move` / `credential:move`); on any other status (say 400 for a project that does not exist)
-  it says to check that the project exists and the key can access it. Rolling back keeps a retried `apply` from creating a second copy; recording the mapping
-  instead would make the retry update an item stuck in the wrong project. If the delete fails as well, the error says
-  the item was left in the key's personal project and must be removed by hand. A 400 saying the item is already in
-  the project is success: "already owning it" for a credential, and from n8n 2.3 "the same destination it already
-  belongs to" for a workflow (live at 2.48.6).
-- n8n answers the transfer with 204 and no body, so `req` returns `undefined` for a 204 instead of parsing it.
 - A PUT on a published workflow makes n8n re-publish it. When n8n refuses that publish with a 403 whose body names
   `workflow:activate` or `workflow:publish`, it still keeps the new version as a draft, so the error says that and
   how to recover: grant the permission and re-run `n8c apply` on the same saved plan (a fresh `n8c plan` compares
@@ -1090,7 +1023,7 @@ flowchart TD
   example a key without `workflow:update`, where nothing was saved) passes through unchanged.
 - `listWorkflows` leaves a row untouched when it carries no `activeVersionId` field.
 
-**Source:** `src/n8n/index.ts` (`resolveN8nVersion`, `createN8nClient`), `src/n8n/base.ts` (`N8nClientBase`: `req`, `rawMessage`, `listWorkflows`, `fillDescriptions`, `getWorkflow`, `transferWorkflow`, `transferCredential`), `src/n8n/v2.ts` (`N8nClientV2`, `createThenMove`, `placeWorkflow`, `sendWorkflow`, `archiveWorkflow`), `src/n8n/v3.ts` (`N8nClientV3`), `src/context.ts` (`buildContext`), `src/engine/init.ts` (`DEFAULT_CONFIG`).
+**Source:** `src/n8n/client.ts` (`N8nClient`: `req`, `checkVersion`, `rawMessage`, `listWorkflows`, `fillDescriptions`, `createInProject`, `updateWorkflow`, `publicationStatus`), `src/n8n/server-version.ts` (`serverVersion`, `checkServerVersion`), `src/n8n/index.ts` (`checkN8nVersion`), `src/context.ts` (`buildContext`), `src/engine/init.ts` (`DEFAULT_CONFIG`).
 
 ## 16. From a file to what n8n receives
 
@@ -1139,25 +1072,25 @@ flowchart TD
     C1["1. credentials: create or update<br/>(sendCredential; a new one through ApplyRun.create)<br/>its id is saved as soon as n8n returns it"] --> DT
     DT["data tables: created, renamed, extended<br/>(sendTable, diagram 20)"] --> P1
     P1["2. prompts and prompt contents that name no<br/>workflow created in this apply: upsertLive,<br/>or removed; their deletes too"] --> SH
-    SH["3. createShells: each new workflow is made as an<br/>unpublished shell: name, no nodes, its staticData.<br/>No description: n8n 2.17 to about 2.41 refuse one here.<br/>Its id is saved at once"] --> P2
+    SH["3. createShells: each new workflow is made as an<br/>unpublished shell: name, no nodes, its staticData.<br/>Its description comes with the content.<br/>Its id is saved at once"] --> P2
     P2["4. prompts that name a workflow created in this apply:<br/>resolved with the new ids, then written"] --> S1
     S1["5. send every workflow n8n does not run: its content,<br/>with an errorWorkflow held back until that workflow is<br/>published, and the call that closes a circle disabled"] --> S2
     S2["6. in publish order, called workflows first<br/>(publishOrder): a workflow n8n runs is updated,<br/>a new one is activated (published) if it has an<br/>enabled trigger other than the manual one"] --> CMP
     CMP["complete(): a workflow sent in part is sent again<br/>as soon as everything it waited for is published:<br/>the disabled call of a circle, the held back errorWorkflow.<br/>Run after every workflow of step 6"] --> S3
     S3["7. workflows that are to be inactive: deactivate<br/>(unpublish), then send their content"] --> TG
     TG["workflows whose tags alone change: setWorkflowTags.<br/>Any other workflow gets its tags right after its last<br/>content or publish in steps 5 to 7 (finish)"] --> D1
-    D1["8. workflow deletes: unpublish, then archive<br/>(n8n 2.15 and later) or delete for good"] --> D2
+    D1["8. workflow deletes: unpublish, then archive<br/>(one archived already: delete for good)"] --> D2
     D2["9. credential deletes"] --> REL
     REL["10. one release: every kind snapshotted under one<br/>versionId, written once, at the end"]
     S2 -.->|"a workflow whose own update failed,<br/>or whatever it refers to"| NP["not published, because workflow X failed:<br/>it is neither published nor updated while live.<br/>Unrelated workflows go on. The row fails, exit code 1"]
     S2 -.->|"stopped between the two versions<br/>of a circle's workflow"| FIN["the next apply finishes it: it is live with a call<br/>disabled, and the message says so"]
-    S2 -.->|"n8n 2.49 and 3.x publish in the background:<br/>an errorWorkflow set at once<br/>is refused for a moment"| PAT["repeated a few times with pauses<br/>(ApplyRun.patiently) before it counts as failed"]
+    S2 -.->|"n8n publishes in the background:<br/>an errorWorkflow set at once<br/>is refused for a moment"| PAT["repeated a few times with pauses<br/>(ApplyRun.patiently) before it counts as failed"]
     D1 -.->|"a delete is refused for a moment<br/>after an unpublish"| PAT
     S2 -.->|"after every publish and every update<br/>of a workflow n8n runs"| CNF["confirmStarted: reads n8n's report on the version<br/>just sent until it runs, with pauses of 250, 500,<br/>1000, 2000, then 2000 ms, for at most 120 s"]
     CMP -.->|"an update of a workflow n8n runs"| CNF
     CNF -.->|"failed, partial, not_published"| NS["the row fails with n8n's reason and the names of<br/>the triggers; remembered as failed (unstartedWorkflows)"]
     CNF -.->|"no result in time, a report that cannot be read,<br/>or a report on another version"| UNC["the row fails; remembered as unclear:<br/>nothing is unpublished or deleted while it fails"]
-    CNF -.->|"this n8n does not report"| UNK["the row is done; onUnconfirmed hands it to the CLI,<br/>which names it in one line where n8n 2.40 to 3.6<br/>states its version"]
+    CNF -.->|"this n8n does not report"| UNK["the row is done; onUnconfirmed hands it to the CLI,<br/>which names it in one line on n8n up to 3.6"]
 ```
 
 - A new workflow is never published as a shell. A workflow that calls itself is no circle (n8n allows it), but
@@ -1178,7 +1111,7 @@ flowchart TD
   `settings.errorWorkflow` names. No body or value is stored.
 - A workflow whose update failed, and that is live, is still named by what it calls: n8c does not unpublish or
   delete a workflow such a workflow still uses (`stillNamedBy`).
-- n8n 2.40+ answers a publish, and an update of a published workflow, before it has started the triggers,
+- n8n answers a publish, and an update of a published workflow, before it has started the triggers,
   and lists the workflow as published whatever happens. `confirmStarted` waits for n8n's report on the
   version n8n named in its answer: `published` counts only with that version as `liveVersionId`, `failed`
   and `partial` only for that `versionId`. What calls the workflow is sent after it is confirmed.
@@ -1189,9 +1122,9 @@ flowchart TD
   Because the record is in the database, this also holds in a later run.
 - A workflow that the plan saw running, that the files want active, and that n8n lists as unpublished when
   the plan is applied again, is published again (`stopped` in `readWorkflows`): n8n unpublishes a workflow
-  whose start it gives up on, and before 2.40 one whose update it refuses.
+  whose start it gives up on.
 
-**Source:** `src/engine/apply-state.ts` (`carryOut`, `sendCredential`), `src/engine/apply-workflows.ts` (`readWorkflows`, `createShells`, `sendWorkflows`, `orderOf`, `deleteWorkflows`, `stillNamedBy`, `markDescription`, `markSetting`, `markStart`), `src/engine/apply-tags.ts` (`Tags`), `src/engine/apply-run.ts` (`ApplyRun`: `create`, `call`, `change`, `patiently`, `confirmStarted`, `done`, `removed`), `src/cli.ts` (`unconfirmedWarning`), `src/engine/publish-order.ts` (`publishOrder`), `src/entities/workflow.ts` (`preparePush`), `src/engine/state.ts` (`resolvePromptDocs`), `src/engine/plan.ts` (`refsOf`).
+**Source:** `src/engine/apply-state.ts` (`carryOut`, `sendCredential`), `src/engine/apply-workflows.ts` (`readWorkflows`, `createShells`, `sendWorkflows`, `orderOf`, `deleteWorkflows`, `stillNamedBy`, `markStart`), `src/engine/apply-tags.ts` (`Tags`), `src/engine/apply-run.ts` (`ApplyRun`: `create`, `call`, `change`, `patiently`, `confirmStarted`, `done`, `removed`), `src/cli.ts` (`unconfirmedWarning`), `src/engine/publish-order.ts` (`publishOrder`), `src/entities/workflow.ts` (`preparePush`), `src/engine/state.ts` (`resolvePromptDocs`), `src/engine/plan.ts` (`refsOf`).
 
 ## 18. Resuming an apply
 
@@ -1229,7 +1162,7 @@ flowchart TD
 - Rows that failed are reported with masked text in `state.applied.failed`; the next run redoes only them
   and what was never reached.
 
-**Source:** `src/engine/apply-run.ts` (`ApplyRun`: `create`, `lookUp`, `call`, `save`, `saveId`), `src/engine/apply-state.ts` (`applyFromState`, `writeRelease`), `src/engine/state.ts` (`planMisfit`, `writeState`, `unanswered`, `State.known`, `Resource.startedAt`), `src/n8n/v2.ts` (`unclear`, `createThenMove`).
+**Source:** `src/engine/apply-run.ts` (`ApplyRun`: `create`, `lookUp`, `call`, `save`, `saveId`), `src/engine/apply-state.ts` (`applyFromState`, `writeRelease`), `src/engine/state.ts` (`planMisfit`, `writeState`, `unanswered`, `State.known`, `Resource.startedAt`), `src/n8n/client.ts` (`unclear`).
 
 ## 19. `n8c ctl`: the server tool
 
@@ -1484,14 +1417,12 @@ flowchart TD
   workflow nodes into tokens whatever `workflowRefs` says, because no list tells which table a raw id means in
   another environment; outside the default environment an id it cannot turn into one keeps the workflow from being written.
 - A create whose answer was lost needs no mark in the state file: n8n takes a name once per project, and the
-  next run finds the table by it. n8n before 2.18 ignores `projectId` in a create and makes the table in the
-  API key's personal project; the client sees that in the answer and the row fails, naming the table.
+  next run finds the table by it.
 - Updates go before creates, because a rename may free the name a new table takes. An `update` whose table is
   gone fails instead of making an empty one. A workflow that uses a table whose create failed is not sent, also
   where the id n8n lost is still recorded.
-- n8n before 2.19 has no endpoint for columns and answers 404: the row fails, and names the column to add.
 - A table whose folder is gone is no orphan and never a delete row. The next release no longer holds it.
 - `updatedAt` of a table moves with every row that is written, so it is no sign of an edit, and the drift gate
   (diagram 9) leaves tables out.
 
-**Source:** `src/entities/data-table.ts` (`tableProblems`, `tableDiff`, `tableParts`, `pullFromServer`), `src/engine/data-tables.ts` (`listTables`, `planTables`, `sendTable`, `recordTables`), `src/engine/state.ts` (`computePlan`, `foreignTables`), `src/engine/apply.ts` (`adoptTableIds`, `refOptionsFor`, `tableLines`), `src/engine/refs.ts` (`resolveTables`, `tablesToTokens`), `src/engine/transfer.ts` (`leafParts`, `inForm`), `src/engine/pull.ts` (`tableNames`), `src/n8n/base.ts` (`listDataTables`, `createDataTable`, `renameDataTable`, `addDataTableColumn`).
+**Source:** `src/entities/data-table.ts` (`tableProblems`, `tableDiff`, `tableParts`, `pullFromServer`), `src/engine/data-tables.ts` (`listTables`, `planTables`, `sendTable`, `recordTables`), `src/engine/state.ts` (`computePlan`, `foreignTables`), `src/engine/apply.ts` (`adoptTableIds`, `refOptionsFor`, `tableLines`), `src/engine/refs.ts` (`resolveTables`, `tablesToTokens`), `src/engine/transfer.ts` (`leafParts`, `inForm`), `src/engine/pull.ts` (`tableNames`), `src/n8n/client.ts` (`listDataTables`, `createDataTable`, `renameDataTable`, `addDataTableColumn`).

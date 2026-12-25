@@ -15,7 +15,7 @@ because `upgrade` may update the Node.js that n8n runs on; `--dry-run` works the
 ## 1. Before the first upgrade
 
 **Choose an exact version.** `upgrade` takes a version like `2.50.16`; `latest` and ranges are
-refused (exit 2). Read n8n's release notes for every version between the installed one and the new
+refused (exit 2), and so is a version older than 2.49.0, the oldest n8n that `n8c ctl` supports (exit 1). Read n8n's release notes for every version between the installed one and the new
 one. npm on the server shows the current tags:
 
 ```bash
@@ -222,6 +222,7 @@ Keep the output and the log `/var/log/n8nctl/<time>-<command>.log` of any failed
 | Message | Meaning, what to do |
 | --- | --- |
 | `ERROR preflight: n8n.version in <path> is X, but n8n Y is installed; …` | The config was edited by hand. Put the line back to Y; `upgrade` writes the new version itself |
+| `ERROR preflight: n8n X is older than 2.49.0, the oldest n8n that n8c ctl supports` | Choose 2.49.0 or a later version |
 | `ERROR preflight: … is a new major version …; read n8n's release notes …, then run again with --allow-major` | As it says |
 | `ERROR preflight: n8n X needs Node.js N (…), but Node.js vM is installed; switching Node.js majors is not supported by this n8c` | Stay on the installed version |
 | `ERROR preflight: n8n X is not in the npm registry` | A typo, or the version was withdrawn |

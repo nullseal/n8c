@@ -857,11 +857,10 @@ test('writeState never leaves half a file: a write that fails keeps the state fi
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('computePlan records which n8n IDs existed, also outside the project when a new workflow is made there first', async () => {
-  const listed = async (opts: any = {}) => (opts.everywhere ? [{ id: 'IN' }, { id: 'ELSEWHERE' }] : [{ id: 'IN', name: 'In', nodes: [], connections: {} }]);
+test('computePlan records which n8n IDs existed', async () => {
+  const listed = async () => [{ id: 'IN', name: 'In', nodes: [], connections: {} }];
   const n8n = { listWorkflows: listed, listCredentials: async () => [{ id: 'C1', name: 'c', type: 't' }] };
   assert.deepEqual((await computePlanForTest(n8n)).known, { workflows: ['IN'], credentials: ['C1'] });
-  assert.deepEqual((await computePlanForTest({ ...n8n, createsElsewhere: true })).known, { workflows: ['IN', 'ELSEWHERE'], credentials: ['C1'] });
   const noList = await computePlanForTest({ ...n8n, listCredentials: async () => { throw new Error('401'); } });
   assert.equal(noList.known, undefined, 'without a baseline nothing is claimed');
 });

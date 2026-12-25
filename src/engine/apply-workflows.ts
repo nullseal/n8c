@@ -1,9 +1,8 @@
 import type { Doc } from '../store/store.ts';
 import { checksum } from '../checksum.ts';
-import { prepareWorkflow, preparePush, descriptionMark, settingMark, REFUSED_DESCRIPTIONS, REFUSED_SETTINGS, UNSTARTED, type Prepared } from '../entities/workflow.ts';
+import { prepareWorkflow, preparePush, UNSTARTED, type Prepared } from '../entities/workflow.ts';
 import { ON_N8N, sameTags, serverTags, tagsOf, withStoredTags } from '../entities/workflow-tags.ts';
-import { stripManagedMarker } from '../layout.ts';
-import { rawMessage } from '../n8n/base.ts';
+import { rawMessage } from '../n8n/client.ts';
 import { publishOrder } from './publish-order.ts';
 import type { RefUse } from './refs.ts';
 import { isPublished } from './verify.ts';
@@ -24,9 +23,9 @@ import type { Resource } from './state.ts';
 //
 // Two things cannot be sent in one go, and are completed as soon as what they wait for
 // is published: a call that closes a circle of new workflows (sent disabled), and an
-// error workflow (n8n 2.49+ refuses one that is not published).
+// error workflow (n8n refuses one that is not published).
 //
-// n8n 2.40+ starts triggers after it has answered, so everything that goes live is
+// n8n starts triggers after it has answered, so everything that goes live is
 // confirmed (ApplyRun.confirmStarted) before its row is done and before what depends on
 // it is sent. A start that is not confirmed is remembered (UNSTARTED) until one is: n8n
 // lists the workflow as published all the same, so no later plan or run could tell.
@@ -83,7 +82,7 @@ export async function readWorkflows(run: ApplyRun, rows: Resource[], docs: Map<s
     if (server) { servers.set(r.localId, server); continue; }
     if (r.action !== 'create') continue;
     // A create with an ID: n8n lost the workflow, or this plan made it in a run that
-    // stopped (maybe before it was moved into the project, where the list shows it).
+    // stopped, and it is not in n8nProjectId any more.
     try { servers.set(r.localId, await run.n8n.getWorkflow(String(mapped))); }
     catch (e: any) {
       if (e?.status !== 404) throw e;
@@ -103,8 +102,8 @@ export async function readWorkflows(run: ApplyRun, rows: Resource[], docs: Map<s
     // n8n does not list it: what the plan saw has to do.
     const live = server ? isPublished(server) : row.setActive === false;
     // The plan saw it running and the files want that, and n8n lists it as unpublished
-    // now: n8n does that to a workflow whose start it gives up on, and before 2.40 to one
-    // whose update it refuses. Saving it as a draft would leave it off.
+    // now: n8n does that to a workflow whose start it gives up on. Saving it as a draft
+    // would leave it off.
     const stopped = !!server && !live && row.setActive === undefined && row.action === 'update' && !!(doc.body as any)?.active;
     const start = unstarted[row.localId];
     const tagsOnly = !!server && !stopped && row.action === 'update' && row.setActive === undefined && !row.nodes?.length && row.fields?.join() === 'tags';
@@ -123,21 +122,18 @@ function credentialsOf(body: any): string[] {
 }
 
 // 1. A shell has no nodes, so it can be made before what it calls, and n8n cannot
-// publish it. Without a description: n8n 2.17 to about 2.41 refuse one here and take
-// it with the content.
-export async function createShells(run: ApplyRun, items: Map<string, Item>, listed: Map<string, any>): Promise<void> {
+// publish it. Its description comes with the content.
+export async function createShells(run: ApplyRun, items: Map<string, Item>): Promise<void> {
   for (const i of items.values()) {
     await run.attempt(i.row, async () => {
-      let place = i.created && i.id !== undefined && !listed.has(i.id);
       if (i.id === undefined) {
         if (i.row.action !== 'create') throw new Error('no n8n ID is recorded for it in this environment — run `n8c plan` again');
         const { name, staticData } = i.prepared.body;
         const shell = { name, nodes: [], connections: {}, settings: {}, ...(staticData === undefined ? {} : { staticData }) };
-        place = await run.create(i.row, { name }, (keep) => run.n8n.createWorkflow(shell, keep));
+        await run.create(i.row, { name }, (keep) => run.n8n.createWorkflow(shell, keep));
         i.id = run.mapping.workflows[i.row.localId];
       }
       if (i.adopted) await run.saveId('workflows', i.row.localId, i.id);
-      if (place && run.n8n.createsElsewhere) await run.call(i.row, () => run.n8n.placeWorkflow(i.id!));
     });
   }
 }
@@ -180,8 +176,6 @@ export async function sendWorkflows(run: ApplyRun, every: Map<string, Item>): Pr
       run.patiently(() => run.n8n.updateWorkflow(i.id!, body), (e) => HANDLER_NOT_READY.test(rawMessage(e))));
     i.server = { ...i.server, ...answer };
     i.sent = { cut: i.cut, handler };
-    await markDescription(run, i.row.localId, body.description);
-    await markSetting(run, i, body.settings?.timeSavedMode);
   };
 
   // What a workflow still lacks, as the end of "it is live …".
@@ -362,33 +356,8 @@ async function markStart(run: ApplyRun, i: Item, how: 'failed' | 'unclear' | und
   i.start = how;
 }
 
-// Remembers a description this n8n refused, and forgets it once n8n takes one.
-async function markDescription(run: ApplyRun, localId: string, description: unknown): Promise<void> {
-  const mark = run.n8n.descriptionRefused?.update && stripManagedMarker(description) !== '' ? descriptionMark(localId, description) : undefined;
-  const { [localId]: before, ...marks } = await run.ctx.getDefinitions(REFUSED_DESCRIPTIONS);
-  if (before === mark) return;
-  if (mark !== undefined) marks[localId] = mark;
-  await run.saveDefinitions(REFUSED_DESCRIPTIONS, marks);
-}
-
-// The same for a settings.timeSavedMode this n8n refused, where plan would list it again:
-// "fixed" means the same as no value. `theirs`: what n8n stores, which an editor before
-// 2.33 could write although the API refuses the key.
-async function markSetting(run: ApplyRun, i: Item, value: unknown): Promise<void> {
-  const localId = i.row.localId;
-  const theirs = i.server?.settings?.timeSavedMode;
-  const plain = (v: unknown) => (v === 'fixed' ? undefined : v);
-  const mark = run.n8n.timeSavedModeRefused && value !== undefined && plain(value) !== plain(theirs) ? settingMark(localId, value) : undefined;
-  // The client warns about every value it drops but the default, which n8n keeps here.
-  if (mark !== undefined && value === 'fixed') console.error(`  ⚠ workflow "${i.row.name}" keeps settings.timeSavedMode "${theirs}" on n8n: this n8n refuses the setting through its API (n8n takes it from 2.33 on), so n8c cannot set it to "fixed". \`n8c plan\` does not list it as a change again.`);
-  const { [localId]: before, ...marks } = await run.ctx.getDefinitions(REFUSED_SETTINGS);
-  if (before === mark) return;
-  if (mark !== undefined) marks[localId] = mark;
-  await run.saveDefinitions(REFUSED_SETTINGS, marks);
-}
-
-// 4. Archived, not deleted, where n8n can (from 2.15): an archived workflow can be
-// brought back. One that is archived already is deleted for good.
+// 4. Archived, not deleted: an archived workflow can be brought back. One that is
+// archived already is deleted for good.
 export async function deleteWorkflows(run: ApplyRun, rows: Resource[], items: Map<string, Item>, listed: Map<string, any>): Promise<void> {
   for (const row of rows) {
     await run.attempt(row, async () => {
@@ -399,7 +368,7 @@ export async function deleteWorkflows(run: ApplyRun, rows: Resource[], items: Ma
         const user = stillNamedBy(run, items, String(id));
         if (user) throw new Error(`not deleted, because ${user}`);
         await gone(async () => {
-          // n8n 2.49+ refuses to delete a published workflow, and does not finish
+          // n8n refuses to delete a published workflow, and does not finish
           // unpublishing it before it answers.
           if (isPublished(listed.get(String(id)) ?? {})) await run.change(row, 'workflows', String(id), () => run.n8n.deactivateWorkflow(String(id)));
           await run.change(row, 'workflows', String(id), () =>

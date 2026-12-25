@@ -211,6 +211,7 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
     throw new Error(`validation failed (${all.length}):\n` + all.map((p) => '  • ' + p).join('\n'));
   };
   if (forbiddenHost) refuse();
+  await ctx.n8n?.checkVersion?.(); // the lists below may fail without ending the plan
   if (tableIds.length && ctx.n8n) notices.push(...foreignTables(ctx, tableIds, tables.listed ?? await listTables(ctx, true)));
 
   // Baseline capture happens FIRST, right after the files are checked and before any
@@ -245,10 +246,7 @@ export async function computePlan(store: Store, root: string, ctx: EntityContext
   if (!credentialsListFailed) {
     try {
       serverFacts = await readServerFacts(ctx, { credentials: rawCredentials });
-      // A client that makes a new workflow outside the project first may lose its answer
-      // there, so what exists there already counts as well.
-      const workflows = ctx.n8n?.createsElsewhere ? (await ctx.n8n.listWorkflows({ everywhere: true })).map((w) => String(w.id)) : Object.keys(serverFacts.workflows);
-      known = { workflows, credentials: Object.keys(serverFacts.credentials) };
+      known = { workflows: Object.keys(serverFacts.workflows), credentials: Object.keys(serverFacts.credentials) };
     } catch { /* no baseline recorded this run */ }
   }
 

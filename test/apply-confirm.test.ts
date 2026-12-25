@@ -7,7 +7,7 @@ import type { FakeN8nVersion } from './helpers/fake-n8n.ts';
 import { apply, call, changes, deploy, environment, failOn, onError, onN8n, plan, project, ref, set, start, wf, writes, type Env } from './helpers/apply-harness.ts';
 import { node, workspace, type Workspace } from './helpers/workspace.ts';
 
-// n8n 2.40+ answers a publish before it has started the triggers. Where it reports how
+// n8n answers a publish before it has started the triggers. Where it reports how
 // that went (3.7+), apply waits for the report; elsewhere the CLI names what it could
 // not confirm.
 
@@ -349,8 +349,7 @@ test('a start that failed holds back only what n8n\'s copy names', () => on('3.8
 
 // ---- n8n ends otherwise than n8c asked ---------------------------------------------------
 
-// n8n unpublishes a workflow whose start it gives up on (and before 2.40, one whose update
-// it refuses). The files still want it to run.
+// n8n unpublishes a workflow whose start it gives up on. The files still want it to run.
 test('a live workflow that n8n lists as unpublished when its plan is applied again is published again, not saved as a draft', () => on('3.8', async (p, e) => {
   p.workflow('a', wf('A', [start]));
   await deploy(p.root, e);
@@ -395,7 +394,7 @@ test('a key that may not read the status: rows are done, asked once, and told as
 
 // ---- n8n without the status ----------------------------------------------------------
 
-for (const version of ['2.14', '2.22', '2.49', '3.3'] as const) {
+for (const version of ['2.49', '3.3'] as const) {
   test(`n8n ${version}: rows are done without a status, which is asked for once, and are told as unconfirmed`, () => on(version, async (p, e) => {
     p.workflow('x', wf('X', [start]));
     p.workflow('y', wf('Y', [start]));
@@ -424,7 +423,7 @@ const workflow = (w: Workspace, id: string, name: string, extra: any = {}): void
   w.write(`n8c/workflows/${id}/apply.ts`, `export default ${JSON.stringify(wf(name, [start, ...(extra.nodes ?? [])], { active: extra.active ?? true }))};\n`);
 };
 const stderr = (): string[] => (console.error as any).mock.calls.map((c: any) => c.arguments.join(' '));
-const specs = (w: Workspace): number => w.n8n.default.calls.filter((c) => c.path === '/api/v1/openapi.yml').length;
+const specs = (w: Workspace): number => w.n8n.default.definitionReads();
 
 test('the CLI: a workflow that does not start is a failed row and exit code 1', async (t) => {
   const w = await workspace(t, {}, { default: '3.8' });
@@ -437,7 +436,6 @@ test('the CLI: a workflow that does not start is a failed row and exit code 1', 
   assert.match(await w.cli('plan'), /A {2}\(triggers not started\)/);
   assert.match(said, /Apply complete: 1 applied, 1 failed\./);
   assert.equal(process.exitCode, 1);
-  assert.equal(specs(w), 0, 'all is known, so nothing is asked');
 });
 
 for (const [version, stated] of [['2.49', '2.49.0'], ['3.3', '3.3.0']] as const) {
@@ -456,35 +454,32 @@ for (const [version, stated] of [['2.49', '2.49.0'], ['3.3', '3.3.0']] as const)
     workflow(w, 'd', 'Draft', { active: false, nodes: [node('More')] });
     assert.equal((await w.cli('apply', '--force')).split('\n').at(-2), line('"B"'));
 
-    // Nothing that n8n runs: nothing to report, so the version is not read.
-    const before = specs(w);
+    // Nothing that n8n runs: nothing to report.
     workflow(w, 'd', 'Draft', { active: false });
     assert.doesNotMatch(await w.cli('apply', '--force'), /⚠/);
-    assert.equal(specs(w), before);
-    assert.equal(before, 2);
-  });
-}
-
-for (const version of ['2.14', '2.22'] as const) {
-  test(`the CLI: n8n ${version} does not state its version, so nothing is said`, async (t) => {
-    const w = await workspace(t, { n8nVersion: '2' }, { default: version });
-    workflow(w, 'a', 'A');
-    const said = await w.cli('apply', '--force');
-    assert.match(said, /Apply complete: 1 applied, 0 failed\./);
-    assert.doesNotMatch(said, /⚠/);
-    assert.equal(specs(w), 1);
+    assert.equal(specs(w), 1, 'read before the first request, and never again');
   });
 }
 
 // n8n 3.7 and later has the status. Where it answers 404 all the same, background publishing
 // is turned off there, and a publish that fails is refused.
-test('the CLI: only n8n 2.40 to 3.6 is told about; before and after, n8n checks a publish itself when it has no status', async (t) => {
-  const w = await workspace(t, { n8nVersion: '2' }, { default: '2.49' });
-  for (const [n, version, told] of [[1, '2.39.9', false], [2, '2.40.0', true], [3, '3.6.4', true], [4, '3.7.0', false], [5, '10.1.0', false]] as const) {
-    workflow(w, 'a', 'A', { nodes: [node(`Node ${n}`)] });
-    w.n8n.default.fail({ method: 'GET', path: /openapi\.yml$/ }, { status: 200, body: `info:\n  x-n8n-version: ${version}\npaths:\n` });
-    assert.equal((await w.cli('apply', '--force')).includes(`⚠ n8n ${version} does not report`), told, version);
-  }
+for (const [version, told] of [['2.49.0', true], ['3.6.4', true], ['3.7.0', false], ['10.1.0', false]] as const) {
+  test(`the CLI: only n8n up to 3.6 is told about; later n8n checks a publish itself when it has no status (${version})`, async (t) => {
+    const w = await workspace(t, {}, { default: '2.49' });
+    workflow(w, 'a', 'A');
+    w.n8n.default.fail({ method: 'GET', path: /openapi\.yml$/ }, { status: 200, body: `openapi: 3.0.0\ninfo:\n  x-n8n-version: ${version}\npaths:\n` });
+    assert.equal((await w.cli('apply', '--force')).includes(`⚠ n8n ${version} does not report`), told);
+  });
+}
+
+test('the CLI: nothing is said when the version could not be read, and it is not asked for again', async (t) => {
+  const w = await workspace(t, {}, { default: '2.49' });
+  workflow(w, 'a', 'A');
+  w.n8n.default.fail({ method: 'GET', path: /openapi\.yml$/ }, { status: 503 });
+  const said = await w.cli('apply', '--force');
+  assert.match(said, /Apply complete: 1 applied, 0 failed\./);
+  assert.doesNotMatch(said, /⚠/);
+  assert.equal(specs(w), 1);
 });
 
 test('the CLI: a key that may not read the status of an n8n that has one is told with n8n\'s refusal', async (t) => {

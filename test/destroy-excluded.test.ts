@@ -32,7 +32,7 @@ async function production(t: any, version: FakeN8nVersion, opts: { reportId?: bo
   return w;
 }
 
-for (const version of ['2.14', '3.3'] as FakeN8nVersion[]) {
+for (const version of ['2.49', '3.3'] as FakeN8nVersion[]) {
   test(`n8n ${version}: an excluded workflow on n8n with no ID here is not deleted by plan --destroy or apply --force --destroy, and the plan says why once`, async (t) => {
     const w = await production(t, version);
     const out = await w.cli('-e', 'prod', 'plan', '--destroy');
@@ -49,10 +49,9 @@ for (const version of ['2.14', '3.3'] as FakeN8nVersion[]) {
     assert.ok(report, 'Report is still on n8n');
     assert.equal(report.isArchived, false, 'Report is not archived');
     assert.ok(!fake.calls.some((c) => c.method !== 'GET' && c.path.includes('HandReport000001')), 'nothing was sent to Report');
-    // The workflow with another name goes as before: archived from 2.15, deleted before.
+    // The workflow with another name goes as before.
     const stray = fake.workflows.get('Stray00000000001');
-    if (version === '2.14') assert.equal(stray, undefined);
-    else assert.equal(stray?.isArchived, true);
+    assert.equal(stray?.isArchived, true);
   });
 
   test(`n8n ${version}: an excluded workflow whose ID is recorded here is left alone as before, with no notice`, async (t) => {

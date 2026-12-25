@@ -17,8 +17,8 @@ const changedLines = (a: string, b: string) => {
 test("setN8nVersion changes the one line and keeps its comment", () => {
   const out = setN8nVersion(EXAMPLE_YAML, "2.50.16");
   assertEquals(changedLines(EXAMPLE_YAML, out), [[
-    '  version: 2.49.9 # exact version; "latest" is rejected',
-    '  version: 2.50.16 # exact version; "latest" is rejected',
+    '  version: 2.49.9 # exact version, 2.49.0 or later; "latest" is rejected',
+    '  version: 2.50.16 # exact version, 2.49.0 or later; "latest" is rejected',
   ]]);
   const cfg = parseConfig(out);
   assertEquals(cfg.n8n.version, "2.50.16");
@@ -30,7 +30,7 @@ test("setN8nVersion keeps quotes, CRLF line ends and a key before version", () =
     const text = EXAMPLE_YAML.replace("version: 2.49.9", `version: ${q}2.49.9${q}`);
     const out = setN8nVersion(text, "2.50.16");
     assertEquals(changedLines(text, out).map(([, b]) => b), [
-      `  version: ${q}2.50.16${q} # exact version; "latest" is rejected`,
+      `  version: ${q}2.50.16${q} # exact version, 2.49.0 or later; "latest" is rejected`,
     ]);
   }
   const crlf = EXAMPLE_YAML.replaceAll("\n", "\r\n");
@@ -38,8 +38,8 @@ test("setN8nVersion keeps quotes, CRLF line ends and a key before version", () =
   assertEquals(out, setN8nVersion(EXAMPLE_YAML, "2.50.16").replaceAll("\n", "\r\n"));
 
   const moved = EXAMPLE_YAML.replace(
-    '  version: 2.49.9 # exact version; "latest" is rejected\n  domain: n8n.example.com',
-    '  domain: n8n.example.com\n  version: 2.49.9 # exact version; "latest" is rejected',
+    '  version: 2.49.9 # exact version, 2.49.0 or later; "latest" is rejected\n  domain: n8n.example.com',
+    '  domain: n8n.example.com\n  version: 2.49.9 # exact version, 2.49.0 or later; "latest" is rejected',
   ).replace(" # editor URL, webhook URL and nginx server name", "");
   assertEquals(parseConfig(setN8nVersion(moved, "2.50.16")).n8n.version, "2.50.16");
 });

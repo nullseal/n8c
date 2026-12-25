@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 // An in-memory n8n that answers through a `fetch` function, so tests run the real
-// clients (src/n8n/v2.ts, v3.ts) against it, and can run two instances with
+// client (src/n8n/client.ts) against it, and can run two instances with
 // different IDs side by side. It only defines things: importing it does nothing,
 // which matters because `node --test` also runs files under test/.
 //
@@ -12,7 +12,7 @@ import { isDeepStrictEqual } from 'node:util';
 // and transfers (any projectId or shared), folders, the credential schema endpoint,
 // and the keys allowed inside nodes, nodeGroups, pinData and settings.customTelemetryTags.
 
-export type FakeN8nVersion = '2.14' | '2.22' | '2.49' | '3.3' | '3.8';
+export type FakeN8nVersion = '2.48' | '2.49' | '3.3' | '3.8';
 // What becomes of one publication: a publish, or an update of a published workflow.
 export interface FakePublication {
   status?: 'published' | 'failed' | 'partial' | 'not_published' | 'in_progress'; // how it ends (default published); in_progress: never
@@ -34,7 +34,8 @@ export interface FakeN8n {
   // Every other one ends published. Only the status endpoint tells: the publish and the
   // update answer 200, and the workflow lists as published, whatever happens.
   nextPublications(name: string, ...ends: FakePublication[]): void;
-  calls: { method: string; path: string; body?: any }[];
+  calls: { method: string; path: string; body?: any }[]; // without the reads of the API definition
+  definitionReads(): number;          // how often its API definition was asked for
   // The next `times` matching calls (default 1; Infinity for all) fail. 'lost-before': throws, nothing happened.
   // 'lost-after': the change is made, then the answer is lost (throws).
   fail(match: { method: string; path: RegExp }, how: FakeFailure, times?: number): void;
@@ -44,30 +45,27 @@ export interface FakeN8n {
 // schemas, settings, nodeGroups, /publish, the error workflow check on update, the
 // 409 on deleting a published workflow), except that Cron and Interval still start
 // runs. Where a comment below says 3.3, 2.49 does the same unless it says otherwise.
+// 2.48 stands for every n8n that n8c refuses: its API definition states no version, as
+// n8n before 2.49.0 answers (checked live at 2.48.8). Nothing else of it is modelled,
+// since n8c sends it nothing else: the rest answers as 2.49.
 // 3.8 is 3.3 plus GET /workflows/{id}/publication-status (checked live at 3.8.0).
-const VERSIONS: FakeN8nVersion[] = ['2.14', '2.22', '2.49', '3.3', '3.8'];
+const VERSIONS: FakeN8nVersion[] = ['2.48', '2.49', '3.3', '3.8'];
 // What n8n states in its openapi.yml, from 2.49.0 on.
 const STATED: Partial<Record<FakeN8nVersion, string>> = { '2.49': '2.49.0', '3.3': '3.3.0', '3.8': '3.8.0' };
+const DEFINITION = '/api/v1/openapi.yml';
 const PAGE = 100; // n8n's default page size for the Public API lists
 const ID_LENGTH = 16; // n8n's IDs are 16-character nanoids
-// The keys n8n's workflow schema takes (2.x: additionalProperties false; 3.3: a
-// strict object). `description` depends on the version, see descriptionAllowed;
-// nodeGroups is 3.3 only.
-const WORKFLOW_KEYS = ['name', 'nodes', 'connections', 'settings', 'staticData', 'pinData'];
+// The keys n8n's workflow schema takes (a strict object).
+const WORKFLOW_KEYS = ['name', 'nodes', 'connections', 'settings', 'staticData', 'pinData', 'description', 'nodeGroups'];
 const WORKFLOW_REQUIRED = ['name', 'nodes', 'connections', 'settings'];
-// Marked read-only in the schema, so n8n refuses them by name; 3.3 adds activeVersionId.
-const READ_ONLY = ['id', 'active', 'createdAt', 'updatedAt', 'isArchived', 'versionId', 'triggerCount', 'meta', 'tags', 'activeVersion'];
+// Marked read-only in the schema, so n8n refuses them by name.
+const READ_ONLY = ['id', 'active', 'createdAt', 'updatedAt', 'isArchived', 'versionId', 'triggerCount', 'meta', 'tags', 'activeVersion', 'activeVersionId'];
 // What each settings key takes, in the order n8n's schema lists them: a type, or the
-// strings allowed. Both lines refuse any other key; 3.3 takes more keys than 2.x.
+// strings allowed. n8n refuses any other key.
 type SettingRule = 'boolean' | 'number' | 'string' | 'string|null' | 'array' | string[];
 const SAVE_DATA = ['all', 'none'];
 const CALLER_POLICIES = ['any', 'none', 'workflowsFromAList', 'workflowsFromSameOwner'];
-const SETTINGS_2X: Record<string, SettingRule> = {
-  saveExecutionProgress: 'boolean', saveManualExecutions: 'boolean', saveDataErrorExecution: SAVE_DATA, saveDataSuccessExecution: SAVE_DATA,
-  executionTimeout: 'number', errorWorkflow: 'string', timezone: 'string', executionOrder: 'string',
-  callerPolicy: CALLER_POLICIES, callerIds: 'string', timeSavedPerExecution: 'number', availableInMCP: 'boolean',
-};
-const SETTINGS_33: Record<string, SettingRule> = {
+const SETTINGS: Record<string, SettingRule> = {
   saveExecutionProgress: 'boolean', saveManualExecutions: 'boolean', saveDataErrorExecution: SAVE_DATA, saveDataSuccessExecution: SAVE_DATA,
   executionTimeout: 'number', errorWorkflow: 'string', timezone: 'string', executionOrder: 'string',
   binaryMode: ['separate', 'combined'], engineType: 'string|null', callerPolicy: CALLER_POLICIES, callerIds: 'string',
@@ -101,8 +99,6 @@ type Reply = { status: number; body?: unknown };
 const ok = (body: unknown): Reply => ({ status: 200, body });
 const badRequest = (message: string): Reply => ({ status: 400, body: { message } });
 const notFound = (): Reply => ({ status: 404, body: { message: 'Not Found' } });
-// 2.x routes GET /workflows/{id}/{versionId}, so a POST to an action it lacks matches that path.
-const postNotAllowed = (): Reply => ({ status: 405, body: { message: 'POST method not allowed' } });
 // Projects (and so sharing and transfers) and folders are not modelled: a request
 // that needs one is a missing rule, never a silent pass that leaves everything in
 // one place.
@@ -125,6 +121,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   const tags: FakeN8n['tags'] = new Map();
   const dataTables = new Map<string, any>();
   const calls: FakeN8n['calls'] = [];
+  let definitionReads = 0;
   // The nodes of every saved version, by versionId: 3.3's error workflow check reads
   // the published version, which can differ from the saved nodes. A copy, so a test
   // that edits a row in place does not rewrite its history.
@@ -147,29 +144,18 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   const now = (): string => new Date((clock = Math.max(Date.now(), clock + 1))).toISOString();
 
   const atLeast = (v: FakeN8nVersion) => VERSIONS.indexOf(opts.version) >= VERSIONS.indexOf(v);
-  // 2.14 has no workflow descriptions at all; 2.22 takes one on update only; 3.3 on both.
-  const descriptionAllowed = (creating: boolean) => atLeast(creating ? '2.49' : '2.22');
-
-  const readOnly = atLeast('2.49') ? [...READ_ONLY, 'activeVersionId'] : READ_ONLY;
-  const allowedKey = (k: string, creating: boolean) =>
-    WORKFLOW_KEYS.includes(k) || (k === 'description' && descriptionAllowed(creating)) || (k === 'nodeGroups' && atLeast('2.49'));
 
   // The same checks n8n's request validator makes, in its order, before any handler runs.
   function checkWorkflowBody(body: unknown, creating: boolean): Reply | undefined {
     if (!isObject(body)) return badRequest('request/body must be object');
     const where = `${creating ? 'POST' : 'PUT'} /api/v1/workflows`;
-    // 3.3 takes projectId on create. 2.22's create schema lists it too; the fake
-    // still answers it there, as on 2.14, as an unknown key.
-    if (creating && atLeast('2.49') && 'projectId' in body) return noProjects(where);
-    // shared names projects: 3.3 drops it, 2.x hands it to the database as it is.
+    if (creating && 'projectId' in body) return noProjects(where);
+    // shared names projects, and n8n drops it.
     if ('shared' in body) return noProjects(where);
-    if (atLeast('2.49') && 'parentFolderId' in body) return notModelled('folders', where);
-    for (const k of readOnly) if (k in body) return badRequest(`request/body/${k} is read-only`);
-    const unknown = Object.keys(body).filter((k) => !allowedKey(k, creating));
-    if (unknown.length) {
-      // 2.x validates with OpenAPI, 3.3 with zod, and they word it differently.
-      return badRequest(atLeast('2.49') ? `request/body ${unrecognized(unknown)}` : 'request/body must NOT have additional properties');
-    }
+    if ('parentFolderId' in body) return notModelled('folders', where);
+    for (const k of READ_ONLY) if (k in body) return badRequest(`request/body/${k} is read-only`);
+    const unknown = Object.keys(body).filter((k) => !WORKFLOW_KEYS.includes(k));
+    if (unknown.length) return badRequest(`request/body ${unrecognized(unknown)}`);
     for (const k of WORKFLOW_REQUIRED) if (!(k in body)) return badRequest(`request/body must have required property '${k}'`);
     if (!Array.isArray(body.nodes) || !body.nodes.every(isObject)) return badRequest('request/body/nodes must be array of objects');
     const settingsRefused = checkSettings(body.settings);
@@ -179,34 +165,31 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     }
     return undefined;
   }
-  // What 2.x (ajv) or 3.3 (zod) says of a settings value its rule refuses.
+  // What n8n (zod) says of a settings value its rule refuses.
   function settingProblem(value: unknown, rule: SettingRule): string | undefined {
     if (Array.isArray(rule)) {
       if (typeof value === 'string' && rule.includes(value)) return undefined;
       const expected = rule.map((r) => `'${r}'`).join(' | ');
-      if (!atLeast('2.49')) return typeof value === 'string' ? `must be equal to one of the allowed values: ${rule.join(', ')}` : 'must be string';
       return typeof value === 'string' ? `Invalid enum value. Expected ${expected}, received '${value}'` : `Expected ${expected}, received ${zodType(value)}`;
     }
     if (rule === 'string|null' && value === null) return undefined;
     const type = rule === 'string|null' ? 'string' : rule;
     if (zodType(value) === type) return undefined;
-    return atLeast('2.49') ? `Expected ${type}, received ${zodType(value)}` : `must be ${type}`;
+    return `Expected ${type}, received ${zodType(value)}`;
   }
   function checkSettings(settings: unknown): Reply | undefined {
     const at = 'request/body/settings';
-    if (!isObject(settings)) return badRequest(atLeast('2.49') ? `${at} Expected object, received ${zodType(settings)}` : `${at} must be object`);
-    const rules = atLeast('2.49') ? SETTINGS_33 : SETTINGS_2X;
-    const unknown = Object.keys(settings).filter((k) => !Object.hasOwn(rules, k));
-    // ajv reports an unknown key before a wrong value; zod reports it after.
-    if (unknown.length && !atLeast('2.49')) return badRequest(`${at} must NOT have additional properties`);
-    for (const [k, rule] of Object.entries(rules)) {
+    if (!isObject(settings)) return badRequest(`${at} Expected object, received ${zodType(settings)}`);
+    const unknown = Object.keys(settings).filter((k) => !Object.hasOwn(SETTINGS, k));
+    // An unknown key is reported after a wrong value.
+    for (const [k, rule] of Object.entries(SETTINGS)) {
       const problem = k in settings ? settingProblem(settings[k], rule) : undefined;
       if (problem) return badRequest(`${at}/${k} ${problem}`);
     }
     return unknown.length ? badRequest(`${at} ${unrecognized(unknown)}`) : undefined;
   }
   const keptSettings = (settings: Record<string, any>) =>
-    (atLeast('2.49') ? Object.fromEntries(Object.entries(settings).filter(([k]) => !SETTINGS_DROPPED.includes(k))) : settings);
+    Object.fromEntries(Object.entries(settings).filter(([k]) => !SETTINGS_DROPPED.includes(k)));
 
   // n8n's WorkflowHelpers.removeDefaultValues, which an update runs on the merged
   // settings (a create does not): a value at n8n's default is not stored.
@@ -216,7 +199,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     if (out.executionTimeout === -1) delete out.executionTimeout; // n8n's default timeout
     if (!out.credentialResolverId) delete out.credentialResolverId;
     // 3.3 redacts callers' executions unless told not to, so true is the default.
-    if (atLeast('2.49') && out.redactCallerExecutions === true) delete out.redactCallerExecutions;
+    if (out.redactCallerExecutions === true) delete out.redactCallerExecutions;
     return out;
   }
 
@@ -345,7 +328,6 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     ('data' in body && !isObject(body.data) ? badRequest('request/body/data must be object') : undefined);
   function createCredential(body: unknown): Reply {
     if (!isObject(body)) return badRequest('request/body must be object');
-    // 2.14 ignores projectId here and 2.22 honours it; neither is modelled.
     if ('projectId' in body) return noProjects('POST /api/v1/credentials');
     for (const k of ['name', 'type', 'data']) if (!(k in body)) return badRequest(`request/body must have required property '${k}'`);
     const refused = checkCredentialData(body);
@@ -382,7 +364,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     return 'versionId' in body && 'nodes' in body ? ok(one(body)) : reply;
   }
   // n8n answers any refusal of a create with the same 409: a name that is taken, empty or
-  // longer than 24 characters (checked live at 2.7.5, 2.50.20, 3.0.0 and 3.8.2).
+  // longer than 24 characters (checked live at 2.50.20, 3.0.0 and 3.8.2).
   function createTag(body: any): Reply {
     const name = String(body?.name).trim();
     if (name === '' || [...name].length > 24 || [...tags.values()].some((t) => t.name === name)) return { status: 409, body: { message: 'Tag already exists' } };
@@ -391,7 +373,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     tags.set(tag.id, tag);
     return { status: 201, body: tag };
   }
-  // Data tables, as answered live by 2.7.5, 2.50.20, 3.0.0 and 3.8.2. The columns of an
+  // Data tables, as answered live by 2.50.20, 3.0.0 and 3.8.2. The columns of an
   // answer come in no order: `index` gives it. No answer here ever holds rows.
   const TYPES = ['string', 'number', 'boolean', 'date'];
   const publicTable = ({ rows: _rows, ...t }: any) => ({ ...t, columns: [...t.columns].sort((a: any, b: any) => (a.name < b.name ? -1 : 1)) });
@@ -413,8 +395,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
       if (refused) return refused;
       const lower = body.columns.map((c: any) => c.name.toLowerCase());
       if (new Set(lower).size !== lower.length) return { status: 500, body: { message: 'Internal server error' } };
-      // n8n before 2.18 ignores projectId.
-      const projectId = (atLeast('2.22') ? body.projectId : undefined) ?? 'personal';
+      const projectId = body.projectId ?? 'personal';
       if (taken(name, projectId)) return conflict(`Data table with name '${name}' already exists in this project`);
       const t = now();
       const table = { id: newId(), name, projectId, createdAt: t, updatedAt: t, rows: [], columns: body.columns.map((c: any, index: number) => ({ id: newId(), name: c.name, type: c.type, index })) };
@@ -428,9 +409,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
       Object.assign(table, { name: body.name, updatedAt: now() });
       return ok(publicTable(table));
     }
-    // The column endpoints arrived in 2.19.
     if (action === 'columns' && column === undefined && method === 'POST') {
-      if (!atLeast('2.22')) return { status: 404, body: { message: 'not found' } };
       if (!table) return { status: 404, body: { message: `Could not find the data table: '${id}'` } };
       const refused = columnRefusal(body);
       if (refused) return refused;
@@ -480,7 +459,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
       id: newId(), name: body.name, active: false, activeVersionId: null, isArchived: false,
       nodes: withServerIds(body.nodes), connections: body.connections, settings: keptSettings(body.settings),
       staticData: body.staticData ?? null, pinData: body.pinData ?? null, description: body.description ?? null,
-      ...(atLeast('2.49') ? { nodeGroups: body.nodeGroups ?? [] } : {}),
+      nodeGroups: body.nodeGroups ?? [],
       createdAt: t, updatedAt: t, versionId: randomUUID(), tags: [],
     };
     workflows.set(row.id, row);
@@ -493,10 +472,8 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     if (refused) return refused;
     if (!row) return notFound();
     if (row.isArchived) return badRequest('Cannot update an archived workflow.');
-    if (atLeast('2.49')) {
-      const refused = errorWorkflowRefusal(row, body.settings);
-      if (refused) return refused;
-    }
+    const noHandler = errorWorkflowRefusal(row, body.settings);
+    if (noHandler) return noHandler;
     // A new version only when the graph changes, compared as sent, before the
     // server adds node ids: a rename or a settings change keeps the versionId.
     const changed = (k: string) => k in body && !isDeepStrictEqual(body[k], row[k]);
@@ -512,16 +489,11 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     for (const k of ['description', 'staticData', 'pinData', 'nodeGroups']) if (k in body) row[k] = body[k];
     if (row.activeVersionId == null) return ok(row);
     // Saving a published workflow publishes the saved version too, and a refusal
-    // leaves the new content saved. 2.x marks the new version published before it
-    // checks it, so it stays marked; 3.3 checks first and keeps the old one.
-    if (!atLeast('2.49')) Object.assign(row, { activeVersionId: row.versionId, active: true });
+    // leaves the new content saved and the old version published.
     return publish(row);
   }
 
   function archiveWorkflow(row: any): Reply {
-    // Before 2.15 the path matches GET /workflows/{id}/{versionId} instead, so n8n
-    // answers 405 whether or not the workflow exists.
-    if (!atLeast('2.22')) return postNotAllowed();
     if (!row) return notFound();
     // The Public API archives with skipArchived: archiving again answers the row as it is.
     if (row.isArchived) return ok(row);
@@ -533,8 +505,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
 
   function deleteWorkflow(id: string, row: any): Reply {
     if (!row) return notFound();
-    // 3.3 refuses to delete a published workflow; 2.x deletes it.
-    if (atLeast('2.49') && row.activeVersionId != null) return { status: 409, body: { message: 'Cannot delete a published workflow. Unpublish it before deleting.' } };
+    if (row.activeVersionId != null) return { status: 409, body: { message: 'Cannot delete a published workflow. Unpublish it before deleting.' } };
     workflows.delete(id);
     return ok(row);
   }
@@ -556,8 +527,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     if (method === 'GET' && action === 'publication-status') return publicationStatus(id, row);
     if (action === 'tags') return workflowTags(method, row, body);
     if (method !== 'POST') return undefined;
-    // /activate and /deactivate on every version; /publish and /unpublish from 3.x.
-    if ((action === 'publish' || action === 'unpublish') && !atLeast('2.49')) return postNotAllowed();
+    // n8n still serves the older names, /activate and /deactivate.
     if (action === 'activate' || action === 'publish') return row ? publish(row) : notFound();
     if (action === 'deactivate' || action === 'unpublish') return row ? unpublish(row) : notFound();
     if (action === 'archive') return archiveWorkflow(row);
@@ -580,13 +550,11 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
   function route(method: string, path: string, body: unknown): Reply {
     const noRule: Reply = { status: 404, body: { message: `fake n8n has no rule for ${method} ${path}` } };
     const url = new URL(path, 'http://fake');
-    if (method === 'GET' && path === '/api/v1/openapi.yml') {
+    if (method === 'GET' && path === DEFINITION) {
       const stated = STATED[opts.version];
       return ok(`openapi: 3.0.0\ninfo:\n  title: n8n Public API\n  version: 1.1.1\n${stated ? `  x-n8n-version: ${stated}\n` : ''}servers:\n  - url: /api/v1\npaths:\n  /audit: {}\n`);
     }
     const t = url.pathname.match(/^\/api\/v1\/data-tables(?:\/([^/]+))?(?:\/([^/]+))?(?:\/([^/]+))?$/);
-    // 2.x validates the query as it was sent (live at 2.14.2).
-    if (t && !atLeast('2.49') && url.search.includes(':')) return badRequest("Parameter 'sortBy' must be url encoded. Its value may not contain reserved characters.");
     if (t) return routeDataTables(method, t[1], t[2], t[3], url.searchParams, body) ?? noRule;
     const m = url.pathname.match(/^\/api\/v1\/(workflows|credentials|tags)(?:\/([^/]+))?(?:\/([^/]+))?$/);
     if (!m) return noRule;
@@ -625,7 +593,8 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
     // Parsed twice: what `calls` shows never shares an object with a stored row.
     const parse = () => (typeof raw === 'string' && raw !== '' ? JSON.parse(raw) : undefined);
     const body = parse();
-    calls.push(body === undefined ? { method, path } : { method, path, body: parse() });
+    if (path === DEFINITION) definitionReads++;
+    else calls.push(body === undefined ? { method, path } : { method, path, body: parse() });
     const how = takeFailure(method, path);
     if (how === 'lost-before') throw lost('before', method, path);
     let reply: Reply;
@@ -640,6 +609,7 @@ export function fakeN8n(opts: { base: string; version: FakeN8nVersion; idPrefix:
 
   return {
     nextPublications: (name, ...ends) => { scripted.set(name, [...(scripted.get(name) ?? []), ...ends]); },
+    definitionReads: () => definitionReads,
     base, fetch: fakeFetch as typeof fetch, workflows, credentials, tags, dataTables, calls,
     fail(match, how, times = 1) {
       if (!(Number.isInteger(times) || times === Infinity) || times < 1) throw new Error(`fake n8n: fail() times must be a positive whole number or Infinity, not ${times}`);

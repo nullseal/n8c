@@ -10,7 +10,7 @@ import { readTree } from '../src/engine/apply.ts';
 import { checksum } from '../src/checksum.ts';
 import { MemoryStore } from '../src/store/memory.ts';
 import { SqliteStore } from '../src/store/sqlite.ts';
-import { createN8nClient } from '../src/n8n/index.ts';
+import { N8nClient } from '../src/n8n/index.ts';
 import { createVars } from '../src/vars.ts';
 import { fakeN8n, type FakeN8n } from './helpers/fake-n8n.ts';
 
@@ -47,7 +47,7 @@ function environment(name: string, idPrefix: string, vars: Record<string, string
   const store = new MemoryStore();
   const ctx: any = {
     env: name, encrypted: false, isDefaultEnv: name === 'default',
-    n8n: createN8nClient('3', fake.base, 'test-key', fake.fetch),
+    n8n: new N8nClient(fake.base, 'test-key', fake.fetch),
     n8nHost: new URL(fake.base).host, databaseId: `db-${name}`,
     files: { env: name, vars: createVars(vars, name === 'default' ? '.env' : `.env.${name}`) },
     getDefinitions: (k: string) => store.getDefinitions(name, k),

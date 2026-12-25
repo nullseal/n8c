@@ -12,7 +12,7 @@ import { workspace, node, type Workspace } from './helpers/workspace.ts';
 // Workflow tags: names in a workflow's metadata.json, set on n8n by apply. No `tags`
 // there means n8n's are left alone; an empty list means none.
 
-const VERSIONS: FakeN8nVersion[] = ['2.14', '2.22', '2.49', '3.3', '3.8'];
+const VERSIONS: FakeN8nVersion[] = ['2.49', '3.3', '3.8'];
 const row = (s: State, localId: string) => s.resources.find((r) => r.localId === localId)!;
 const errorsOf = (s: State) => Object.fromEntries(s.applied!.failed.map((f) => [f.localId, f.error]));
 const run = async (body: (p: ReturnType<typeof project>) => Promise<void>) => { const p = project(); try { await body(p); } finally { p.done(); } };

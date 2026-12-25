@@ -106,7 +106,7 @@ test('a deployed src/<unit> plans as noop until its source changes', async () =>
 
 // `pull` (and `restore`) rewrite a workflow into the single-file layout. Before the
 // fix the unit was inlined only in the nodes/ layout, so from then on a unit edit
-// planned as noop and never deployed (seen live at 2.48.6 and 3.3.0).
+// planned as noop and never deployed (seen live at 3.3.0).
 test('after a pull rewrites the workflow into one apply.ts, a unit edit still plans and deploys', async () => {
   const { root, nroot } = project();
   try {

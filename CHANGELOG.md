@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.11.0
+
+n8c supports n8n 2.49 and later, and 3.x. n8c 0.10.0 is the last version for older n8n.
+
+### Upgrading from 0.10.0: what you will notice
+
+- **An n8n older than 2.49 is refused.** `plan`, `apply`, `pull`, `restore` and every other command
+  that talks to n8n stops before it sends or changes anything, with
+  `n8n at <host> is older than 2.49 (…): n8c supports n8n 2.49 and later.` Upgrade n8n first, or stay
+  on n8c 0.10.0.
+- **`"n8nVersion": "2"` and `"3"` now mean the same.** Nothing has to change in `n8c.config.json`. With
+  `"2"`, n8c now publishes through `/publish` and creates workflows and credentials directly in
+  `n8nProjectId`, so the API key no longer needs the scopes `workflow:move` and `credential:move`.
+- **Finish a stopped `apply` with 0.10.0 before you upgrade** if the project has `"n8nVersion": "2"`
+  and `n8nProjectId`. Resumed with 0.11.0, a workflow or credential that was made but not yet moved
+  can stay in the API key's personal project, or be made a second time.
+- A description or `settings.timeSavedMode` that an older n8n had refused may show up once in `plan`:
+  the records of those refusals are no longer read.
+- **On the server, `n8c ctl install` refuses an `n8n.version` older than 2.49.0.** A host that n8c
+  installed with an older n8n keeps `status`, `backup`, `restore` and `rollback`; move it on with
+  `sudo n8c ctl upgrade <version>`.
+
+### Changed
+
+- **n8c reads n8n's version before its first request**, once for each n8n, from the API definition
+  that n8n serves without a key (`/api/v1/openapi.yml`; n8n states its version there from 2.49.0
+  on). A version below 2.49, or a definition without one, is refused. When the definition cannot be
+  read at all, n8c goes on and the request itself decides.
+- `n8c ctl upgrade` refuses a target older than 2.49.0, and `n8c ctl adopt` and `n8c ctl export`
+  refuse an n8n older than 2.49.0 that runs on the host.
+
+### Removed
+
+- Everything that served only n8n before 2.49: publishing through `/activate` and `/deactivate`,
+  creating in the personal project and moving into `n8nProjectId`, sending a workflow again without
+  its description or without `settings.timeSavedMode`, and deleting a workflow for good where n8n
+  had no archive.
+
+### Known limits
+
+- While n8n is still starting, it answers with its editor page instead of the API definition. n8c
+  then cannot read the version, does not refuse, and the command fails on its first real request.
+- `n8c ctl rollback` still goes back to a backup of an n8n older than 2.49.0; `install` then
+  refuses that host's config until `upgrade` has moved it on.
+- Tried live on n8n 2.49.0, 2.50.20 and 3.8.2, and the refusal on 2.48.8. The server commands were
+  tried on Ubuntu 24.04 (x86_64) in Docker.
+
 ## 0.10.0
 
 ### Upgrading from 0.9.2: what you will notice

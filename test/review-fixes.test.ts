@@ -19,27 +19,31 @@ test('a plan whose N8N_BASE names a forbidden host asks that host nothing before
     p.workflow('main', wf('Main', [start]));
     p.overlay('staging', "export default { forbid: ['staging.example.com'] };\n");
     await assert.rejects(plan(p.root, e), /N8N_BASE: its host holds "staging\.example\.com"/);
-    assert.deepEqual(e.fake.calls.map((c) => `${c.method} ${c.path}`), [], 'not even a read: it carries the API key');
+    assert.deepEqual([e.fake.calls, e.fake.definitionReads()], [[], 0], 'not even a read: it carries the API key');
   } finally { p.done(); }
 });
 
-test('apply checks N8N_BASE against the forbid of the overlay as it is now, before any request: forbid is not part of the plan\'s checksum', async (t) => {
+test('apply and restore --apply check N8N_BASE against the forbid of the overlay as it is now, before any request: forbid is not part of the plan\'s checksum', async (t) => {
   const w = await workspace(t);
   w.write('n8c/workflows/main/metadata.json', '{ "name": "Main" }\n');
   w.write('n8c/workflows/main/apply.ts', "export default { name: 'Main', nodes: [], connections: {} };\n");
+  await w.cli('apply', '--force');
+  const [release] = await w.store('default', (s) => s.listVersions('workflows'));
   await w.cli('plan');
   w.write('n8c.overlay.default.ts', "export default { forbid: ['def.example.com'] };\n");
   const from = w.n8n.default.calls.length;
-  for (const args of [[], ['--no-verify']]) {
-    assert.match(await w.fails('apply', ...args), /N8N_BASE: its host holds "def\.example\.com", which n8c\.overlay\.default\.ts forbids/);
+  const reads = w.n8n.default.definitionReads();
+  for (const args of [['apply'], ['apply', '--no-verify'], ['restore', release.versionId, '--apply']]) {
+    assert.match(await w.fails(...args), /N8N_BASE: its host holds "def\.example\.com", which n8c\.overlay\.default\.ts forbids/);
   }
   assert.deepEqual(w.n8n.default.calls.slice(from).map((c) => `${c.method} ${c.path}`), [], 'not even a read: it carries the API key');
+  assert.equal(w.n8n.default.definitionReads(), reads);
 });
 
 test('a credential mapped in the oldest form, a bare n8n ID, is planned as what apply does with it, and never made twice', async () => {
   const p = project();
   try {
-    const e = environment('2.22', { projectId: 'P1' });
+    const e = environment('2.49', { projectId: 'P1' });
     p.credential('api', cred);
     p.workflow('main', wf('Main', [start, using()]));
     await deploy(p.root, e);

@@ -203,7 +203,7 @@ Postgres and qdrant. Keep `memoryHigh` below `memoryMax`.
 
 | Key | Meaning | Allowed | Refused |
 |---|---|---|---|
-| `n8n.version` | Exact n8n version from npm | `X.Y.Z`, for example `2.49.9` | `latest`, ranges |
+| `n8n.version` | Exact n8n version from npm, 2.49.0 or later | `X.Y.Z`, for example `2.49.9` | `latest`, ranges, a version older than 2.49.0 (refused by `install`) |
 | `n8n.domain` | Editor URL, webhook URL (always `https://<domain>/`), nginx server name | Lowercase host name with a dot | Capitals, no dot, underscores, an IP address |
 | `n8n.port` | n8n's port, on `n8n.listenAddress` | 1 to 65535. Default 5678 | |
 | `n8n.listenAddress` | The one address n8n listens on | A literal IPv4 address. Default `127.0.0.1`. Setup A: `<private IP>`. `0.0.0.0` (all interfaces) is allowed, with a `WARN` line in `install` and `status` | Host names, IPv6, CIDR, a port, spaces, leading zeros; with the `nginx` block anything but `127.0.0.1` |
@@ -637,6 +637,8 @@ anything`. Exit 1, nothing changed. Fix every problem listed, then run again.
 | `port <N> (<component>) is in use, but n8c did not install <component>` | Something else listens on that port |
 | `<component> is already on this host (<where>), but n8c did not install it` | Postgres, qdrant, n8n or (setup B) nginx is there already. `install` has no flag to take it over; for n8n with its Postgres, and for qdrant, see [adopt.md](adopt.md) |
 | `n8n <version> is installed but the config says ...` (or qdrant) | Another version is installed. `install` never changes it |
+| `n8n.version in <path> is X, and n8c ctl supports n8n 2.49.0 and later; ...` | Set `n8n.version` to 2.49.0 or a later version |
+| `n8n X is installed, and n8c ctl supports n8n 2.49.0 and later; ...` | n8c installed this n8n when it still supported that version. Move it on with `sudo n8c ctl upgrade <version>` ([upgrade-rollback.md](upgrade-rollback.md)) |
 | `Node.js <version> is installed, but n8n <version> needs Node.js <N> ...` | A Node.js of another major. `install` does not replace an existing Node.js |
 | `<file> already has apt get Node.js from deb.nodesource.com ...` | Node.js is missing or too old, and a second NodeSource source would break `apt-get update`. Install or update `nodejs` from the source that is there, or remove that file |
 | `n8n <version> is not in the npm registry` | With a Node.js installed, preflight asks the registry which Node.js the n8n version needs |

@@ -355,6 +355,9 @@ const REFUSED: [string, HostOptions, ((h: ExportHost) => void) | null, string[]]
     h.on("readlink -f /home/node/.n8n", { stdout: "/root/private\n" });
     h.files.set("/root/private/config", "{}");
   }, ["/home/node/.n8n is a link to /root/private", "belongs to root"]],
+  ["an n8n older than 2.49.0", {}, (h) => h.files.set(`${h.pkg}/package.json`, '{"name":"n8n","version":"2.48.8"}'), [
+    "n8n 2.48.8 runs here, and n8c ctl supports n8n 2.49.0 and later; upgrade this n8n to 2.49.0 or a later version, the way it was installed, and run export again",
+  ]],
   ["a full disk", {}, (h) => h.on(/^df /, { stdout: "F 1 U A C M\n/dev/x 9 9 10 99% /\n" }), ["not enough free disk on / for an export"]],
 ];
 

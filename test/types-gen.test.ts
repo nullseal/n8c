@@ -143,8 +143,8 @@ export const files: Same<GenFiles, FileContext> = true;
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('jsonSchemaToTs: properties plus a top-level allOf if/then/else keep their fields (n8n 2.22 httpHeaderAuth)', () => {
-  // n8n 2.22.5 adds the allowedDomains rule as a conditional allOf next to the
+test('jsonSchemaToTs: properties plus a top-level allOf if/then/else keep their fields (n8n\'s httpHeaderAuth)', () => {
+  // n8n adds the allowedDomains rule as a conditional allOf next to the
   // properties; the fields must come out the same as without it. The conditional
   // requirement itself stays unexpressed.
   const props = {

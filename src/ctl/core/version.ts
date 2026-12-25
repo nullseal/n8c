@@ -16,3 +16,12 @@ export function compareVersions(a: Version3, b: Version3): number {
   for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] - b[i];
   return 0;
 }
+
+/** The oldest n8n that `n8c ctl` installs, upgrades to, adopts and exports. */
+export const OLDEST_N8N = "2.49.0";
+
+/** Whether `version` is an exact n8n version older than OLDEST_N8N. One that is not exact is not judged here. */
+export function n8nTooOld(version: string): boolean {
+  const v = parseVersion(version);
+  return v !== null && compareVersions(v, parseVersion(OLDEST_N8N)!) < 0;
+}

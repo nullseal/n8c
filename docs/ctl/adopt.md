@@ -332,6 +332,7 @@ changed. Every problem is printed at once. Problems that `install` would have to
 | `nothing to adopt: this host is already managed by n8c ctl …` (exit 0) | Nothing. Use `install`, `status` and the other commands. To take over a qdrant on such a host, start it and add the `qdrant` block (section 8) |
 | `adopt must run as root (use sudo)` | Run it with `sudo` |
 | `no running n8n was found; …` | Start n8n: its settings are read from the running process |
+| `n8n X runs here, and n8c ctl supports n8n 2.49.0 and later; …` | Upgrade that n8n to 2.49.0 or later first, the way it was installed, then run adopt again |
 | `could not see whether n8n runs …`, `the environment of n8n … could not be read …`, `the user that n8n runs as could not be read …`, `adopt could not see the address …` | n8n was starting or stopping, or the host is too busy. Run adopt again |
 | `<N> n8n processes run here …` | Stop and disable the ones that are not the one to take over |
 | `n8n (pid N) runs in a container …` | Not supported. Move the data ([discover.md](discover.md), section 4) |

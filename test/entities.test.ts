@@ -86,7 +86,7 @@ test('workflow.pullFromServer carries description, nodeGroups, staticData and pi
 });
 
 // n8n's list has no description (only GET by id does, null when unset), and n8n
-// 2.16+ answers 400 to `description: null` in a create/update body.
+// answers 400 to `description: null` in a create/update body.
 test('workflow.pullFromServer lists with descriptions and keeps only a non-empty one', async () => {
   let asked: any;
   const c: any = { getDefinitions: async () => ({}), n8n: { listWorkflows: async (opts: any) => { asked = opts; return [

@@ -1,4 +1,4 @@
-import { rawMessage } from '../n8n/base.ts';
+import { rawMessage } from '../n8n/client.ts';
 import { explained, type ApplyRun } from './apply-run.ts';
 import type { Resource } from './state.ts';
 

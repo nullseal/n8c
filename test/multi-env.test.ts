@@ -50,8 +50,8 @@ function tree(w: Workspace): void {
 }
 
 // Two environments on two n8n versions, with the tree written and the tokens in place.
-async function twoEnvironments(t: any, versions: { default?: any; prod?: any } = { default: '2.22', prod: '2.49' }) {
-  const w = await workspace(t, { workflowRefs: 'token', n8nVersion: '2' }, versions);
+async function twoEnvironments(t: any, versions: { default?: any; prod?: any } = { default: '2.49', prod: '3.8' }) {
+  const w = await workspace(t, { workflowRefs: 'token' }, versions);
   w.variable('default', 'API_TOKEN', 'token-of-staging-0001');
   w.variable('prod', 'API_TOKEN', 'token-of-prod-0002');
   tree(w);
@@ -76,7 +76,7 @@ const deploy = async (w: Workspace, ...env: string[]) => {
 
 // ---- an empty second instance, filled in one apply ----------------------------------
 
-test('one tree on n8n 2.22 and 2.49: each empty instance is filled in one apply, with its own IDs and values, and the next plans are empty', async (t) => {
+test('one tree on n8n 2.49 and 3.8: each empty instance is filled in one apply, with its own IDs and values, and the next plans are empty', async (t) => {
   const w = await twoEnvironments(t);
   const files = w.files('.');
   await deploy(w);
@@ -105,7 +105,6 @@ test('one tree on n8n 2.22 and 2.49: each empty instance is filled in one apply,
       assert.equal(row.activeVersionId, row.versionId, `${name} runs its final version on ${fake.base}`);
       assert.equal(row.nodes[1].disabled, undefined);
     }
-    // 2.22 refuses a description when creating: the content update carries it.
     assert.equal(main.description?.replace(/\s*\[n8c-managed\]\s*/, ''), 'The entry point');
   }
   // Production's own values.

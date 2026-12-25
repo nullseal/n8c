@@ -2,7 +2,7 @@
 # This file holds no secrets. Secrets are generated on the server at install.
 
 n8n:
-  version: 2.49.9 # exact version; "latest" is rejected
+  version: 2.49.9 # exact version, 2.49.0 or later; "latest" is rejected
   domain: n8n.example.com # editor URL, webhook URL and nginx server name
   port: 5678
   # Optional; default 127.0.0.1. The address n8n listens on: a literal IPv4 address only

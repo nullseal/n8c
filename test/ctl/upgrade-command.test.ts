@@ -96,7 +96,7 @@ test("an upgrade stops n8n, backs up, records, installs, writes the config, star
   assert(res.lines.some((l) => /^OK +n8n version +2\.50\.16/.test(l)), res.lines.join("\n"));
   // Only the digits of the n8n line change; comments, the qdrant version, owner and mode stay.
   assertEquals(r.files.get(DEFAULT_CONFIG_PATH), yamlAt(TO));
-  assertStringIncludes(r.files.get(DEFAULT_CONFIG_PATH)!, '# exact version; "latest" is rejected');
+  assertStringIncludes(r.files.get(DEFAULT_CONFIG_PATH)!, '# exact version, 2.49.0 or later; "latest" is rejected');
   assertStringIncludes(r.files.get(DEFAULT_CONFIG_PATH)!, "version: 1.18.1");
   assertEquals(r.fileOptions.get(DEFAULT_CONFIG_PATH), { mode: 0o640, owner: "root:adm" });
   assertEquals(r.lastUpgrade(), {
@@ -277,6 +277,13 @@ test("upgrade refuses the installed version, an older one, and a major without t
   r.responses.set(npmVersionUrl("2.100.0"), registryAnswer("2.100.0"));
   const res = await upgrade(r, { target: "2.100.0", dryRun: true });
   assertEquals(res.code, 0, res.lines.join("\n"));
+});
+
+test("upgrade refuses a target older than 2.49.0", async () => {
+  const problems = await refused(new UpgradeHost("2.40.3"), { target: "2.48.8" });
+  assertEquals(problems[0], "n8n 2.48.8 is older than 2.49.0, the oldest n8n that n8c ctl supports");
+  const lines = (await upgrade(new UpgradeHost("2.40.3"), { target: "2.49.0", dryRun: true })).lines;
+  assert(!lines.some((l) => l.includes("the oldest n8n")), lines.join("\n"));
 });
 
 test("upgrade refuses a target that is not an exact version", async () => {
