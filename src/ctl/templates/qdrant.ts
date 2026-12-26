@@ -26,12 +26,12 @@ export function qdrantWebUiDir(version: string): string {
  */
 export function qdrantConfig(v: Pick<QdrantConfig, "httpPort" | "grpcPort" | "webUi">): string {
   const webUi = v.webUi
-    ? `  # The qdrant Web UI (qdrant-web-ui ${v.webUi.version}), served at /dashboard; installed by n8nctl.
+    ? `  # The qdrant Web UI (qdrant-web-ui ${v.webUi.version}), served at /dashboard; installed by n8c ctl.
   enable_static_content: true
   static_content_dir: ${qdrantWebUiDir(v.webUi.version)}
 `
     : "";
-  return `# Written by n8nctl install; local changes are overwritten.
+  return `# Written by n8c ctl install; local changes are overwritten.
 # The API key is not in this file: systemd passes it to qdrant as
 # QDRANT__SERVICE__API_KEY from ${QDRANT_ENV_PATH}.
 log_level: INFO
@@ -54,14 +54,14 @@ telemetry_disabled: true
  * API key: write it only with `runner.writeFile`, never log it.
  */
 export function qdrantEnv(apiKey: string): string {
-  return `# Written by n8nctl install from ${QDRANT_KEY_PATH}; read by systemd for qdrant.service.
+  return `# Written by n8c ctl install from ${QDRANT_KEY_PATH}; read by systemd for qdrant.service.
 QDRANT__SERVICE__API_KEY=${apiKey}
 `;
 }
 
 /** `/etc/systemd/system/qdrant.service`. */
 export function qdrantUnit(): string {
-  return `# Written by n8nctl install; local changes are overwritten.
+  return `# Written by n8c ctl install; local changes are overwritten.
 [Unit]
 Description=Qdrant vector search engine
 Documentation=https://qdrant.tech/documentation/

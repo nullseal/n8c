@@ -92,8 +92,8 @@ test("a YAML syntax error never repeats the file content", () => {
 
 test("loadConfig reads through the runner and reports a missing file", async () => {
   const r = new FakeRunner();
-  r.files.set("/etc/n8nctl/config.yaml", EXAMPLE_YAML);
-  assertEquals((await loadConfig(r, "/etc/n8nctl/config.yaml")).postgres.database, "n8n");
+  r.files.set("/etc/n8c/config.yaml", EXAMPLE_YAML);
+  assertEquals((await loadConfig(r, "/etc/n8c/config.yaml")).postgres.database, "n8n");
   const err = await assertRejects(() => loadConfig(r, "/nope.yaml"), ConfigError);
   assertEquals(err.problems, ["config file not found: /nope.yaml"]);
 });
@@ -142,8 +142,8 @@ test("smtp values and the schedule cannot carry a newline; messages hide the val
 test("loadConfig reports an unreadable file as a config error", async () => {
   const r = new FakeRunner();
   r.readFile = () => Promise.reject(new PermissionDeniedError("permission denied"));
-  const err = await assertRejects(() => loadConfig(r, "/etc/n8nctl/config.yaml"), ConfigError);
-  assertEquals(err.problems, ["config file not readable: /etc/n8nctl/config.yaml"]);
+  const err = await assertRejects(() => loadConfig(r, "/etc/n8c/config.yaml"), ConfigError);
+  assertEquals(err.problems, ["config file not readable: /etc/n8c/config.yaml"]);
 });
 
 test("paths and the domain only allow characters that are safe in nginx", () => {
@@ -263,8 +263,8 @@ test("backup.directory must be a dedicated folder, not a system one", () => {
     "/var/lib/n8n",
     "/var/lib/postgresql",
     "/var/lib/qdrant",
-    "/var/lib/n8nctl",
-    "/var/log/n8nctl",
+    "/var/lib/n8c",
+    "/var/log/n8c",
   ];
   for (const dir of bad) {
     const p = problems(EXAMPLE_YAML.replace("directory: /var/backups/n8n", `directory: "${dir}"`));
@@ -606,7 +606,7 @@ test("n8n.env: a name the env file template writes itself is refused and says wh
       "n8n.env.WEBHOOK_URL: n8c ctl writes WEBHOOK_URL itself; set n8n.domain",
       "n8n.env.N8N_WEBHOOK_URL: n8c ctl writes N8N_WEBHOOK_URL itself; set n8n.domain",
       "n8n.env.N8N_SMTP_PASS: n8c ctl writes N8N_SMTP_PASS itself; set smtpPassword in " +
-      "/etc/n8nctl/secrets.yaml",
+      "/etc/n8c/secrets.yaml",
       "n8n.env.N8N_HOST_FILE: n8c ctl writes N8N_HOST itself, and N8N_HOST_FILE would set it a " +
       "second time; set n8n.domain",
     ],
@@ -665,7 +665,7 @@ test("n8n.env: a name that looks like a secret goes into secrets.yaml, and no va
     p,
     names.map((n) =>
       `n8n.env.${n}: looks like a secret, and the config holds none; put it in ` +
-      "/etc/n8nctl/secrets.yaml under n8nEnv"
+      "/etc/n8c/secrets.yaml under n8nEnv"
     ),
   );
   // A part, not a piece of a word.

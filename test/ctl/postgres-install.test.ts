@@ -13,6 +13,7 @@ import type { RunOptions, RunResult } from "../../src/ctl/core/runner.ts";
 import { STATE_PATH } from "../../src/ctl/core/state.ts";
 import { runSteps, type Step } from "../../src/ctl/core/step.ts";
 import {
+  hbaOriginal,
   hbaRules,
   missingHbaRules,
   postgresInstallSteps,
@@ -403,9 +404,9 @@ test("a fresh install applies every step in order and records postgres", async (
   assertEquals(r.dbs.get(DB), USER);
   // hba edited once, original kept with the same mode and owner, one reload.
   assertEquals(r.files.get(HBA), withHbaRules(UBUNTU_HBA, hbaRules(DB, USER)));
-  assertEquals(r.files.get(`${HBA}.n8nctl-orig`), UBUNTU_HBA);
+  assertEquals(r.files.get(`${HBA}.n8c-orig`), UBUNTU_HBA);
   assertEquals(r.fileOptions.get(HBA), { mode: 0o640, owner: "postgres:postgres" });
-  assertEquals(r.fileOptions.get(`${HBA}.n8nctl-orig`), {
+  assertEquals(r.fileOptions.get(`${HBA}.n8c-orig`), {
     mode: 0o640,
     owner: "postgres:postgres",
   });
@@ -421,7 +422,7 @@ test("a fresh install applies every step in order and records postgres", async (
         "-p",
         "5432",
       ]);
-      assertStringIncludes(c.opts.stdin!, "CREATE TABLE public.n8nctl_login_test");
+      assertStringIncludes(c.opts.stdin!, "CREATE TABLE public.n8c_login_test");
       assertStringIncludes(c.opts.stdin!, "ROLLBACK;");
     }
   }
@@ -638,7 +639,7 @@ test("pg_hba: an existing backup is kept, and one present rule is not added agai
     `# IPv4 local connections:\n${rules[0]}\n`,
   );
   r.files.set(HBA, half);
-  r.files.set(`${HBA}.n8nctl-orig`, UBUNTU_HBA);
+  r.files.set(`${HBA}.n8c-orig`, UBUNTU_HBA);
   const hba = postgresSteps(ctx, FAST)[5];
   assertEquals(await hba.check(), {
     state: "needed",
@@ -648,7 +649,7 @@ test("pg_hba: an existing backup is kept, and one present rule is not added agai
   const out = r.files.get(HBA)!;
   assertEquals(out.split(rules[0]).length, 2);
   assertEquals(out.split(rules[1]).length, 2);
-  assertEquals(r.files.get(`${HBA}.n8nctl-orig`), UBUNTU_HBA);
+  assertEquals(r.files.get(`${HBA}.n8c-orig`), UBUNTU_HBA);
   assertEquals(r.reloads, 1);
 });
 
@@ -735,7 +736,7 @@ test("login test: the test table is created inside a transaction that is rolled 
   const call = r.calls.find((c) => c.args.includes("-h"))!;
   assertEquals(
     call.opts.stdin,
-    "BEGIN;\nCREATE TABLE public.n8nctl_login_test (id int);\nROLLBACK;\n",
+    "BEGIN;\nCREATE TABLE public.n8c_login_test (id int);\nROLLBACK;\n",
   );
 });
 
@@ -786,7 +787,7 @@ test("pg_hba: apply with every rule present writes nothing and does not reload",
   r.files.set(HBA, done);
   await postgresSteps(ctx, FAST)[5].apply();
   assertEquals(r.files.get(HBA), done);
-  assertFalse(r.files.has(`${HBA}.n8nctl-orig`));
+  assertFalse(r.files.has(`${HBA}.n8c-orig`));
   assertEquals(r.reloads, 0);
 });
 
@@ -798,8 +799,8 @@ test("pg_hba: without a stat of the file, the copies are postgres:postgres 640",
   await postgresSteps(ctx, FAST)[5].apply();
   const want = { mode: 0o640, owner: "postgres:postgres" };
   assertEquals(r.fileOptions.get(HBA), want);
-  assertEquals(r.fileOptions.get(`${HBA}.n8nctl-orig`), want);
-  assertEquals(r.files.get(`${HBA}.n8nctl-orig`), UBUNTU_HBA);
+  assertEquals(r.fileOptions.get(`${HBA}.n8c-orig`), want);
+  assertEquals(r.files.get(`${HBA}.n8c-orig`), UBUNTU_HBA);
   assertEquals(r.reloads, 1);
 });
 
@@ -844,4 +845,15 @@ test("rolePasswordStep is the role step of install", async () => {
   await step.apply();
   assert(await scramMatches(r.roles.get(USER)!.verifier!, "feedc0de"));
   assertEquals(await step.check(), { state: "done" });
+});
+
+test("pg_hba: the copy that 0.11.0 kept is the original, and no second one is made", async () => {
+  const { r, log, ctx } = setup(new FakePg().installPostgres());
+  r.files.set(HBA, UBUNTU_HBA);
+  r.files.set(`${HBA}.n8nctl-orig`, "the first original\n");
+  assertEquals(await hbaOriginal(r), `${HBA}.n8nctl-orig`);
+  await runSteps([postgresSteps(ctx, FAST)[5]], { dryRun: false, log });
+  assert(r.files.get(HBA) !== UBUNTU_HBA, "the rules are in");
+  assertFalse(r.files.has(`${HBA}.n8c-orig`));
+  assertEquals(r.files.get(`${HBA}.n8nctl-orig`), "the first original\n");
 });

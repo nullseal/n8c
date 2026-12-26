@@ -19,8 +19,8 @@ it is root:root 600.
 
 The two archives hold the folders' contents, also when a folder is a symbolic link to another disk.
 
-A backup does **not** hold `/etc/qdrant` (the qdrant API key) or `/etc/n8nctl` (the config and the
-SMTP password). Keep a copy of `/etc/n8nctl/config.yaml` and `/etc/n8nctl/secrets.yaml` yourself.
+A backup does **not** hold `/etc/qdrant` (the qdrant API key) or `/etc/n8c` (the config and the
+SMTP password). Keep a copy of `/etc/n8c/config.yaml` and `/etc/n8c/secrets.yaml` yourself.
 
 `etc-n8n.tar.gz` holds the encryption key, so treat every backup like the key itself. Backups stay
 on the server's own disk: a lost disk loses them too. Copying them off the host is up to you
@@ -39,10 +39,11 @@ How a backup runs:
   that fails or dies, also in a power cut, leaves an incomplete backup.
 - If a file in `/var/lib/n8n` changed while it was archived (n8n writes its event log all the
   time), the backup is still complete, and the output and the manifest have a `WARN` line.
-- Each run is logged in `/var/log/n8nctl/<time>-backup.log`.
+- Each run is logged in `/var/log/n8c/<time>-backup.log`.
 
-The manifest's field `n8nctlVersion` holds the version of the tool that made the backup: n8c's
-version since n8c 0.8.0, n8nctl's before. The name stays so that every backup reads the same way.
+The manifest's field `n8cVersion` holds the version of n8c that made the backup. In backups of 0.11.0 and
+earlier it has the name `n8nctlVersion`; `restore` and `rollback` read both. New backups have it under both
+names: 0.11.0 would take a backup without `n8nctlVersion` for broken, and its retention would delete it.
 
 ## 1a. A qdrant that you installed yourself
 
@@ -63,7 +64,7 @@ backup:
 
 The two folders are `storage_path` and `snapshots_path` under `storage:` in qdrant's own config. Without
 them qdrant uses `./storage` and `./snapshots`, which start at the unit's `WorkingDirectory=`. If this
-qdrant needs an API key, put it into `/etc/n8nctl/secrets.yaml` (root:root 600;
+qdrant needs an API key, put it into `/etc/n8c/secrets.yaml` (root:root 600;
 [install.md](install.md), section 3):
 
 ```yaml
@@ -102,7 +103,7 @@ What `n8c ctl` does with this qdrant:
 `n8c ctl discover` writes this block with the values it finds ([discover.md](discover.md), section 2).
 
 A restore loads the snapshot with a qdrant that it starts for that time in the transient unit
-`n8nctl-qdrant-restore`. It runs as yours does: the program and arguments of `ExecStart=`, `User=`,
+`n8c-qdrant-restore`. It runs as yours does: the program and arguments of `ExecStart=`, `User=`,
 `Group=`, `EnvironmentFile=` and `WorkingDirectory=`. The new storage folder gets the owner and mode of
 the old one. Some units cannot be run like that. `restore` refuses them before it changes anything, and
 `backup` and `status` warn of them:
@@ -147,7 +148,7 @@ sudo n8c ctl status
 ```
 
 The timer is optional. To have backups taken by themselves, set `backup.schedule` in
-`/etc/n8nctl/config.yaml`, a systemd `OnCalendar` value, and run `sudo n8c ctl install`:
+`/etc/n8c/config.yaml`, a systemd `OnCalendar` value, and run `sudo n8c ctl install`:
 
 ```yaml
 backup:
@@ -156,13 +157,13 @@ backup:
   keep: 7
 ```
 
-`install` then sets up `n8nctl-backup.timer`, which runs
+`install` then sets up `n8c-backup.timer`, which runs
 `/usr/local/bin/n8c ctl backup --config <the config install used>` on `backup.schedule`. `backup`
 never asks a question, so the timer needs no `--yes`. Take the key out and run `install` again, and the
-timer and its service `n8nctl-backup.service` are removed; the backups stay. See the timer's last runs:
+timer and its service `n8c-backup.service` are removed; the backups stay. See the timer's last runs:
 
 ```bash
-journalctl -u n8nctl-backup --no-pager | tail -20
+journalctl -u n8c-backup --no-pager | tail -20
 ```
 
 With `backup.schedule`, `status` fails the check `newest backup` when there is no backup, when the newest
@@ -201,7 +202,7 @@ sudo du -sh /var/backups/n8n/*
 df -h /
 ```
 
-To keep fewer, lower `backup.keep` in `/etc/n8nctl/config.yaml`. The next backup deletes the
+To keep fewer, lower `backup.keep` in `/etc/n8c/config.yaml`. The next backup deletes the
 surplus.
 
 ## 4. Restore
@@ -281,17 +282,17 @@ marked `(part of it)` failed and could not undo itself; n8n then stays stopped. 
 root, one line at a time, and stop at a line that prints an error. A line that deletes or renames your
 data acts only while the kept copy is there, so running the lines a second time does no harm. A line
 that starts with `#` is for you to do by hand.
-The log `/var/log/n8nctl/<time>-restore.log` has every line.
+The log `/var/log/n8c/<time>-restore.log` has every line.
 
 Until the commands have put the host back, n8n does not start, also after a reboot, and `n8c ctl`
 refuses every run that would change the host. The last two commands let n8n start again
-(`rm -f /var/lib/n8nctl/pending/restore ...`) and start it. Only a restore that failed at its last
+(`rm -f /var/lib/n8c/pending/restore ...`) and start it. Only a restore that failed at its last
 step, the start of n8n and the wait for it, has let n8n start already: its data is all in place then,
 and `n8c ctl` runs as usual.
 
 **If the run is cut off** (a reboot, a power cut, `kill -9`), nothing is reported at that moment. The
-run has left two files: `/var/lib/n8nctl/pending/restore`, its record, and the drop-in
-`/etc/systemd/system/n8n.service.d/n8nctl-restore.conf`, with which systemd refuses to start n8n while
+run has left two files: `/var/lib/n8c/pending/restore`, its record, and the drop-in
+`/etc/systemd/system/n8n.service.d/n8c-restore.conf`, with which systemd refuses to start n8n while
 the record is there:
 
 ```text
@@ -315,7 +316,9 @@ with `unfinished restore`.
 
 After a restore, run `sudo n8c ctl install --dry-run`. It should show 0 steps. If the config changed
 since the backup was made (for example the SMTP settings), it shows the env file step: run
-`sudo n8c ctl install` to write the env file from the config again.
+`sudo n8c ctl install` to write the env file from the config again. After a restore of a backup from
+0.11.0 or earlier it shows that step too, because the file's comments have the old name; `install` then
+writes it without a restart of n8n.
 
 Backups made by n8nctl 0.3.0 to 0.5.1 restore the same way
 ([switch-from-n8nctl.md](switch-from-n8nctl.md)).
@@ -359,7 +362,7 @@ Ctrl-C stops it between two steps, with the same report as a failure. See sectio
 `backup` run by hand does not survive a dropped connection: the hangup ends it and leaves an
 incomplete backup, which the next good backup deletes when `backup.keep` is set. Run it in `tmux` or
 `screen`, or, with `backup.schedule`, start the timer's unit instead:
-`sudo systemctl start n8nctl-backup.service`.
+`sudo systemctl start n8c-backup.service`.
 
 ## 8. If something fails
 
@@ -367,7 +370,7 @@ incomplete backup, which the next good backup deletes when `backup.keep` is set.
 | --- | --- |
 | `ERROR preflight: qdrant is not ready` | qdrant is down; `systemctl status qdrant` |
 | `ERROR preflight: vector-db.service (backup.qdrant.unit) is not active`, `qdrant (vector-db.service) is not ready: ...` | Your own qdrant is down, or `httpPort` is wrong |
-| `ERROR preflight: qdrant (<unit>) answers HTTP 401 to GET /collections; ...` | Put its API key into `/etc/n8nctl/secrets.yaml` as `qdrantApiKey` |
+| `ERROR preflight: qdrant (<unit>) answers HTTP 401 to GET /collections; ...` | Put its API key into `/etc/n8c/secrets.yaml` as `qdrantApiKey` |
 | `ERROR preflight: <path> (backup.qdrant.storagePath) has no folder collections in it, ...` | Name the folder that holds `collections`, often one level further down |
 | `ERROR preflight: n8c installed qdrant on this host, ...`, `n8c ctl adopt took the qdrant of <unit> over; ...` | Use the `qdrant` block, not `backup.qdrant` |
 | `ERROR preflight: <unit> cannot be restored: ...` | See the table in section 1a |
@@ -379,7 +382,7 @@ incomplete backup, which the next good backup deletes when `backup.keep` is set.
 | `ERROR preflight: <dir> (backup.directory) does not exist; run ...` | Run `sudo n8c ctl install` first |
 | `ERROR backup failed at "<step>": ...`, then `ERROR backup incomplete: <folder>` once a step had finished | That backup is incomplete; the next good backup deletes it when `backup.keep` is set, else remove it by hand |
 | `backup: another n8c ctl run holds the lock (pid N)` | Another run (often `install`) is going on; the timer tries again at its next time |
-| `FAIL newest backup ... <name> is incomplete` | The last backup failed; see its log in `/var/log/n8nctl`, and the journal of `n8nctl-backup` when the timer ran it |
+| `FAIL newest backup ... <name> is incomplete` | The last backup failed; see its log in `/var/log/n8c`, and the journal of `n8c-backup` when the timer ran it |
 | `FAIL newest backup ... <name>, N hours old` | Only with `backup.schedule`. No backup for 48 hours: the timer is not running, or it keeps failing |
 | `ERROR preflight: <name> is not a backup in <dir>; complete backups: ...` | Use one of the names listed |
 | `ERROR preflight: ... does not match its sha256 in the manifest` | The file changed or the copy is broken; use another backup |

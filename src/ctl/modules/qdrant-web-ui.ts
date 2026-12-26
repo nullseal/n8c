@@ -19,9 +19,13 @@ import { NotFoundError } from "../core/errors.ts";
 const RELEASES = "https://github.com/qdrant/qdrant-web-ui/releases/download";
 const ASSET = "dist-qdrant.zip";
 /** Written last into an unpacked version folder: without it the folder is not complete. */
-const MARKER = ".n8nctl-web-ui";
+const MARKER = ".n8c-web-ui";
+/** The marker of a folder that 0.11.0 or earlier unpacked. */
+const OLD_MARKER = ".n8nctl-web-ui";
 /** Unpacking happens in a folder of this name beside the version folders, then a rename. */
-const UNPACK_PREFIX = ".n8nctl-unpack.";
+const UNPACK_PREFIX = ".n8c-unpack.";
+/** A leftover of an unpack that was cut off, of 0.11.0 or earlier too. */
+const isUnpack = (name: string) => name.startsWith(UNPACK_PREFIX) || name.startsWith(".n8nctl-unpack.");
 
 const DIR_MODE: FileOptions = { mode: 0o755, owner: "root:root" };
 const MARKER_FILE: FileOptions = { mode: 0o644, owner: "root:root" };
@@ -112,7 +116,7 @@ async function staleFolders(ctx: InstallContext, keep: string): Promise<string[]
   for (const name of await ctx.runner.listDir(QDRANT_WEB_UI_ROOT)) {
     const path = `${QDRANT_WEB_UI_ROOT}/${name}`;
     if (path === keep) continue;
-    if (name.startsWith(UNPACK_PREFIX) || await ctx.state.createdFolder(path)) stale.push(path);
+    if (isUnpack(name) || await ctx.state.createdFolder(path)) stale.push(path);
   }
   return stale;
 }
@@ -141,7 +145,7 @@ async function installFiles(ctx: InstallContext, w: WebUi, apt: AptOptions): Pro
   if ((await runner.run("unzip", ["-v"])).code !== 0) missing.push("unzip");
   if (missing.length > 0) await aptInstall(runner, missing, apt);
 
-  const tmp = await mktemp(runner, "/tmp/n8nctl-qdrant-web-ui.XXXXXX");
+  const tmp = await mktemp(runner, "/tmp/n8c-qdrant-web-ui.XXXXXX");
   let unpack: string | null = null;
   try {
     const zip = `${tmp}/${ASSET}`;
@@ -170,7 +174,7 @@ async function installFiles(ctx: InstallContext, w: WebUi, apt: AptOptions): Pro
       throw new Error(`${QDRANT_WEB_UI_ROOT} exists and is not a folder`);
     }
     for (const name of await runner.listDir(QDRANT_WEB_UI_ROOT)) {
-      if (name.startsWith(UNPACK_PREFIX)) await runner.remove(`${QDRANT_WEB_UI_ROOT}/${name}`);
+      if (isUnpack(name)) await runner.remove(`${QDRANT_WEB_UI_ROOT}/${name}`);
     }
     unpack = await mktemp(runner, `${QDRANT_WEB_UI_ROOT}/${UNPACK_PREFIX}XXXXXX`);
     await runChecked(runner, "unzip", ["-q", "-o", zip, "-d", unpack], {
@@ -240,7 +244,9 @@ export function webUiSteps(
     async check() {
       if (!(await runner.stat(dir))) return needed(`${dir} is missing`);
       await refuseForeign(ctx, dir);
-      if (await readOrNull(runner, `${dir}/${MARKER}`) !== markerText(w)) {
+      const marker = await readOrNull(runner, `${dir}/${MARKER}`) ??
+        await readOrNull(runner, `${dir}/${OLD_MARKER}`);
+      if (marker !== markerText(w)) {
         return needed(`${dir} is incomplete or holds another download`);
       }
       const st = (await runner.stat(dir))!;

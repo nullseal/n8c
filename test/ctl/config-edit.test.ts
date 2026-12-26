@@ -64,11 +64,11 @@ test("setN8nVersion refuses shapes it does not edit", () => {
 
 test("writeN8nVersion keeps the file's owner and mode", async () => {
   const r = new FakeRunner();
-  r.files.set("/etc/n8nctl/config.yaml", EXAMPLE_YAML);
-  r.fileOptions.set("/etc/n8nctl/config.yaml", { mode: 0o640, owner: "root:adm" });
-  await writeN8nVersion(r, "/etc/n8nctl/config.yaml", "2.50.16");
-  assertEquals(parseConfig(r.files.get("/etc/n8nctl/config.yaml")!).n8n.version, "2.50.16");
-  assertEquals(r.fileOptions.get("/etc/n8nctl/config.yaml"), { mode: 0o640, owner: "root:adm" });
+  r.files.set("/etc/n8c/config.yaml", EXAMPLE_YAML);
+  r.fileOptions.set("/etc/n8c/config.yaml", { mode: 0o640, owner: "root:adm" });
+  await writeN8nVersion(r, "/etc/n8c/config.yaml", "2.50.16");
+  assertEquals(parseConfig(r.files.get("/etc/n8c/config.yaml")!).n8n.version, "2.50.16");
+  assertEquals(r.fileOptions.get("/etc/n8c/config.yaml"), { mode: 0o640, owner: "root:adm" });
 });
 
 test("setN8nVersion refuses a merge key in the n8n block, or no version line of its own", () => {
@@ -132,22 +132,22 @@ test("setN8nVersion refuses an edit after which the config does not parse", () =
 
 test("writeN8nVersion leaves an unchanged file alone and refuses a folder", async () => {
   const r = new FakeRunner();
-  r.files.set("/etc/n8nctl/config.yaml", EXAMPLE_YAML);
+  r.files.set("/etc/n8c/config.yaml", EXAMPLE_YAML);
   const write = r.writeFile.bind(r);
   let writes = 0;
   r.writeFile = (...a) => (writes++, write(...a));
-  await writeN8nVersion(r, "/etc/n8nctl/config.yaml", "2.49.9");
+  await writeN8nVersion(r, "/etc/n8c/config.yaml", "2.49.9");
   assertEquals(writes, 0);
-  assertEquals(r.files.get("/etc/n8nctl/config.yaml"), EXAMPLE_YAML);
+  assertEquals(r.files.get("/etc/n8c/config.yaml"), EXAMPLE_YAML);
 
   const d = new FakeRunner();
-  d.dirs.set("/etc/n8nctl/config.yaml", {});
+  d.dirs.set("/etc/n8c/config.yaml", {});
   const read = d.readFile.bind(d);
-  d.readFile = (p) => (p === "/etc/n8nctl/config.yaml" ? Promise.resolve(EXAMPLE_YAML) : read(p));
+  d.readFile = (p) => (p === "/etc/n8c/config.yaml" ? Promise.resolve(EXAMPLE_YAML) : read(p));
   await assertRejects(
-    () => writeN8nVersion(d, "/etc/n8nctl/config.yaml", "2.50.16"),
+    () => writeN8nVersion(d, "/etc/n8c/config.yaml", "2.50.16"),
     ConfigEditError,
-    "/etc/n8nctl/config.yaml is not a file",
+    "/etc/n8c/config.yaml is not a file",
   );
 });
 

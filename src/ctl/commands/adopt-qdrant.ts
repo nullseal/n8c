@@ -86,10 +86,13 @@ const SECRET_FILE = { mode: 0o600, owner: "root:root" };
 const ADOPT = "sudo n8c ctl adopt";
 const UNDO = `${ADOPT} --undo`;
 /** The transient unit that runs the old qdrant for the snapshot, and the file with its private ports. */
-const SOURCE_UNIT = "n8nctl-qdrant-source";
-const PORTS_ENV = "/run/n8nctl-qdrant-ports.env";
+const SOURCE_UNIT = "n8c-qdrant-source";
+const PORTS_ENV = "/run/n8c-qdrant-ports.env";
 /** The copy of the snapshot that n8c's qdrant loads from. */
-const LOAD_COPY = `${QDRANT_SNAPSHOTS}/n8nctl-adopt.snapshot`;
+const LOAD_COPY = `${QDRANT_SNAPSHOTS}/n8c-adopt.snapshot`;
+/** The same up to 0.11.0: a run of that binary may have been cut off. */
+const OLD_UNITS = ["n8nctl-qdrant-source", "n8nctl-qdrant-restore"];
+const OLD_FILES = ["/run/n8nctl-qdrant-ports.env", `${QDRANT_SNAPSHOTS}/n8nctl-adopt.snapshot`];
 const ASIDE = `${QDRANT_STORAGE}.before-adopt-`;
 /** qdrant answers only once it has read all its data, which takes a while for a big one. */
 const START = { timeoutMs: 15 * 60_000, intervalMs: 1000 };
@@ -242,8 +245,10 @@ async function stopOld(ctx: InstallContext, a: QdrantAdoption): Promise<void> {
 
 /** Stops what a run that was cut off may have left: the transient units and their files. */
 async function clearTransients(runner: Runner): Promise<void> {
-  for (const unit of [SOURCE_UNIT, RESTORE_UNIT]) await stopTransient(runner, unit);
-  for (const path of [PORTS_ENV, LOAD_COPY]) if (await runner.exists(path)) await runner.remove(path);
+  for (const unit of [SOURCE_UNIT, RESTORE_UNIT, ...OLD_UNITS]) await stopTransient(runner, unit);
+  for (const path of [PORTS_ENV, LOAD_COPY, ...OLD_FILES]) {
+    if (await runner.exists(path)) await runner.remove(path);
+  }
 }
 
 /** Stops n8c's own qdrant, when its unit file is there. */
@@ -571,7 +576,7 @@ async function goBack(plain: InstallContext, a: QdrantAdoption, opts: AdoptOptio
   log.error(`qdrant may be down; to put the old one back ${BY_HAND}`);
   for (
     const l of [
-      `systemctl stop '${SOURCE_UNIT}*' '${RESTORE_UNIT}*'`,
+      `systemctl stop ${[SOURCE_UNIT, RESTORE_UNIT, ...OLD_UNITS].map((u) => `'${u}*'`).join(" ")}`,
       `systemctl disable --now ${QDRANT_UNIT}`,
       `systemctl reset-failed ${a.unit}`,
       `systemctl ${a.enabled ? "enable --now" : "start"} ${a.unit}`,
@@ -708,8 +713,8 @@ export async function qdrantMarkOf(ctx: InstallContext): Promise<QdrantAdoption 
   return mark === null || mark === "unreadable" ? mark : await hadFinished(ctx, mark);
 }
 
-export function refuseUnreadable(ctx: InstallContext, what: string): number {
-  for (const l of unreadableQdrantAdoptionLines(ctx.cfg.backup.directory)) ctx.log.error(l);
+export async function refuseUnreadable(ctx: InstallContext, what: string): Promise<number> {
+  for (const l of await unreadableQdrantAdoptionLines(ctx.runner, ctx.cfg.backup.directory)) ctx.log.error(l);
   ctx.log.error(`${what} stopped before changing anything`);
   return 1;
 }

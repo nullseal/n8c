@@ -130,11 +130,11 @@ host (exit 2); only `install --dry-run` runs there.
 The config holds no secrets. Create the folder, then the file.
 
 ```bash
-sudo mkdir -p /etc/n8nctl
+sudo mkdir -p /etc/n8c
 ```
 
 ```bash
-sudoedit /etc/n8nctl/config.yaml
+sudoedit /etc/n8c/config.yaml
 ```
 
 [example.yaml](example.yaml) has every key with a comment. Setup A, for a server with 2 CPUs,
@@ -224,7 +224,7 @@ Postgres and qdrant. Keep `memoryHigh` below `memoryMax`.
 | `nginx.certificateKey` | Key file | Same | Same |
 | `nginx.clientMaxBodySize` | nginx upload limit | Non-zero number plus lowercase `k`, `m` or `g`. Default `16m` | `16M`, `0` |
 | `system.swapSize` | Swap file `/swapfile` | Size like `4G`, or `0` to skip swap | `4GB`, `0G` |
-| `backup.directory` | Folder for backups. Required, also without a schedule | Absolute path, two levels or more, no trailing `/`, `.` or `..` | `/`, system folders (`/etc`, `/usr`, `/tmp`, `/root`, ...); `/var/backups` and `/home/x` (too shallow); `/var/lib/n8n`, `/var/lib/n8nctl`, `/var/lib/postgresql`, `/var/lib/qdrant`, `/var/log/n8nctl`, `/var/tmp` and below |
+| `backup.directory` | Folder for backups. Required, also without a schedule | Absolute path, two levels or more, no trailing `/`, `.` or `..` | `/`, system folders (`/etc`, `/usr`, `/tmp`, `/root`, ...); `/var/backups` and `/home/x` (too shallow); `/var/lib/n8n`, `/var/lib/n8c`, `/var/lib/postgresql`, `/var/lib/qdrant`, `/var/log/n8c`, their old names `/var/lib/n8nctl` and `/var/log/n8nctl`, `/var/tmp` and below |
 | `backup.keep` | Optional: complete backups to keep; each `backup` deletes the older ones. Without it none is deleted | Integer 1 or more | `0` |
 | `backup.schedule` | Optional: when the backup timer runs, a systemd `OnCalendar` value. Without it there is no timer | One line | An invalid calendar value |
 | `backup.qdrant` | Optional block: a qdrant that you installed yourself, for `backup`, `restore` and `rollback` ([backup-restore.md](backup-restore.md), section 1a) | Block | Unknown keys; together with the `qdrant` block |
@@ -240,7 +240,7 @@ Notes:
 - `systemd-analyze` checks the schedule in the last steps, after everything is installed. Check it
   first: `systemd-analyze calendar "*-*-* 02:30:00"`.
 - If you take `backup.schedule` out later, the next `install` disables the backup timer and removes
-  `n8nctl-backup.timer` and `n8nctl-backup.service` (step `backup timer off`). The backups stay. Put
+  `n8c-backup.timer` and `n8c-backup.service` (step `backup timer off`). The backups stay. Put
   the key back and run `install`, and the timer is there again.
 - Config errors print one line per problem, mostly `config: <key>: <message>` (or
   `config: not valid YAML at line <N>`, `config: config file not found: <path>`), and exit 2. The
@@ -265,7 +265,7 @@ other setting of n8n under `n8n:` in the config:
     EXECUTIONS_DATA_PRUNE: 'true'
 ```
 
-A setting whose value is a secret goes into `/etc/n8nctl/secrets.yaml` instead (create it as under
+A setting whose value is a secret goes into `/etc/n8c/secrets.yaml` instead (create it as under
 "Optional SMTP" below):
 
 ```yaml
@@ -312,16 +312,16 @@ spaces, so use a plain address, not `Name <addr>`.
 `ssl: true` is for implicit TLS (usually port 465). With `false`, n8n uses STARTTLS when the mail
 server offers it.
 
-With `n8n.smtp` set, `install` needs the SMTP password in `/etc/n8nctl/secrets.yaml`, owned by
+With `n8n.smtp` set, `install` needs the SMTP password in `/etc/n8c/secrets.yaml`, owned by
 root, mode 600. Create the file empty with that mode first, then edit it. This keeps the password
 out of shell history and the process list.
 
 ```bash
-sudo install -m 600 -o root -g root /dev/null /etc/n8nctl/secrets.yaml
+sudo install -m 600 -o root -g root /dev/null /etc/n8c/secrets.yaml
 ```
 
 ```bash
-sudoedit /etc/n8nctl/secrets.yaml
+sudoedit /etc/n8c/secrets.yaml
 ```
 
 Content: one line. The only other keys allowed are `n8nEnv` (above) and `qdrantApiKey`, the API key of
@@ -493,7 +493,7 @@ It prints `Plan:` (the dry run's output), then `Proceed? [y/N]`. Type `y` or `ye
 prints `install: cancelled, nothing changed` and exits 1. Without a terminal, for example in a
 script, add `--yes`, or it exits 2.
 
-Next it prints `log: /var/log/n8nctl/<time>-install.log`, then one `apply <step>: <reason>` line
+Next it prints `log: /var/log/n8c/<time>-install.log`, then one `apply <step>: <reason>` line
 per step. The real install tests take 5 to 20 minutes, mostly `npm install` of n8n. Plan for 10 to
 25 minutes, and keep the SSH session alive (`tmux` or `screen`).
 
@@ -633,7 +633,7 @@ anything`. Exit 1, nothing changed. Fix every problem listed, then run again.
 | `nginx.certificate not found: <path>` / `nginx.certificateKey not found: <path>` | Setup B: the file is missing or not a regular file |
 | `<path> must be owned by root with mode 600 ...` | `secrets.yaml` has another owner or mode; the message gives the `chown` and `chmod` |
 | `set in both n8n.env of the config and n8nEnv of <path>: <names>; ...` | Remove each name from one of the two files |
-| `n8n.smtp is set but <path> has no smtpPassword ...`, or `/etc/n8nctl/secrets.yaml: ...` (not valid YAML, unknown key, `smtpPassword ...`, `n8nEnv ...`) | The secrets file is missing or wrong (section 3) |
+| `n8n.smtp is set but <path> has no smtpPassword ...`, or `/etc/n8c/secrets.yaml: ...` (not valid YAML, unknown key, `smtpPassword ...`, `n8nEnv ...`) | The secrets file is missing or wrong (section 3) |
 | `port <N> (<component>) is in use, but n8c did not install <component>` | Something else listens on that port |
 | `<component> is already on this host (<where>), but n8c did not install it` | Postgres, qdrant, n8n or (setup B) nginx is there already. `install` has no flag to take it over; for n8n with its Postgres, and for qdrant, see [adopt.md](adopt.md) |
 | `n8n <version> is installed but the config says ...` (or qdrant) | Another version is installed. `install` never changes it |
@@ -646,7 +646,7 @@ anything`. Exit 1, nothing changed. Fix every problem listed, then run again.
 | `<dir> exists, is ... and was not created by n8c ...` | The backup folder exists with another owner or mode |
 | `/etc/n8n/encryption-key holds a backslash, which systemd would change ...` | A key you put there would reach n8n changed; a quote at its start and a line break count too. [discover.md](discover.md), section 4, "A key that systemd changes" |
 | `cannot check ports in use: ...` | `ss` is missing or failed |
-| `cannot check what n8c installed: ...` | The state file `/var/lib/n8nctl/state.json` cannot be read |
+| `cannot check what n8c installed: ...` | The state file `/var/lib/n8c/state.json` cannot be read |
 
 On a host where n8n already runs with such a key, `install` does not refuse. It prints
 `WARN /etc/n8n/encryption-key holds ..., which systemd changes on the way to n8n: ...` after
@@ -663,15 +663,15 @@ installed. Fix the cause and run the same command again: steps already done are 
 that `/var/lib/qdrant/storage` or `snapshots` is a link whose target has another owner or mode: set
 them on the target (`qdrant:qdrant`, 750).
 
-The run log is `/var/log/n8nctl/<time>-install.log`, readable by root only. It holds the console
+The run log is `/var/log/n8c/<time>-install.log`, readable by root only. It holds the console
 lines plus every command run and its exit code. It holds no secrets.
 
 ```bash
-sudo ls -t /var/log/n8nctl/
+sudo ls -t /var/log/n8c/
 ```
 
 `install: another n8c ctl run holds the lock (pid <N>)`, exit 1: another run is going on. Wait for
-it. A crashed run leaves no stale lock. If `install` says it cannot open `/run/n8nctl.lock` or write
+it. A crashed run leaves no stale lock. If `install` says it cannot open `/run/n8c.lock` or write
 the log, you are not root.
 
 Service logs:
@@ -680,7 +680,7 @@ Service logs:
 sudo journalctl -u n8n -n 100 --no-pager
 ```
 
-Use the same with `qdrant`, `postgresql`, `n8nctl-backup` and (setup B) `nginx`. In setup A, a 502
+Use the same with `qdrant`, `postgresql`, `n8c-backup` and (setup B) `nginx`. In setup A, a 502
 from your proxy means it cannot reach `<private IP>:5678`: check that n8n runs
 (`sudo n8c ctl status`), the `proxy_pass` address, and the firewall rule of section 4c.
 
@@ -695,5 +695,108 @@ n8n listens on `<private IP>`; qdrant and Postgres listen on 127.0.0.1 only.
 Firewall, setup B: only ports 22, 80 and 443 need to be open. n8n, qdrant and Postgres listen on
 127.0.0.1 only. Port 80 redirects to HTTPS.
 
-Keep a copy of `/etc/n8nctl/config.yaml` and `/etc/n8nctl/secrets.yaml` off the server. Backups
+Keep a copy of `/etc/n8c/config.yaml` and `/etc/n8c/secrets.yaml` off the server. Backups
 do not hold them ([backup-restore.md](backup-restore.md)).
+
+## 10. Hosts installed with n8c 0.11.0 or earlier
+
+Up to 0.11.0, what `n8c ctl` puts on a server has the name n8nctl, the program it came from. With a
+later binary in `/usr/local/bin/n8c`, every command goes on working on the old names, the backup timer
+too, and `status` has a line `WARN old names`. The next `sudo n8c ctl install` renames them:
+
+| Up to 0.11.0 | Now |
+| --- | --- |
+| `/etc/n8nctl/` (`config.yaml`, `secrets.yaml` and whatever else is in it) | `/etc/n8c/` |
+| `/var/lib/n8nctl/` (`state.json`, `pending/`) | `/var/lib/n8c/` |
+| `/var/log/n8nctl/` | `/var/log/n8c/` |
+| `n8nctl-backup.timer`, `n8nctl-backup.service`, and your drop-ins for them | `n8c-backup.timer`, `n8c-backup.service` |
+| `/run/n8nctl.lock` | `/run/n8c.lock` |
+
+```bash
+sudo n8c ctl install --dry-run
+```
+
+It lists the rename as its first steps, `rename the backup timer`, `rename /etc/n8nctl` and so on, and
+then the files in which only the name in the comments changes (`n8n env file`, `qdrant env file`,
+`qdrant config`, `qdrant unit`, `nginx vhost n8n`). Then run it:
+
+```bash
+sudo n8c ctl install
+```
+
+- n8n, Postgres and qdrant are not restarted. nginx is reloaded once. The timer keeps its schedule and
+  its last run, so no backup is left out or made twice.
+- A run that is cut off (a kill, a power cut) leaves a host on which every command works. Run `install`
+  again; it goes on from there.
+- `install` refuses while a restore, rollback or adopt is unfinished, and prints how to finish it.
+- It refuses when the config or `n8nEnv` names a file in a folder that is renamed, such as a certificate in
+  `/etc/n8nctl`. Move that file and change the setting first.
+- When `/etc` or `/var/lib` has the folder under both names with something in it, every command stops and
+  names the two. n8c never merges them: put what the host needs into one and move the other away. Logs under
+  both names stop only `install`; the other commands print a `WARN` and log to `/var/log/n8c`.
+
+What stays under the old name, and is recognised there:
+
+- the backups. Their `manifest.json` has the version of the tool as `n8nctlVersion`; new ones have it as
+  `n8cVersion`, and under the old name too, so that 0.11.0 can read them. `restore` and `rollback` take both;
+- `pg_hba.conf.n8nctl-orig`, the `pg_hba.conf` from before `n8c ctl` first changed it;
+- `.n8nctl-web-ui` in the folder of a qdrant Web UI that is installed already.
+
+What you have to change yourself: scripts, monitoring and links of your own that name an old path or unit,
+for example `--config /etc/n8nctl/config.yaml`, `journalctl -u n8nctl-backup` or a copy job for
+`/etc/n8nctl`. The old paths are gone after the rename. A link such as `ln -s /etc/n8c /etc/n8nctl`, made
+after it, does no harm.
+
+### The way back
+
+To run 0.11.0 again, give the host its old names back first: 0.11.0 knows no others. On a host that no
+`install` has renamed yet, there is nothing to give back; put the binary of 0.11.0 in place, and leave out
+the rest of this section.
+
+No restore, rollback or adopt may be unfinished. A certificate or another file of yours that you put into
+`/etc/n8c` has another path afterwards: change the setting that names it. Put the binary of 0.11.0 for the
+host's architecture at `/tmp/n8c-linux-x86_64` (section 2; on aarch64 change the name in the last line), not
+yet into `/usr/local/bin`. Then paste this as root (`sudo -i`):
+
+```bash
+bash -e <<'EOF'
+exec 9>/run/n8c.lock && flock -n 9
+[ -z "$(find /var/lib/n8c/pending /var/lib/n8nctl/pending -type f 2>/dev/null)" ]
+[ ! -e /etc/n8c ] || [ ! -e /etc/n8nctl ]
+[ ! -e /var/lib/n8c ] || [ ! -e /var/lib/n8nctl ]
+cd /etc/systemd/system
+if [ -e n8c-backup.timer ]; then systemctl disable --now n8c-backup.timer; fi
+rm -f n8c-backup.timer n8c-backup.service
+for u in timer service; do
+  if [ -e n8nctl-backup.$u.d ]; then rm -rf n8c-backup.$u.d; fi
+  if [ -e n8c-backup.$u.d ]; then mv -T n8c-backup.$u.d n8nctl-backup.$u.d; fi
+done
+cd /var/lib/systemd/timers
+if [ -e stamp-n8c-backup.timer ]; then
+  rm -f stamp-n8nctl-backup.timer
+  mv stamp-n8c-backup.timer stamp-n8nctl-backup.timer
+fi
+systemctl daemon-reload
+if [ -e /etc/n8c ]; then mv -T /etc/n8c /etc/n8nctl; fi
+if [ -e /var/lib/n8c ]; then mv -T /var/lib/n8c /var/lib/n8nctl; fi
+if [ -e /var/log/n8c ]; then
+  install -d -m 700 /var/log/n8nctl
+  find /var/log/n8c -mindepth 1 -maxdepth 1 -exec mv --backup=numbered -t /var/log/n8nctl {} +
+  rmdir /var/log/n8c
+fi
+install -m 755 -o root -g root /tmp/n8c-linux-x86_64 /usr/local/bin/n8c
+EOF
+```
+
+It works after a rename that was cut off, too. `echo $?` prints 0 when it is done. When it stops in the lines
+before the first `cd`, nothing was changed: a run of `n8c ctl` goes on or is unfinished, a service is owed a
+restart, which `sudo n8c ctl install` does, or a folder is there under both names. When it stops later, run
+it again. Then set up the timer of 0.11.0:
+
+```bash
+sudo n8c ctl install
+```
+
+It enables `n8nctl-backup.timer` again, which also catches up a backup that was due in between, and restarts
+n8n and qdrant once, because the comments in their files differ. A later binary and its `install` rename the
+host again.

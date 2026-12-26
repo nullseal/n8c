@@ -3,6 +3,7 @@ import type { CheckItem } from "../core/check.ts";
 import type { InstallContext } from "../core/context.ts";
 import { failure, runChecked } from "../core/exec.ts";
 import { isOwed, owe, settle } from "../core/pending.ts";
+import { onlyNameDiffers } from "../core/places.ts";
 import type { Runner } from "../core/runner.ts";
 import type { CheckResult, Step } from "../core/step.ts";
 import { enableAndStart } from "../core/systemd.ts";
@@ -147,8 +148,17 @@ export function nginxInstallSteps(ctx: InstallContext, opts: { apt?: AptOptions 
         if (link === "foreign") return needed(FOREIGN_LINK);
         const current = await readOrNull(runner, NGINX_VHOST);
         if (current === null) return needed(`${NGINX_VHOST} is missing`);
-        if (current !== await vhost()) return needed(`${NGINX_VHOST} differs from the config`);
+        const want = await vhost();
+        const nameOnly = onlyNameDiffers(current, want);
+        if (current !== want && !nameOnly) return needed(`${NGINX_VHOST} differs from the config`);
         if (link === "missing") return needed(`${NGINX_VHOST_LINK} is missing`);
+        if (nameOnly) {
+          return {
+            state: "needed",
+            reason: `only n8c's name in the comments of ${NGINX_VHOST} changes; nginx is reloaded`,
+            nameOnly,
+          };
+        }
         return DONE;
       },
       async apply() {

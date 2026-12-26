@@ -118,7 +118,7 @@ test("a rollback needs neither backup.schedule nor backup.keep", async () => {
   );
   assertEquals(r.installed(), FROM);
   assertEquals(ctxOn(r).cfg.backup, { directory: DIR });
-  assert(!r.calls.some((c) => c.line.includes("n8nctl-backup")));
+  assert(!r.calls.some((c) => c.line.includes("n8c-backup")));
 });
 
 test("rollback BACKUP of the installed version only restores the data", async () => {

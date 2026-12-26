@@ -18,7 +18,7 @@ Postgres, nginx, qdrant, n8n or ports it did not install.
 ## 1. Put the binary on the host
 
 As in section 2 of [install.md](install.md): check the sha256, then install it as
-`/usr/local/bin/n8c`. `discover` needs no config and no `/etc/n8nctl`.
+`/usr/local/bin/n8c`. `discover` needs no config and no `/etc/n8c`.
 
 `discover` also runs from an n8c installed from npm, since it changes nothing. On a host that will
 get an `n8c ctl install` later, use the server binary anyway.
@@ -99,7 +99,7 @@ and the header names each:
 
 - A name that looks like a secret (a part between `_` is `PASSPHRASE`, `PWD`, `CREDENTIAL`, `CERT` or
   `HEADERS`, or ends in `PASS`, `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN` or `KEY`; a plural `S` counts
-  too): put it in `/etc/n8nctl/secrets.yaml` under `n8nEnv`. The rule is wide on purpose, so it also
+  too): put it in `/etc/n8c/secrets.yaml` under `n8nEnv`. The rule is wide on purpose, so it also
   takes a name such as `NODE_EXTRA_CA_CERTS`, whose value is no secret.
 - An address with a user or password in it, such as a proxy: put it there too.
 - A name that is under `n8nEnv` in that file already.
@@ -139,7 +139,7 @@ A qdrant API key is a secret: discover never writes it.
 
 discover also runs the checks that `backup` and `restore` make of this qdrant. When one of them would
 stop, a comment above `backup.qdrant` gives the reason, for example `Environment=` in the unit, or an API key
-that is not in `/etc/n8nctl/secrets.yaml`. The checks ask qdrant for `/readyz` and `/collections`, with the
+that is not in `/etc/n8c/secrets.yaml`. The checks ask qdrant for `/readyz` and `/collections`, with the
 key from `secrets.yaml` when there is one, and change nothing.
 
 Every command discover runs (`id`, `uname`, `ps`, `ss`, `readlink`, `nginx -T`, `systemctl show`, `stat`,
@@ -155,7 +155,7 @@ discover, with exit 1.
 1. Replace every `"FILL IN"`, and look at every `check` comment. A `"FILL IN"` in the commented `qdrant`
    block counts only when you uncomment the block.
 2. If the config has an `n8n.smtp` block, `n8c ctl` needs the SMTP password in
-   `/etc/n8nctl/secrets.yaml` (root, mode 600), as in section 3 of [install.md](install.md). Put the
+   `/etc/n8c/secrets.yaml` (root, mode 600), as in section 3 of [install.md](install.md). Put the
    settings the header lists as secrets there too, under `n8nEnv`. Look at each `n8n.env` value:
    one that was right for the old host, such as a path, may not be right for the new one.
 3. Let `n8c ctl` check the file. A config with a `"FILL IN"` left is refused, exit 2:
@@ -181,9 +181,9 @@ because `n8c ctl` did not install that stack. Any `config: …` line names a val
      [adopt.md](adopt.md), section 8, first.
    - The file has no `backup.qdrant`: delete the `qdrant` block unless n8c installed that qdrant.
 
-   Copy the file to `/etc/n8nctl/config.yaml` and follow [adopt.md](adopt.md) from section 1, step 4.
+   Copy the file to `/etc/n8c/config.yaml` and follow [adopt.md](adopt.md) from section 1, step 4.
 
-   Copy the file to `/etc/n8nctl/config.yaml` and follow [adopt.md](adopt.md) from section 1, step 4.
+   Copy the file to `/etc/n8c/config.yaml` and follow [adopt.md](adopt.md) from section 1, step 4.
 
 5. Otherwise the config is for an install. If the file has `backup.qdrant`, which describes the qdrant of
    the old host, delete it. For a qdrant from n8c on the new host, also take the first `# ` off each line
@@ -193,7 +193,7 @@ because `n8c ctl` did not install that stack. Any `config: …` line names a val
 sudo sed -i -e '/^# qdrant:$/,/^$/s/^# //' -e '/^  qdrant:$/,$d' /root/n8c-config.yaml
 ```
 
-   Then, on the host for the install, copy the file to `/etc/n8nctl/config.yaml` and follow
+   Then, on the host for the install, copy the file to `/etc/n8c/config.yaml` and follow
    [install.md](install.md) from section 3. That can be a clean host, or this host once the old
    stack is removed. To keep n8n's data, read section 4 first.
 

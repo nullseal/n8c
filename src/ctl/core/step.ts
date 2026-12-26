@@ -1,6 +1,7 @@
 import type { Logger } from "./log.ts";
 
-export type CheckResult = { state: "done" } | { state: "needed"; reason: string };
+/** `nameOnly`: all that is wrong is n8c's old name in the comments of a file, which only `install` minds. */
+export type CheckResult = { state: "done" } | { state: "needed"; reason: string; nameOnly?: true };
 
 export interface Step {
   name: string;

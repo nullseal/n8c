@@ -2,6 +2,7 @@ import { type CheckItem, item } from "../core/check.ts";
 import { backsUpQdrant, type Config } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
 import { lastLines, runChecked } from "../core/exec.ts";
+import { afterRename, newWords } from "../core/places.ts";
 import type { Runner } from "../core/runner.ts";
 import type { CheckResult, Step } from "../core/step.ts";
 import {
@@ -15,8 +16,20 @@ import {
 import { backupService, backupTimer } from "../templates/backup.ts";
 import { NotFoundError } from "../core/errors.ts";
 
-export const BACKUP_TIMER = "n8nctl-backup.timer";
-export const BACKUP_SERVICE = "n8nctl-backup.service";
+export const BACKUP_TIMER = "n8c-backup.timer";
+export const BACKUP_SERVICE = "n8c-backup.service";
+/** The units of 0.11.0 and earlier, until `install` renames them. */
+export const OLD_BACKUP_TIMER = "n8nctl-backup.timer";
+export const OLD_BACKUP_SERVICE = "n8nctl-backup.service";
+
+/** The names of the backup units on this host: the old ones while only an old timer is there. */
+export async function backupUnits(runner: Runner): Promise<{ timer: string; service: string }> {
+  const old = !(await runner.exists(`${UNIT_DIR}/${BACKUP_TIMER}`)) &&
+    await runner.exists(`${UNIT_DIR}/${OLD_BACKUP_TIMER}`);
+  return old
+    ? { timer: OLD_BACKUP_TIMER, service: OLD_BACKUP_SERVICE }
+    : { timer: BACKUP_TIMER, service: BACKUP_SERVICE };
+}
 
 /**
  * A backup folder name as `backup` writes it: <UTC timestamp>_<n8n version>, where `unknown` stands
@@ -40,6 +53,14 @@ export function backupFiles(cfg: Config): BackupFile[] {
   return BACKUP_FILES.filter((f) => f !== "qdrant.snapshot" || backsUpQdrant(cfg));
 }
 
+/**
+ * The text of a manifest. 0.11.0 and earlier know the version as `n8nctlVersion`, take a manifest without it
+ * for broken, and delete such a backup when `backup.keep` is set. So it stays there under that name too, for
+ * a host that goes back to them.
+ */
+export const manifestText = (m: Manifest): string =>
+  `${JSON.stringify({ ...m, n8nctlVersion: m.n8cVersion }, null, 2)}\n`;
+
 /** What a backup holds. Written first as incomplete, rewritten as complete at the very end. */
 export interface Manifest {
   formatVersion: 1;
@@ -47,7 +68,7 @@ export interface Manifest {
   /** Start of the run (ISO); status reads it for the age of the newest backup. */
   createdAt: string;
   finishedAt?: string;
-  n8nctlVersion: string;
+  n8cVersion: string;
   n8nVersion: string;
   nodeVersion: string;
   postgresVersion: string;
@@ -82,7 +103,6 @@ export function parseManifest(text: string): Manifest {
   for (
     const k of [
       "createdAt",
-      "n8nctlVersion",
       "n8nVersion",
       "nodeVersion",
       "postgresVersion",
@@ -92,6 +112,10 @@ export function parseManifest(text: string): Manifest {
   ) {
     if (!isString(m[k])) throw new Error(`bad ${k}`);
   }
+  // Backups of 0.11.0 and earlier have the version under the old name.
+  const { n8nctlVersion, ...rest } = m;
+  const n8cVersion = m.n8cVersion ?? n8nctlVersion;
+  if (!isString(n8cVersion)) throw new Error("bad n8cVersion");
   if (typeof m.n8nRunning !== "boolean") throw new Error("bad n8nRunning");
   const files = m.files as Record<string, unknown>;
   if (typeof files !== "object" || files === null || Array.isArray(files)) {
@@ -109,7 +133,7 @@ export function parseManifest(text: string): Manifest {
       throw new Error(`bad ${k}`);
     }
   }
-  return m as unknown as Manifest;
+  return { ...rest, n8cVersion } as unknown as Manifest;
 }
 
 /** The manifest of a backup folder; throws a one-line reason naming the file. */
@@ -217,9 +241,11 @@ async function newestBackupCheck(runner: Runner, cfg: Config, now: Date): Promis
 /** The newest backup, and with `backup.schedule` the timer that takes them. */
 export async function backupChecks(runner: Runner, cfg: Config, now: Date): Promise<CheckItem[]> {
   if (cfg.backup.schedule === undefined) return [await newestBackupCheck(runner, cfg, now)];
-  const timer = await runner.run("systemctl", ["is-enabled", BACKUP_TIMER]);
-  // is-enabled exits 0 for static and alias too, which never start on a schedule.
-  const enabled = timer.code === 0 && timer.stdout.trim() === "enabled";
+  let enabled = await isEnabled(runner, BACKUP_TIMER);
+  // A rename that was cut off can leave both files, with the old timer still the one that runs.
+  if (!enabled && await runner.exists(`${UNIT_DIR}/${OLD_BACKUP_TIMER}`)) {
+    enabled = await isEnabled(runner, OLD_BACKUP_TIMER);
+  }
   return [
     await newestBackupCheck(runner, cfg, now),
     item("backup timer", enabled, enabled ? "enabled" : "not enabled"),
@@ -230,8 +256,8 @@ export async function backupChecks(runner: Runner, cfg: Config, now: Date): Prom
  * Install steps for the backups. Without `backup.schedule`: the step that takes away the timer of an
  * earlier config (see `timerOffStep`), then the backup folder (2). With it, in order:
  *
- * 1. `n8nctl-backup.service` (oneshot, runs `/usr/local/bin/n8c ctl backup
- *    --config /etc/n8nctl/config.yaml`) and `n8nctl-backup.timer` (`OnCalendar=`
+ * 1. `n8c-backup.service` (oneshot, runs `/usr/local/bin/n8c ctl backup
+ *    --config /etc/n8c/config.yaml`) and `n8c-backup.timer` (`OnCalendar=`
  *    from `backup.schedule`, `Persistent=true`) via `writeUnit`, rendered from
  *    `src/templates/backup.ts`. The schedule is checked with
  *    `systemd-analyze calendar` first. Records `backupTimer` right after. A
@@ -270,19 +296,23 @@ export function backupTimerInstallSteps(ctx: InstallContext): Step[] {
     },
   };
   if (schedule === undefined) return [timerOffStep(ctx), folder];
-  const units = (): [string, string][] => [
-    [BACKUP_SERVICE, backupService({ configPath: ctx.configPath })],
-    [BACKUP_TIMER, backupTimer({ schedule })],
-  ];
+  // Under the old name, which `install` has renamed before it gets here, the old config path stays.
+  const units = async (): Promise<[string, string][]> => {
+    const { timer, service } = await backupUnits(runner);
+    const configPath = timer === BACKUP_TIMER ? afterRename(ctx.configPath) : ctx.configPath;
+    return [[service, backupService({ configPath })], [timer, backupTimer({ schedule })]];
+  };
 
   return [
     {
       name: "backup timer units",
       async check() {
-        for (const [name, content] of units()) {
+        for (const [name, content] of await units()) {
           const current = await readOrNull(runner, `${UNIT_DIR}/${name}`);
           if (current === null) return needed(`${UNIT_DIR}/${name} is missing`);
-          if (current !== content) return needed(`${UNIT_DIR}/${name} differs from the config`);
+          // A unit of 0.11.0 that only has the old names in it waits for the rename.
+          const same = name.startsWith("n8nctl") ? newWords(current) === newWords(content) : current === content;
+          if (!same) return needed(`${UNIT_DIR}/${name} differs from the config`);
           if (await needsReload(runner, name)) return needed(notLoaded(name));
         }
         if (!(await ctx.state.has("backupTimer"))) {
@@ -293,14 +323,15 @@ export function backupTimerInstallSteps(ctx: InstallContext): Step[] {
       async apply() {
         const problem = await backupUnitsProblem(ctx);
         if (problem) throw new Error(problem);
+        const { timer } = await backupUnits(runner);
         let timerChanged = false;
-        for (const [name, content] of units()) {
+        for (const [name, content] of await units()) {
           const changed = await writeUnit(runner, name, content);
-          if (name === BACKUP_TIMER) timerChanged = changed;
+          if (name === timer) timerChanged = changed;
         }
         await ctx.state.record("backupTimer", ctx.now());
-        if (timerChanged && (await isActive(runner, BACKUP_TIMER))) {
-          await restart(runner, BACKUP_TIMER);
+        if (timerChanged && (await isActive(runner, timer))) {
+          await restart(runner, timer);
         }
       },
     },
@@ -308,15 +339,13 @@ export function backupTimerInstallSteps(ctx: InstallContext): Step[] {
     {
       name: "backup timer enabled",
       async check() {
-        const enabled = await runner.run("systemctl", ["is-enabled", BACKUP_TIMER]);
-        if (enabled.code !== 0 || enabled.stdout.trim() !== "enabled") {
-          return needed(`${BACKUP_TIMER} is not enabled`);
-        }
-        if (!(await isActive(runner, BACKUP_TIMER))) return needed(`${BACKUP_TIMER} is not active`);
+        const { timer } = await backupUnits(runner);
+        if (!(await isEnabled(runner, timer))) return needed(`${timer} is not enabled`);
+        if (!(await isActive(runner, timer))) return needed(`${timer} is not active`);
         return DONE;
       },
       async apply() {
-        await enableAndStart(runner, BACKUP_TIMER);
+        await enableAndStart(runner, (await backupUnits(runner)).timer);
       },
     },
   ];
@@ -327,15 +356,15 @@ export function backupTimerInstallSteps(ctx: InstallContext): Step[] {
  * units. The service goes with the timer, which alone starts it. The record goes last, so a run that
  * dies in between, even before systemd has read the change, is finished by the next one.
  */
-function timerOffStep(ctx: InstallContext): Step {
+export function timerOffStep(ctx: InstallContext): Step {
   const { runner, state } = ctx;
-  const timer = `${UNIT_DIR}/${BACKUP_TIMER}`;
-  const service = `${UNIT_DIR}/${BACKUP_SERVICE}`;
+  const timers = [BACKUP_TIMER, OLD_BACKUP_TIMER];
+  const paths = [...timers, BACKUP_SERVICE, OLD_BACKUP_SERVICE].map((u) => `${UNIT_DIR}/${u}`);
   const why = "but the config has no backup.schedule";
   return {
     name: "backup timer off",
     async check() {
-      for (const path of [timer, service]) {
+      for (const path of paths) {
         if (await runner.exists(path)) return needed(`${path} is there, ${why}`);
       }
       return await state.has("backupTimer")
@@ -343,12 +372,13 @@ function timerOffStep(ctx: InstallContext): Step {
         : DONE;
     },
     async apply() {
-      if (await runner.exists(timer)) {
+      for (const timer of timers) {
+        if (!(await runner.exists(`${UNIT_DIR}/${timer}`))) continue;
         // systemctl finds a unit by its file, so this comes before the file goes.
-        await runChecked(runner, "systemctl", ["disable", "--now", BACKUP_TIMER]);
-        await runner.remove(timer);
+        await runChecked(runner, "systemctl", ["disable", "--now", timer]);
+        await runner.remove(`${UNIT_DIR}/${timer}`);
       }
-      if (await runner.exists(service)) await runner.remove(service);
+      for (const path of paths) if (await runner.exists(path)) await runner.remove(path);
       await runChecked(runner, "systemctl", ["daemon-reload"]);
       await state.forget("backupTimer");
     },
@@ -394,7 +424,13 @@ export async function backupDirectoryCheck(ctx: InstallContext): Promise<CheckRe
   );
 }
 
-async function isActive(runner: Runner, unit: string): Promise<boolean> {
+async function isEnabled(runner: Runner, unit: string): Promise<boolean> {
+  const res = await runner.run("systemctl", ["is-enabled", unit]);
+  // is-enabled exits 0 for static and alias too, which never start on a schedule.
+  return res.code === 0 && res.stdout.trim() === "enabled";
+}
+
+export async function isActive(runner: Runner, unit: string): Promise<boolean> {
   const res = await runner.run("systemctl", ["is-active", unit]);
   return res.code === 0 && res.stdout.trim() === "active";
 }

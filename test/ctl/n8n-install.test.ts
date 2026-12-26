@@ -29,7 +29,7 @@ const BIN = "/usr/bin/n8n";
 const UNIT_PATH = "/etc/systemd/system/n8n.service";
 const READY = "http://127.0.0.1:5678/healthz/readiness";
 const FAST = { readyTimeoutMs: 30, readyIntervalMs: 1, npmRetryDelayMs: 0 };
-const NPM_CACHE = "/var/tmp/n8nctl-npm.Xy12Ab";
+const NPM_CACHE = "/var/tmp/n8c-npm.Xy12Ab";
 
 /**
  * A fresh host after the earlier install steps: Node.js with npm (prefix /usr),
@@ -72,7 +72,7 @@ class Host extends FakeRunner {
     this.dirs.set("/etc/n8n", { mode: 0o750, owner: "root:root" });
     this.files.set(N8N_ENV_PATH, `DB_POSTGRESDB_PASSWORD=${DB_PW}\n`);
     this.fileOptions.set(N8N_ENV_PATH, { mode: 0o600, owner: "root:root" });
-    this.on(/^mktemp -d \/var\/tmp\/n8nctl-npm\.XXXXXX$/, { stdout: `${NPM_CACHE}\n` });
+    this.on(/^mktemp -d \/var\/tmp\/n8c-npm\.XXXXXX$/, { stdout: `${NPM_CACHE}\n` });
   }
 
   override run(cmd: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
@@ -603,7 +603,7 @@ test("env template: exact text for the example config", () => {
   const cfg = exampleConfig();
   assertEquals(
     n8nEnv(cfg, { dbPassword: "dbpw", encryptionKey: "key", smtpPassword: 'p"a\\s$s`' }),
-    `# Managed by n8nctl; changes here are overwritten by \`n8nctl install\`.
+    `# Managed by n8c ctl; changes here are overwritten by \`n8c ctl install\`.
 NODE_ENV=production
 N8N_USER_FOLDER=/var/lib/n8n
 N8N_ENCRYPTION_KEY=key
@@ -1046,4 +1046,29 @@ test("env step: a name in both n8n.env and n8nEnv is refused", async () => {
   assertEquals(await step.check(), { state: "needed", reason: `write ${N8N_ENV_PATH} (${why})` });
   await assertRejects(() => step.apply(), Error, why);
   assertEquals(h.files.get(N8N_ENV_PATH), before);
+});
+
+/** The text as 0.11.0 wrote it: n8c's name in the comments was n8nctl. */
+const oldWords = (text: string) => text.replaceAll("/etc/n8c/", "/etc/n8nctl/").replaceAll(/^(#.*)n8c ctl(.*)$/gm, (l) => l.replaceAll("n8c ctl", "n8nctl"));
+
+test("an env file of 0.11.0 gets the new name in its comments without a restart", async () => {
+  const h = await Host.installed();
+  const want = h.files.get(N8N_ENV_PATH)!;
+  const old = oldWords(want);
+  assertStringIncludes(old, "# Managed by n8nctl; changes here are overwritten by `n8nctl install`.\n");
+  h.files.set(N8N_ENV_PATH, old);
+  const steps = n8nInstallSteps(ctxFor(h), FAST);
+  assertEquals(await steps[4].check(), {
+    state: "needed",
+    reason: `write ${N8N_ENV_PATH}: only n8c's name in its comments changes, so n8n is not restarted`,
+    nameOnly: true,
+  });
+  const reports = await runSteps(steps, { dryRun: false, log: new MemoryLogger() });
+  assertEquals(reports.filter((x) => x.outcome === "applied").map((x) => x.name), ["n8n env file"]);
+  assertEquals(h.files.get(N8N_ENV_PATH), want);
+  assert(!h.calls.some((c) => c.line.startsWith("systemctl restart")));
+  // With another change in it the restart stays.
+  h.files.set(N8N_ENV_PATH, old.replace("N8N_PORT=5678", "N8N_PORT=5679"));
+  await runSteps(n8nInstallSteps(ctxFor(h), FAST), { dryRun: false, log: new MemoryLogger() });
+  assert(h.calls.some((c) => c.line === "systemctl restart n8n.service"));
 });

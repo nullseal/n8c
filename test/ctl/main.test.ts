@@ -74,7 +74,7 @@ test("upgrade needs one exact VERSION; rollback takes at most one BACKUP", async
   // Arguments are fine; the missing config is what stops these.
   for (const argv of [["rollback"], ["rollback", "x"], ["upgrade", "2.50.16", "--allow-major"]]) {
     assertEquals((await run(argv)).lines, [
-      "config: config file not found: /etc/n8nctl/config.yaml",
+      "config: config file not found: /etc/n8c/config.yaml",
     ]);
   }
 });
@@ -107,7 +107,7 @@ test("restore needs exactly one BACKUP argument", async () => {
 
 test("status with a missing config exits 2", async () => {
   const res = await run(["status"]);
-  assertEquals(res, { code: 2, lines: ["config: config file not found: /etc/n8nctl/config.yaml"] });
+  assertEquals(res, { code: 2, lines: ["config: config file not found: /etc/n8c/config.yaml"] });
 });
 
 test("status reads --config and runs the checks", async () => {
@@ -145,7 +145,7 @@ test("an unreadable config exits 2", async () => {
   r.readFile = () => Promise.reject(new PermissionDeniedError("permission denied"));
   assertEquals(await run(["status"], r), {
     code: 2,
-    lines: ["config: config file not readable: /etc/n8nctl/config.yaml"],
+    lines: ["config: config file not readable: /etc/n8c/config.yaml"],
   });
 });
 
@@ -219,7 +219,7 @@ test("install, restore, upgrade and rollback do not change the host from Node.js
   }
   // A dry run and the read-only commands go on to read the config.
   for (const argv of [["install", "--dry-run"], ["status"], ["backup"]]) {
-    assertEquals((await onNode(argv)).lines, ["config: config file not found: /etc/n8nctl/config.yaml"]);
+    assertEquals((await onNode(argv)).lines, ["config: config file not found: /etc/n8c/config.yaml"]);
   }
 });
 
@@ -263,7 +263,7 @@ test("a value written onto a short flag counts as @std/cli's value would: false 
   assertEquals(parseCommandLine(["install", "-y-"]).args.yes, true);
   assertEquals(parseCommandLine(["status", "-1y"]).unknown, "-1y");
   // The run then goes on as with no -y.
-  assertEquals((await run(["install", "-y0"])).lines, ["config: config file not found: /etc/n8nctl/config.yaml"]);
+  assertEquals((await run(["install", "-y0"])).lines, ["config: config file not found: /etc/n8c/config.yaml"]);
 });
 
 test("the last short flag of a group takes a following true or false", () => {
@@ -327,7 +327,7 @@ test("onNode is the path of Node.js, and undefined where Deno runs n8c", () => {
 /** A runner whose config is the example one. */
 function configured(): FakeRunner {
   const r = new FakeRunner();
-  r.files.set("/etc/n8nctl/config.yaml", EXAMPLE_YAML);
+  r.files.set("/etc/n8c/config.yaml", EXAMPLE_YAML);
   return r;
 }
 
@@ -404,7 +404,7 @@ test("a lock or log that fails for another reason ends the run as an unexpected 
   });
   assertEquals(logDenied, {
     code: 1,
-    lines: ["backup must run as root (use sudo): cannot write the log in /var/log/n8nctl"],
+    lines: ["backup must run as root (use sudo): cannot write the log in /var/log/n8c"],
   });
   assertEquals(released, ["lock", "lock"]);
 });
@@ -451,13 +451,13 @@ test("a guarded run holds the process's own signal guard by default, and lets it
 test("without root's rights the default lock and log say to use sudo", { skip: IS_ROOT && !process.seteuid }, async () => {
   // As root this runs as nobody: /run and /var/log stay as they are.
   const lockRes = await unprivileged(() => runWith(["backup"], {}));
-  assertEquals(lockRes, { code: 1, lines: ["backup must run as root (use sudo): cannot open the lock /run/n8nctl.lock"] });
+  assertEquals(lockRes, { code: 1, lines: ["backup must run as root (use sudo): cannot open the lock /run/n8c.lock"] });
   const logRes = await unprivileged(() =>
     runWith(["backup"], { lock: () => Promise.resolve({ release: () => Promise.resolve() }) })
   );
   assertEquals(logRes, {
     code: 1,
-    lines: ["backup must run as root (use sudo): cannot write the log in /var/log/n8nctl"],
+    lines: ["backup must run as root (use sudo): cannot write the log in /var/log/n8c"],
   });
 });
 
@@ -467,7 +467,7 @@ test("by default the question reads stdin, and only a terminal is asked", async 
 import { FakeRunner } from ${url("../../src/ctl/core/fake-runner.ts")};
 import { EXAMPLE_YAML } from ${url("./helpers/helpers.ts")};
 const runner = new FakeRunner();
-runner.files.set("/etc/n8nctl/config.yaml", EXAMPLE_YAML);
+runner.files.set("/etc/n8c/config.yaml", EXAMPLE_YAML);
 const lock = () => Promise.resolve({ release: () => Promise.resolve() });
 const deps = { runner, lock, command: () => Promise.resolve(0) };
 console.log(await main(["restore", "b1"], deps));

@@ -68,7 +68,7 @@ function complete(name: string) {
     formatVersion: 1,
     status: "complete",
     createdAt: "2026-12-01T00:00:00Z",
-    n8nctlVersion: "0.3.0",
+    n8cVersion: "0.3.0",
     n8nVersion: "2.49.9",
     nodeVersion: "24.1.0",
     postgresVersion: "16.4",

@@ -29,7 +29,7 @@ qdrant_sum() {
 }
 SMTP_DUMMY='p w#1$x"y\z'
 DIR=/var/backups/n8n
-LOGS=/var/log/n8nctl
+LOGS=/var/log/n8c
 
 image="n8c-ctl-e2e-install:$ubuntu"
 tag="n8c-ctl-e2e-upgrade-$$"
@@ -86,10 +86,10 @@ done
 docker cp -q "$work/n8c" "$c:/usr/local/bin/n8c"
 docker cp -q test/e2e-ctl/install/inspect.sh "$c:/usr/local/sbin/e2e-inspect"
 docker cp -q test/e2e-ctl/backup/data.sh "$c:/usr/local/sbin/e2e-data"
-x "$c" mkdir -p /etc/n8nctl /root/captured
-docker cp -q "$work/secrets.yaml" "$c:/etc/n8nctl/secrets.yaml"
-x "$c" sh -c 'chown root:root /etc/n8nctl/secrets.yaml && chmod 600 /etc/n8nctl/secrets.yaml'
-docker cp -q "$work/config.yaml" "$c:/etc/n8nctl/config.yaml"
+x "$c" mkdir -p /etc/n8c /root/captured
+docker cp -q "$work/secrets.yaml" "$c:/etc/n8c/secrets.yaml"
+x "$c" sh -c 'chown root:root /etc/n8c/secrets.yaml && chmod 600 /etc/n8c/secrets.yaml'
+docker cp -q "$work/config.yaml" "$c:/etc/n8c/config.yaml"
 
 # ctl LABEL ARGS...: run `n8c ctl ARGS`; its combined output in $out (and a copy in the
 # container for the secret search), its exit code in $code.
@@ -124,10 +124,10 @@ wait_ready() {
   for _ in $(seq 1 180); do ready && return 0 || sleep 2; done
   fail "n8n did not become ready"
 }
-lock_free() { x "$c" flock -n /run/n8nctl.lock true || fail "the lock is still held"; }
+lock_free() { x "$c" flock -n /run/n8c.lock true || fail "the lock is still held"; }
 # from to backup result rolledBackAt (or "none")
 last_upgrade() {
-  x "$c" node -p "const u = require('/var/lib/n8nctl/state.json').lastUpgrade;
+  x "$c" node -p "const u = require('/var/lib/n8c/state.json').lastUpgrade;
     u ? [u.from, u.to, u.backup, u.result, u.rolledBackAt ? 'rolled-back' : '-'].join(' ') : 'none'"
 }
 backups() { x "$c" sh -c "ls $DIR | grep -E '^[0-9]{8}T[0-9]{6}Z_' || true"; }
@@ -138,8 +138,8 @@ stop_ps() { x "$c" sh -c 'kill "$(cat /run/e2e-ps.pid)"' || true; wait || true; 
 # Everything a refused or dry run must not change.
 host_state() {
   x "$c" sh -c "e2e-data dbs; e2e-data rows; ls -a /etc/n8n /var/lib/n8n /var/lib/qdrant $DIR
-    sha256sum /etc/n8nctl/config.yaml /var/lib/n8nctl/state.json /usr/lib/node_modules/n8n/package.json
-    stat -c '%U:%G %a' /etc/n8nctl/config.yaml; node --version; systemctl is-active n8n qdrant || true"
+    sha256sum /etc/n8c/config.yaml /var/lib/n8c/state.json /usr/lib/node_modules/n8n/package.json
+    stat -c '%U:%G %a' /etc/n8c/config.yaml; node --version; systemctl is-active n8n qdrant || true"
 }
 newest_log() { x "$c" sh -c "ls -t $LOGS/*-$1.log | head -1"; }
 # Waits in the container until the newest log of a run of `$1` that is not in `$2` shows `$3`,
@@ -196,26 +196,26 @@ grep -qE '^install: [1-9][0-9]* steps applied' <<<"$out" || fail "install did no
 
 # --- 2. dry run ------------------------------------------------------------------------------------
 phase "2. upgrade --dry-run changes nothing, takes no lock and writes no log"
-docker exec -d "$c" flock -o /run/n8nctl.lock sleep 300
+docker exec -d "$c" flock -o /run/n8c.lock sleep 300
 sleep 1
-x "$c" flock -n /run/n8nctl.lock true 2>/dev/null && fail "the test could not hold the lock"
+x "$c" flock -n /run/n8c.lock true 2>/dev/null && fail "the test could not hold the lock"
 before="$(host_state)"
 logs="$(x "$c" ls $LOGS)"
 ctl up-dry upgrade "$TO" --dry-run
 expect_code "upgrade dry run" 0
 has "upgrade dry run" "would n8n: npm install -g n8n@$TO"
-has "upgrade dry run" "would config: n8n.version $TO in /etc/n8nctl/config.yaml"
+has "upgrade dry run" "would config: n8n.version $TO in /etc/n8c/config.yaml"
 has "upgrade dry run" "dry run: nothing changed"
 [ "$(host_state)" = "$before" ] || fail "the dry run changed the host"
 [ "$(x "$c" ls $LOGS)" = "$logs" ] || fail "the dry run wrote a log"
-x "$c" pkill -f 'flock -o /run/n8nctl.lock'
+x "$c" pkill -f 'flock -o /run/n8c.lock'
 lock_free
 echo "  ok   nothing changed, no log, ran while another process held the lock"
 
 # --- 3. the upgrade -------------------------------------------------------------------------------
 phase "3. seed data, then upgrade $TO --yes"
 x "$c" e2e-data seed >/dev/null || fail "seeding failed"
-x "$c" cp -p /etc/n8nctl/config.yaml /root/config.before
+x "$c" cp -p /etc/n8c/config.yaml /root/config.before
 keysum="$(x "$c" e2e-data keysum)"
 [ "$(migrated)" = 0 ] || fail "n8n $FROM has the $MIGRATION migration already"
 watch_ps "$c"
@@ -229,10 +229,10 @@ has "upgrade" "all checks passed"
 [ "$(installed)" = "$TO" ] || fail "n8n $(installed) is installed after the upgrade"
 ready || fail "n8n is not ready after the upgrade"
 [ "$(migrated)" = 1 ] || fail "the $MIGRATION migration did not run"
-diff="$(x "$c" sh -c 'diff /root/config.before /etc/n8nctl/config.yaml | grep "^[<>]"' || true)"
+diff="$(x "$c" sh -c 'diff /root/config.before /etc/n8c/config.yaml | grep "^[<>]"' || true)"
 [ "$diff" = "$(printf '<   version: %s\n>   version: %s' "$FROM" "$TO")" ] ||
   fail "the config changed in more than the version line: $diff"
-[ "$(x "$c" stat -c '%U:%G %a' /etc/n8nctl/config.yaml)" = "$(x "$c" stat -c '%U:%G %a' /root/config.before)" ] ||
+[ "$(x "$c" stat -c '%U:%G %a' /etc/n8c/config.yaml)" = "$(x "$c" stat -c '%U:%G %a' /root/config.before)" ] ||
   fail "the config's owner or mode changed"
 up1="$(backups | tail -1)"
 case "$up1" in *_"$FROM") ;; *) fail "the upgrade's backup is $up1" ;; esac
@@ -251,7 +251,7 @@ echo "  ok   n8n $TO ready, migrated; one config line changed; backup $up1; key 
 # --- 4. retention ------------------------------------------------------------------------------------
 phase "4. keep 1: two backups leave the upgrade's backup in place"
 x "$c" e2e-data sql "INSERT INTO e2e_marker VALUES ('after-upgrade')"
-x "$c" sed -i 's/^  keep: 7$/  keep: 1/' /etc/n8nctl/config.yaml
+x "$c" sed -i 's/^  keep: 7$/  keep: 1/' /etc/n8c/config.yaml
 sleep 1
 ctl backup-keep1-a backup
 expect_code "first backup with keep 1" 0
@@ -264,7 +264,7 @@ has "second backup with keep 1" "kept $up1 (the backup of the last upgrade; roll
 has "second backup with keep 1" "pruned $k1 (more than backup.keep 1)"
 k2="$(backups | tail -1)"
 [ "$(backups | paste -sd' ' -)" = "$up1 $k2" ] || fail "after pruning: $(backups | paste -sd' ' -)"
-x "$c" sed -i 's/^  keep: 1$/  keep: 7/' /etc/n8nctl/config.yaml
+x "$c" sed -i 's/^  keep: 1$/  keep: 7/' /etc/n8c/config.yaml
 echo "  ok   $up1 kept beyond keep 1; $k1 pruned"
 
 # --- 5. the rollback ---------------------------------------------------------------------------------
@@ -286,7 +286,7 @@ has "rollback" "kept  the old database as n8n_pre_restore_"
 has "rollback" "all checks passed"
 [ "$(installed)" = "$FROM" ] || fail "n8n $(installed) is installed after the rollback"
 ready || fail "n8n is not ready after the rollback"
-x "$c" cmp -s /root/config.before /etc/n8nctl/config.yaml || fail "the config is not as before the upgrade"
+x "$c" cmp -s /root/config.before /etc/n8c/config.yaml || fail "the config is not as before the upgrade"
 [ "$(migrated)" = 0 ] || fail "the $MIGRATION migration is still there"
 [ "$(x "$c" e2e-data rows)" = 3 ] || fail "the row added after the upgrade is still there"
 x "$c" e2e-data check >/dev/null || fail "the data of the backup is not all there"
@@ -375,7 +375,7 @@ has "upgrade whose npm fails" "n8n was started again"
 wait_ready
 up3="$(last_upgrade | cut -d' ' -f3)"
 [ "$(last_upgrade)" = "$FROM $TO $up3 failed -" ] || fail "lastUpgrade is $(last_upgrade)"
-x "$c" grep -q "^  version: $FROM\$" /etc/n8nctl/config.yaml || fail "the config changed"
+x "$c" grep -q "^  version: $FROM\$" /etc/n8c/config.yaml || fail "the config changed"
 ctl status-after-npm status
 expect_code "status after the npm failure" 0
 ctl rollback-3 rollback --yes

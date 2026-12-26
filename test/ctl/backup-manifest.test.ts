@@ -22,7 +22,7 @@ export function manifest(over: Partial<Manifest> = {}): Manifest {
     status: "complete",
     createdAt: "2026-12-13T02:30:00.000Z",
     finishedAt: "2026-12-13T02:31:00.000Z",
-    n8nctlVersion: "0.3.0",
+    n8cVersion: "0.3.0",
     n8nVersion: "2.49.9",
     nodeVersion: "24.1.0",
     postgresVersion: "16.4",
@@ -199,13 +199,13 @@ test("newest backup: a folder it cannot list is reported, whatever was thrown", 
 });
 
 test("backup timer check: only an enabled timer counts, not a static one", async () => {
-  const r = new FakeRunner().on("systemctl is-enabled n8nctl-backup.timer", { stdout: "static\n" });
+  const r = new FakeRunner().on("systemctl is-enabled n8c-backup.timer", { stdout: "static\n" });
   assertEquals((await backupChecks(r, cfg, NOW))[1], {
     name: "backup timer",
     ok: false,
     detail: "not enabled",
   });
-  r.on("systemctl is-enabled n8nctl-backup.timer", { stdout: "enabled\n" });
+  r.on("systemctl is-enabled n8c-backup.timer", { stdout: "enabled\n" });
   assertEquals((await backupChecks(r, cfg, NOW))[1], {
     name: "backup timer",
     ok: true,

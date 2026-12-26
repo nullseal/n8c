@@ -229,10 +229,10 @@ x "$old" cat /root/discovered.yaml |
   sed 's/"FILL IN"$/n8n_user/' >"$work/config.yaml"
 grep -qE '^  user: n8n_user$' "$work/config.yaml" || fail "the config lacks postgres.user"
 printf "n8nEnv:\n  N8N_RUNNERS_AUTH_TOKEN: '%s'\n" "$(marker token)" >"$work/secrets.yaml"
-x "$new" install -d -m 700 /etc/n8nctl
-docker cp -q "$work/config.yaml" "$new:/etc/n8nctl/config.yaml"
-docker cp -q "$work/secrets.yaml" "$new:/etc/n8nctl/secrets.yaml"
-x "$new" sh -c 'chown root:root /etc/n8nctl/* && chmod 600 /etc/n8nctl/*'
+x "$new" install -d -m 700 /etc/n8c
+docker cp -q "$work/config.yaml" "$new:/etc/n8c/config.yaml"
+docker cp -q "$work/secrets.yaml" "$new:/etc/n8c/secrets.yaml"
+x "$new" sh -c 'chown root:root /etc/n8c/* && chmod 600 /etc/n8c/*'
 docker exec "$new" n8c ctl install --yes >"$work/install.out" 2>&1 </dev/null &
 install_job=$!
 
@@ -391,8 +391,8 @@ for c in "$old" "$new"; do
   docker cp -q "$work/patterns" "$c:/root/e2e/patterns"
   x "$c" sh -c 'journalctl -o cat --no-pager >/root/captured/journal.txt; [ -s /root/captured/ps.log ]' ||
     fail "$c: no ps samples were taken"
-  hits="$(x "$c" sh -c 'ls -d /root/captured /root/discovered.yaml /var/log/n8nctl /var/log/postgresql \
-    /etc/n8nctl/config.yaml /var/lib/n8nctl '"$DIR"'/*/manifest.json 2>/dev/null |
+  hits="$(x "$c" sh -c 'ls -d /root/captured /root/discovered.yaml /var/log/n8c /var/log/postgresql \
+    /etc/n8c/config.yaml /var/lib/n8c '"$DIR"'/*/manifest.json 2>/dev/null |
     xargs grep -rlF -f /root/e2e/patterns' || true)"
   [ -z "$hits" ] || fail "a secret is in: $hits"
 done

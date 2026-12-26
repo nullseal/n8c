@@ -1,6 +1,7 @@
 import { ALL_INTERFACES } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
 import { failure } from "../core/exec.ts";
+import { inPlace } from "../core/places.ts";
 import { inBothFiles, OPERATOR_SECRETS_PATH, readOperatorSecrets } from "../core/secrets.ts";
 import type { Component } from "../core/state.ts";
 import { n8nTooOld, OLDEST_N8N } from "../core/version.ts";
@@ -26,6 +27,7 @@ import {
   serviceState,
   systemInstallSteps,
 } from "../modules/system.ts";
+import { renameProblems, renameSteps } from "./rename.ts";
 import { runStatus } from "./status.ts";
 
 export const SUPPORTED = ["22.04", "24.04"];
@@ -88,7 +90,7 @@ async function certificateProblems(ctx: InstallContext): Promise<string[]> {
 }
 
 async function secretsProblems(ctx: InstallContext): Promise<string[]> {
-  const path = OPERATOR_SECRETS_PATH;
+  const path = await inPlace(ctx.runner, OPERATOR_SECRETS_PATH);
   const smtp = ctx.cfg.n8n.smtp !== undefined;
   const st = await ctx.runner.stat(path);
   const exposed = st && (st.owner !== "root" || (st.mode & 0o077) !== 0)
@@ -264,7 +266,7 @@ export async function versionProblems(ctx: InstallContext): Promise<string[]> {
 }
 
 /**
- * Preflight, then the install steps, then the status report. Returns the exit
+ * Preflight, then the rename of what 0.11.0 left (`rename.ts`), the install steps, then the status report. Returns the exit
  * code: 0 done (or the dry run planned), 1 preflight, a step or status failed.
  * `steps` replaces the module steps, for tests only.
  */
@@ -273,7 +275,11 @@ export async function runInstall(
   opts: { dryRun: boolean; steps?: Step[] },
 ): Promise<number> {
   const { log } = ctx;
-  const problems = [...await preflight(ctx), ...await versionProblems(ctx)];
+  const problems = [
+    ...await preflight(ctx),
+    ...await versionProblems(ctx),
+    ...await renameProblems(ctx),
+  ];
   if (problems.length > 0) {
     for (const p of problems) log.error(`preflight: ${p}`);
     log.error("install stopped before changing anything");
@@ -307,7 +313,8 @@ export async function runInstall(
 
   let reports;
   try {
-    reports = await runSteps(opts.steps ?? installSteps(ctx), { dryRun: opts.dryRun, log });
+    const steps = [...await renameSteps(ctx), ...(opts.steps ?? installSteps(ctx))];
+    reports = await runSteps(steps, { dryRun: opts.dryRun, log });
   } catch (e) {
     if (!(e instanceof StepError)) throw e;
     const detail = e.message.slice(e.step.length + 2);

@@ -12,10 +12,10 @@ export const OLD_STORAGE = "/srv/vector-db/storage";
 export const OLD_SNAPSHOTS = "/srv/vector-db/snapshots";
 export const NEW_UNIT_PATH = "/etc/systemd/system/qdrant.service";
 export const NEW_STORAGE = "/var/lib/qdrant/storage";
-export const QMARK = "/var/lib/n8nctl/pending/adopt-qdrant";
+export const QMARK = "/var/lib/n8c/pending/adopt-qdrant";
 export const QCOPY = "/var/backups/n8n/adopt-qdrant-20261213T030000Z";
 const DATA = "/collections/docs/data";
-const TMP = "/tmp/n8nctl-qdrant.Ab12Cd";
+const TMP = "/tmp/n8c-qdrant.Ab12Cd";
 
 export const qdrantBlock = (over: Record<string, unknown> = {}) => ({
   version: "1.18.1",
@@ -183,7 +183,7 @@ export class QdrantAdoptHost extends AdoptHost {
       case "df":
         return { stdout: `Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 25000000 1 ${last === this.ownDisk ? "1000 9% /srv" : `${this.freeKb} 9% /`}\n` };
       case "mktemp":
-        if (last.startsWith("/tmp/n8nctl-qdrant.")) return { stdout: `${TMP}\n` };
+        if (last.startsWith("/tmp/n8c-qdrant.")) return { stdout: `${TMP}\n` };
         return super.play(cmd, args, line, opts);
       case "curl":
         return {};
@@ -216,7 +216,7 @@ export class QdrantAdoptHost extends AdoptHost {
       case "systemctl": {
         const name = args.find((a, i) => i > 0 && !a.startsWith("--")) ?? "";
         const unit = name.includes(".") ? name : `${name}.service`;
-        if (/^(qdrant|vector-db|n8nctl-qdrant-(source|restore))\.service$/.test(unit)) return this.qdrantctl(args, unit);
+        if (/^(qdrant|vector-db|n8c-qdrant-(source|restore))\.service$/.test(unit)) return this.qdrantctl(args, unit);
         return super.play(cmd, args, line, opts);
       }
     }

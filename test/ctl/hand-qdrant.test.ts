@@ -36,7 +36,7 @@ const BASE = "http://127.0.0.1:6333";
 const SNAP = "full-snapshot-2026-12-13-03-00-00.snapshot";
 const { storagePath: STORAGE, snapshotsPath: SNAPSHOTS } = HAND_QDRANT;
 const ASIDE = `${STORAGE}.pre-restore-${TS}`;
-const COPY = `${SNAPSHOTS}/n8nctl-restore-${TS}.snapshot`;
+const COPY = `${SNAPSHOTS}/n8c-restore-${TS}.snapshot`;
 const FILES = ["db.dump", "etc-n8n.tar.gz", "var-lib-n8n.tar.gz", "qdrant.snapshot"];
 const READY = `GET ${BASE}/readyz`;
 const LIST = `GET ${BASE}/collections`;
@@ -49,7 +49,7 @@ function manifest(over: Record<string, unknown> = {}) {
     formatVersion: 1,
     status: "complete",
     createdAt: "2026-12-12T02:30:00Z",
-    n8nctlVersion: "0.9.0",
+    n8cVersion: "0.9.0",
     n8nVersion: "2.49.9",
     nodeVersion: "24.1.0",
     postgresVersion: "16.4",
@@ -357,12 +357,12 @@ test("a restore loads the snapshot as the operator's unit runs qdrant, and leave
       `cp ${F}/qdrant.snapshot ${COPY}`,
       `chown vector:vectors ${COPY}`,
       `chmod 600 ${COPY}`,
-      "systemd-run --unit=n8nctl-qdrant-restore --property=User=vector --property=Group=vectors " +
+      "systemd-run --unit=n8c-qdrant-restore --property=User=vector --property=Group=vectors " +
       "--property=EnvironmentFile=/etc/vector-db/env --property=EnvironmentFile=-/etc/vector-db/more.env " +
       "--property=WorkingDirectory=/srv/vector-db /opt/vector-db/qdrant " +
       `--config-path /etc/vector-db/config.yaml --storage-snapshot ${COPY}`,
-      "systemctl stop n8nctl-qdrant-restore",
-      "systemctl reset-failed n8nctl-qdrant-restore",
+      "systemctl stop n8c-qdrant-restore",
+      "systemctl reset-failed n8c-qdrant-restore",
       "systemctl start vector-db.service",
     ],
   );
@@ -392,7 +392,7 @@ test("a unit without User=, Group=, EnvironmentFile= or WorkingDirectory= works:
     EnvironmentFiles: "",
     WorkingDirectory: "",
   });
-  assertEquals(run, "systemd-run --unit=n8nctl-qdrant-restore /opt/vector-db/qdrant " +
+  assertEquals(run, "systemd-run --unit=n8c-qdrant-restore /opt/vector-db/qdrant " +
     `--config-path /etc/vector-db/config.yaml --storage-snapshot ${COPY}`);
   assertEquals(chown, `chown root ${COPY}`);
 });
@@ -551,7 +551,7 @@ test("a snapshot of n8c's own qdrant restores into the operator's, and the other
 
 test("rollback says that what the operator's qdrant stored since is lost", async () => {
   const r = await host();
-  r.files.set("/etc/n8nctl/config.yaml", "n8n:\n  version: 2.49.9\n");
+  r.files.set("/etc/n8c/config.yaml", "n8n:\n  version: 2.49.9\n");
   const plan = await rollbackPreflight(ctxFor(r, undefined, handQdrantConfig()), NAME);
   assertEquals(plan.problems, []);
   assertEquals(plan.notes, [
@@ -561,7 +561,7 @@ test("rollback says that what the operator's qdrant stored since is lost", async
 
 const back = [
   "systemctl stop vector-db.service",
-  "systemctl stop 'n8nctl-qdrant-restore*'; systemctl reset-failed 'n8nctl-qdrant-restore*'",
+  "systemctl stop 'n8c-qdrant-restore*'; systemctl reset-failed 'n8c-qdrant-restore*'",
   `rm -f ${COPY}`,
   `[ ! -e ${ASIDE} ] || rm -rf ${STORAGE}`,
   `[ ! -e ${ASIDE} ] || mv -T ${ASIDE} ${STORAGE}`,

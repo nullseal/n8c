@@ -6,6 +6,7 @@ import { DB_PASSWORD_KEY, N8N_ENV_PATH, readDbPassword } from "../core/db-passwo
 import { usedKb } from "../core/disk.ts";
 import { failure, runChecked } from "../core/exec.ts";
 import { isOwed, owe, settle } from "../core/pending.ts";
+import { onlyNameDiffers } from "../core/places.ts";
 import type { FileStat, Runner } from "../core/runner.ts";
 import {
   ensureSecretFile,
@@ -128,7 +129,7 @@ const NPM_ENV: Record<string, string> = {
 };
 
 /** mktemp template for npm's cache during the n8n install. */
-const NPM_CACHE_TEMPLATE = "/var/tmp/n8nctl-npm.XXXXXX";
+const NPM_CACHE_TEMPLATE = "/var/tmp/n8c-npm.XXXXXX";
 
 /** Knobs for tests; the defaults suit a real host. */
 export interface N8nInstallOptions {
@@ -547,7 +548,14 @@ function envStep(ctx: InstallContext): Step {
         return { state: "needed", reason: `write ${N8N_ENV_PATH} (${r.missing})` };
       }
       const current = await runner.readFile(N8N_ENV_PATH).catch(() => null);
-      if (current !== r.content) return { state: "needed", reason: `write ${N8N_ENV_PATH}` };
+      if (current !== r.content) {
+        if (!onlyNameDiffers(current, r.content)) return { state: "needed", reason: `write ${N8N_ENV_PATH}` };
+        return {
+          state: "needed",
+          reason: `write ${N8N_ENV_PATH}: only n8c's name in its comments changes, so n8n is not restarted`,
+          nameOnly: true,
+        };
+      }
       if (!sameOwnerMode(await runner.stat(N8N_ENV_PATH), 0o600, "root", "root", false)) {
         return { state: "needed", reason: `set ${N8N_ENV_PATH} to root:root 600` };
       }
@@ -557,7 +565,8 @@ function envStep(ctx: InstallContext): Step {
       const r = await renderEnv(ctx);
       if ("missing" in r) throw new Error(r.missing);
       // A running n8n reads the env file only at start: the service step restarts it.
-      if ((await runner.readFile(N8N_ENV_PATH).catch(() => null)) !== r.content) {
+      const current = await runner.readFile(N8N_ENV_PATH).catch(() => null);
+      if (current !== r.content && !onlyNameDiffers(current, r.content)) {
         await owe(runner, "n8n-restart");
       }
       await runner.writeFile(N8N_ENV_PATH, r.content, SECRET_FILE);

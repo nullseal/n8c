@@ -1,8 +1,11 @@
 import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import { fsError } from "./errors.ts";
+import { FOLDERS, oldFolder } from "./places.ts";
 
-export const LOCK_PATH = "/run/n8nctl.lock";
+export const LOCK_PATH = "/run/n8c.lock";
+/** The lock of n8c 0.11.0 and earlier. */
+export const OLD_LOCK_PATH = "/run/n8nctl.lock";
 
 export class LockError extends Error {
   /** The holder's pid as written in the lock file, or 0 when it could not be read. */
@@ -86,4 +89,30 @@ export async function acquireLock(path: string = LOCK_PATH, pid: number = proces
       await file.close();
     },
   };
+}
+
+/**
+ * The lock of a run: `path`, and on a host with the old names (its lock file or `oldFolders`) the lock of
+ * 0.11.0 too. An old binary may still run there, or start meanwhile: n8nctl's own, by its timer.
+ */
+export async function acquireHostLock(
+  path: string = LOCK_PATH,
+  oldPath: string = OLD_LOCK_PATH,
+  oldFolders: string[] = FOLDERS.map(oldFolder),
+): Promise<Lock> {
+  const lock = await acquireLock(path);
+  try {
+    let isOld = false;
+    for (const p of [oldPath, ...oldFolders]) isOld ||= await fs.stat(p).then(() => true, () => false);
+    const old = isOld ? await acquireLock(oldPath) : null;
+    return {
+      release: async () => {
+        await old?.release();
+        await lock.release();
+      },
+    };
+  } catch (e) {
+    await lock.release();
+    throw e;
+  }
 }

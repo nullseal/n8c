@@ -23,7 +23,7 @@ qdrant_sum() {
 }
 SMTP_DUMMY='p w#1$x"y\z'
 DIR=/var/backups/n8n
-# n8c's version, which backup manifests carry in their field n8nctlVersion.
+# n8c's version, which backup manifests carry in their field n8cVersion.
 version="$(node -p 'require("./package.json").version')"
 
 image="n8c-ctl-e2e-install:$ubuntu"
@@ -84,13 +84,13 @@ boot() {
   docker cp -q "$work/n8c" "$c:/usr/local/bin/n8c"
   docker cp -q test/e2e-ctl/install/inspect.sh "$c:/usr/local/sbin/e2e-inspect"
   docker cp -q test/e2e-ctl/backup/data.sh "$c:/usr/local/sbin/e2e-data"
-  x "$c" mkdir -p /etc/n8nctl /root/captured
-  docker cp -q "$work/secrets.yaml" "$c:/etc/n8nctl/secrets.yaml"
-  x "$c" sh -c 'chown root:root /etc/n8nctl/secrets.yaml && chmod 600 /etc/n8nctl/secrets.yaml'
+  x "$c" mkdir -p /etc/n8c /root/captured
+  docker cp -q "$work/secrets.yaml" "$c:/etc/n8c/secrets.yaml"
+  x "$c" sh -c 'chown root:root /etc/n8c/secrets.yaml && chmod 600 /etc/n8c/secrets.yaml'
   use_config "$c" config.yaml
 }
 
-use_config() { docker cp -q "$work/$2" "$1:/etc/n8nctl/config.yaml"; }
+use_config() { docker cp -q "$work/$2" "$1:/etc/n8c/config.yaml"; }
 
 # ctl NAME LABEL ARGS...: run `n8c ctl ARGS`; its combined output in $out (and a copy in the
 # container for the secret search), its exit code in $code.
@@ -145,12 +145,12 @@ grep -E '^FAIL' <<<"$out" && fail "install: a check failed"
 
 # --- 1. dry run ---------------------------------------------------------------------------------
 phase "1. backup --dry-run writes nothing and takes no lock"
-before="$(x "$main" sh -c "ls -la $DIR /var/lib/qdrant/snapshots; ls /var/log/n8nctl")"
+before="$(x "$main" sh -c "ls -la $DIR /var/lib/qdrant/snapshots; ls /var/log/n8c")"
 ctl "$main" backup-dry backup --dry-run
 expect_code "backup dry run" 0
 has "backup dry run" "would postgres: db.dump"
 has "backup dry run" "dry run: nothing written"
-[ "$(x "$main" sh -c "ls -la $DIR /var/lib/qdrant/snapshots; ls /var/log/n8nctl")" = "$before" ] ||
+[ "$(x "$main" sh -c "ls -la $DIR /var/lib/qdrant/snapshots; ls /var/log/n8c")" = "$before" ] ||
   fail "the dry run changed something"
 
 # --- 2. seed, 3. backup -------------------------------------------------------------------------
@@ -185,10 +185,10 @@ x "$main" sh -c "
 left="$(x "$main" find /var/lib/qdrant/snapshots -type f)"
 [ -z "$left" ] || fail "files left in /var/lib/qdrant/snapshots: $left"
 [ "$(manifest_status "$main" "$b1")" = complete ] || fail "manifest not complete"
-x "$main" grep -qxF "  \"n8nctlVersion\": \"$version\"," "$DIR/$b1/manifest.json" ||
-  fail "the manifest's n8nctlVersion is not n8c's version $version"
+x "$main" grep -qxF "  \"n8cVersion\": \"$version\"," "$DIR/$b1/manifest.json" ||
+  fail "the manifest's n8cVersion is not n8c's version $version"
 echo "  ok   $b1: five root:root 600 files in a 700 folder; checksums, dump, archives, snapshot read"
-echo "  ok   the manifest's n8nctlVersion is n8c's version, $version"
+echo "  ok   the manifest's n8cVersion is n8c's version, $version"
 
 # --- 4. status ----------------------------------------------------------------------------------
 phase "4. status passes every check now"
@@ -200,14 +200,14 @@ has "status after a backup" "OK   newest backup              $b1, 0 hours old"
 # --- 5. the timer's service ----------------------------------------------------------------------
 phase "5. the backup service that install wrote makes a backup"
 sleep 1
-x "$main" systemctl start n8nctl-backup.service || {
-  x "$main" journalctl -u n8nctl-backup --no-pager | tail -20 >&2
-  fail "n8nctl-backup.service failed"
+x "$main" systemctl start n8c-backup.service || {
+  x "$main" journalctl -u n8c-backup --no-pager | tail -20 >&2
+  fail "n8c-backup.service failed"
 }
 b2="$(backups "$main" | tail -1)"
 [ "$b2" != "$b1" ] && [ "$(manifest_status "$main" "$b2")" = complete ] ||
   fail "the service wrote no complete backup"
-echo "  ok   n8nctl-backup.service wrote $b2"
+echo "  ok   n8c-backup.service wrote $b2"
 
 # --- 6. a failed backup ---------------------------------------------------------------------------
 phase "6. qdrant stopped: the backup fails, stays incomplete, status fails"
@@ -275,7 +275,7 @@ pre="$(x "$main" e2e-data dbs | grep '^n8n_pre_restore_' || true)"
 [ -n "$pre" ] || fail "no n8n_pre_restore_ database"
 x "$main" sh -c 'ls -d /etc/n8n.pre-restore-* /var/lib/n8n.pre-restore-* /var/lib/qdrant/storage.pre-restore-*' >/dev/null ||
   fail "a folder was not kept aside"
-x "$main" sh -c '! systemctl list-units --all --plain --no-legend | grep -q n8nctl-qdrant-restore' ||
+x "$main" sh -c '! systemctl list-units --all --plain --no-legend | grep -q n8c-qdrant-restore' ||
   fail "the transient qdrant unit is left"
 [ -z "$(x "$main" find /var/lib/qdrant/snapshots -type f)" ] || fail "a file is left in /var/lib/qdrant/snapshots"
 echo "  ok   data back, key unchanged; kept $pre and the folders aside"
@@ -368,19 +368,19 @@ docker rm -f "$other" >/dev/null
 
 # --- 13. no schedule, no keep -------------------------------------------------------------------------
 phase "13. without schedule and keep: no timer, no pruning; put back, the timer is there again"
-timer_files() { x "$main" sh -c 'ls /etc/systemd/system | grep n8nctl-backup || true' | paste -sd' ' -; }
+timer_files() { x "$main" sh -c 'ls /etc/systemd/system | grep n8c-backup || true' | paste -sd' ' -; }
 use_config "$main" config-by-hand.yaml
 ctl "$main" timer-off-dry install --dry-run
 expect_code "install dry run without a schedule" 0
-has "install dry run without a schedule" "would backup timer off: /etc/systemd/system/n8nctl-backup.timer is there"
+has "install dry run without a schedule" "would backup timer off: /etc/systemd/system/n8c-backup.timer is there"
 has "install dry run without a schedule" "dry run: 1 steps would run"
-[ "$(timer_files)" = "n8nctl-backup.service n8nctl-backup.timer" ] || fail "the dry run changed the timer: $(timer_files)"
+[ "$(timer_files)" = "n8c-backup.service n8c-backup.timer" ] || fail "the dry run changed the timer: $(timer_files)"
 ctl "$main" timer-off install --yes
 expect_code "install without a schedule" 0
 has "install without a schedule" "install: 1 steps applied"
 [ -z "$(timer_files)" ] || fail "unit files are left: $(timer_files)"
-x "$main" sh -c '! systemctl list-timers --all --no-legend | grep -q n8nctl-backup' || fail "systemd still has the timer"
-x "$main" sh -c '! find /etc/systemd/system -name "n8nctl-backup*" | grep -q .' || fail "a link of the timer is left"
+x "$main" sh -c '! systemctl list-timers --all --no-legend | grep -q n8c-backup' || fail "systemd still has the timer"
+x "$main" sh -c '! find /etc/systemd/system -name "n8c-backup*" | grep -q .' || fail "a link of the timer is left"
 had="$(backups "$main")"
 sleep 1
 ctl "$main" backup-by-hand backup
@@ -397,7 +397,7 @@ use_config "$main" config.yaml
 ctl "$main" timer-on install --yes
 expect_code "install with the schedule back" 0
 has "install with the schedule back" "OK   backup timer               enabled"
-x "$main" systemctl is-active --quiet n8nctl-backup.timer || fail "the timer does not run"
+x "$main" systemctl is-active --quiet n8c-backup.timer || fail "the timer does not run"
 ctl "$main" timer-on-dry install --dry-run
 has "install dry run with the schedule back" "dry run: 0 steps would run"
 echo "  ok   the timer is back"

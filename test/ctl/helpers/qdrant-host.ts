@@ -11,7 +11,7 @@ import {
 } from "../../../src/ctl/templates/qdrant.ts";
 import { ctxFor } from "./helpers.ts";
 
-export const TMP = "/tmp/n8nctl-qdrant.Ab12Cd";
+export const TMP = "/tmp/n8c-qdrant.Ab12Cd";
 export const TARBALL = `${TMP}/qdrant.tar.gz`;
 export const UNIT_PATH = "/etc/systemd/system/qdrant.service";
 // sha256 digests GitHub reports for the v1.18.1 release assets.
@@ -22,9 +22,9 @@ export const BASE = "https://github.com/qdrant/qdrant/releases/download/v1.18.1"
 // The web ui: sha256 of dist-qdrant.zip of qdrant-web-ui v0.2.12 (GitHub's digest, and the
 // hash of a real download).
 export const WEB_UI_SUM = "b2a898ce3a4b59e8e074415369e3c37fa8b245d43bb0757154909bdc150bd839";
-export const WEB_UI_TMP = "/tmp/n8nctl-qdrant-web-ui.Zx98Yw";
+export const WEB_UI_TMP = "/tmp/n8c-qdrant-web-ui.Zx98Yw";
 export const WEB_UI_ZIP = `${WEB_UI_TMP}/dist-qdrant.zip`;
-export const STAGING = `${QDRANT_WEB_UI_ROOT}/.n8nctl-unpack.Qw34Er`;
+export const STAGING = `${QDRANT_WEB_UI_ROOT}/.n8c-unpack.Qw34Er`;
 export const WEB_UI_URL =
   "https://github.com/qdrant/qdrant-web-ui/releases/download/v0.2.12/dist-qdrant.zip";
 
@@ -111,15 +111,15 @@ export class QdrantHost extends FakeRunner {
         ? { stdout: `qdrant ${this.version}\n` }
         : { code: 127, stderr: `${QDRANT_BIN}: command not found` };
     }
-    if (line === "mktemp -d /tmp/n8nctl-qdrant.XXXXXX") {
+    if (line === "mktemp -d /tmp/n8c-qdrant.XXXXXX") {
       this.dirs.set(TMP, { mode: 0o700 });
       return { stdout: `${TMP}\n` };
     }
-    if (line === "mktemp -d /tmp/n8nctl-qdrant-web-ui.XXXXXX") {
+    if (line === "mktemp -d /tmp/n8c-qdrant-web-ui.XXXXXX") {
       this.dirs.set(WEB_UI_TMP, { mode: 0o700 });
       return { stdout: `${WEB_UI_TMP}\n` };
     }
-    if (line === `mktemp -d ${QDRANT_WEB_UI_ROOT}/.n8nctl-unpack.XXXXXX`) {
+    if (line === `mktemp -d ${QDRANT_WEB_UI_ROOT}/.n8c-unpack.XXXXXX`) {
       if (!this.isFolder(QDRANT_WEB_UI_ROOT)) return { code: 1, stderr: "mktemp: failed" };
       this.dirs.set(STAGING, { mode: 0o700 });
       return { stdout: `${STAGING}\n` };

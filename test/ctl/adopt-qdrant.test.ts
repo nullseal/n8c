@@ -82,7 +82,7 @@ test("adopt takes qdrant over on a managed host, and the host is as install leav
   assertEquals(h.files.get(`${QCOPY}/qdrant.snapshot`), "one point, and a late one");
   assertEquals(h.files.get("/etc/qdrant/api-key"), `${QKEY}\n`);
   assertEquals(h.fileOptions.get("/etc/qdrant/api-key"), { mode: 0o640, owner: "root:qdrant" });
-  assert(![...h.files.keys()].some((p) => p.startsWith("/run/") || /snapshots\/(full|n8nctl)/.test(p)), "nothing is left behind");
+  assert(![...h.files.keys()].some((p) => p.startsWith("/run/") || /snapshots\/(full|n8c)/.test(p)), "nothing is left behind");
 
   assertStringIncludes(await run(h, ["install", "--dry-run"]), "dry run: 0 steps would run");
   h.now = new Date("2026-12-13T04:00:00Z");
@@ -214,7 +214,7 @@ test("a key that cannot be found or carried is refused, and never shown", async 
   lost.setQdrantEnviron({});
   assertStringIncludes(
     await run(lost, ["adopt"], 1),
-    "qdrant needs an API key, and adopt did not find the one that it takes; put it into /etc/n8nctl/secrets.yaml as qdrantApiKey",
+    "qdrant needs an API key, and adopt did not find the one that it takes; put it into /etc/n8c/secrets.yaml as qdrantApiKey",
   );
   const odd = await managedHost((h) => void (h.oldKey = `"${QKEY}\\`));
   assertStringIncludes(await run(odd, ["adopt"], 1), "with which it would not reach qdrant unchanged through /etc/qdrant/qdrant.env");
@@ -505,7 +505,7 @@ test("a qdrant that systemd starts again and again, or that never gets ready, co
   assertTaken(loops);
   const slow = await managedHost();
   slow.answers.set("/readyz", { status: 503, body: "" });
-  assertStringIncludes(await run(slow, ["adopt"], 1), "qdrant is not ready 900 s after the start of n8nctl-qdrant-source");
+  assertStringIncludes(await run(slow, ["adopt"], 1), "qdrant is not ready 900 s after the start of n8c-qdrant-source");
   assertOldQdrant(slow);
 });
 
@@ -841,4 +841,41 @@ test("backup.qdrant for a qdrant that was taken over is explained", async () => 
   assertStringIncludes(await run(h, ["backup"], 1), "n8c ctl adopt took the qdrant of vector-db.service over; put the qdrant block into the config in place of backup.qdrant");
   h.files.set(DEFAULT_CONFIG_PATH, qdrantYaml().replace("backup:\n", `backup:\n  qdrant: ${JSON.stringify(hand)}\n`));
   assertStringIncludes(await run(h, ["adopt"], 2), "to have adopt take that qdrant over, keep the qdrant block and delete backup.qdrant");
+});
+
+test("adopt clears what a run of 0.11.0 that was cut off left under the old names", async () => {
+  const whole = await managedHost();
+  await run(whole, ["adopt"]);
+  const h = await managedHost();
+  h.dieAt = whole.changes.findIndex((c) => c.startsWith("systemctl stop vector-db")) + 1;
+  await ctl(h, ["adopt"]);
+  h.dieAt = Infinity;
+  h.files.set("/run/n8nctl-qdrant-ports.env", "x");
+  h.files.set("/var/lib/qdrant/snapshots/n8nctl-adopt.snapshot", "x");
+  h.calls = [];
+  await run(h, ["adopt"]);
+  assert(![...h.files.keys()].some((p) => p.includes("n8nctl")));
+  for (const unit of ["n8nctl-qdrant-source", "n8nctl-qdrant-restore"]) {
+    assert(h.calls.some((c) => c.line === `systemctl stop ${unit}`), unit);
+  }
+});
+
+/** Moves n8c's folders to the names of 0.11.0, or back. */
+function rename(h: QdrantAdoptHost, from: string, to: string): void {
+  for (const map of [h.files, h.fileOptions, h.dirs] as Map<string, unknown>[]) {
+    for (const [path, v] of [...map]) {
+      const other = path.replace(new RegExp(`^(/etc|/var/lib|/var/log)/${from}(?=/|$)`), `$1/${to}`);
+      if (other !== path) map.delete(path), map.set(other, v);
+    }
+  }
+}
+
+test("on a host with the old names adopt and its undo work there, and rename nothing", async () => {
+  const h = await managedHost();
+  rename(h, "n8c", "n8nctl");
+  const out = await run(h, ["adopt"]) + await run(h, ["backup"]) + await run(h, ["adopt", "--undo"]);
+  assert(!/\/(etc|lib|log)\/n8c\b/.test(out), out);
+  assert(![...h.files.keys(), ...h.dirs.keys()].some((p) => /^\/(etc|var\/lib|var\/log)\/n8c(\/|$)/.test(p)));
+  rename(h, "n8nctl", "n8c");
+  assertOldQdrant(h);
 });

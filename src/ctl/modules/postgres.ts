@@ -20,9 +20,11 @@ import { versionCheck } from "./system.ts";
 export const POSTGRES_PACKAGES = ["postgresql", "postgresql-contrib"];
 export const POSTGRES_PORT = 5432;
 /** The unchanged pg_hba.conf from before n8c first edited it, next to the original. */
-export const HBA_BACKUP_SUFFIX = ".n8nctl-orig";
+const HBA_BACKUP_SUFFIX = ".n8c-orig";
+/** The same up to 0.11.0; the copy stays where it is. */
+const OLD_HBA_BACKUP_SUFFIX = ".n8nctl-orig";
 /** Table the login test creates inside a transaction it rolls back. */
-const LOGIN_TEST_TABLE = "n8nctl_login_test";
+const LOGIN_TEST_TABLE = "n8c_login_test";
 const HBA_METHOD = "scram-sha-256";
 const HBA_ADDRESSES = ["127.0.0.1/32", "::1/128"];
 
@@ -443,8 +445,9 @@ function hbaStep(ctx: InstallContext): Step {
         mode: st?.mode ?? 0o640,
         owner: st ? `${st.owner}:${st.group}` : "postgres:postgres",
       };
-      const backup = `${path}${HBA_BACKUP_SUFFIX}`;
-      if (!(await runner.exists(backup))) await runner.writeFile(backup, before, opts);
+      if (await hbaOriginal(runner) === null) {
+        await runner.writeFile(`${path}${HBA_BACKUP_SUFFIX}`, before, opts);
+      }
       const errorsBefore = await hbaErrors(runner);
       await runner.writeFile(path, after, opts);
       // pg_hba_file_rules reads the file on disk, so this checks it before the reload.
@@ -542,7 +545,7 @@ export function postgresSteps(ctx: InstallContext, timings: Partial<PostgresTimi
  * 5. CREATE on schema public for the role (needed on PostgreSQL 15+ when not the owner).
  * 6. pg_hba rules for the role over 127.0.0.1 and ::1 with scram-sha-256, inserted once before
  *    the first `host` line of the file `SHOW hba_file` names; the original is kept once as
- *    `<file>.n8nctl-orig`; Postgres reloads only when the file changed.
+ *    `<file>.n8c-orig`; Postgres reloads only when the file changed.
  * 7. a login test as the role over TCP 127.0.0.1 (password in PGPASSWORD) that creates a
  *    table in a transaction it rolls back, so it commits nothing.
  * Admin SQL runs as the `postgres` system user over the local socket.
@@ -796,8 +799,11 @@ async function databaseRightsOf(runner: Runner, database: string, user: string):
 
 /** The first pg_hba.conf that the pg_hba step kept, or null when there is none. */
 export async function hbaOriginal(runner: Runner): Promise<string | null> {
-  const path = `${await hbaFile(runner)}${HBA_BACKUP_SUFFIX}`;
-  return await runner.exists(path) ? path : null;
+  const file = await hbaFile(runner);
+  for (const suffix of [OLD_HBA_BACKUP_SUFFIX, HBA_BACKUP_SUFFIX]) {
+    if (await runner.exists(file + suffix)) return file + suffix;
+  }
+  return null;
 }
 
 /** Which of the things that adopt changes in Postgres stand now, whoever changed them. */

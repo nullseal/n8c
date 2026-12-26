@@ -131,7 +131,7 @@ test("an upgrade across 2.30.0 writes the env file for the new n8n before it sta
   assertEquals(r.fileOptions.get(N8N_ENV_PATH), { mode: 0o600, owner: "root:root" });
   // Nothing is left for install: the next upgrade's preflight passes.
   assertEquals(await r.envStep().check(), { state: "done" });
-  assertEquals(r.files.has("/var/lib/n8nctl/pending/n8n-restart"), false);
+  assertEquals(r.files.has("/var/lib/n8c/pending/n8n-restart"), false);
   for (const l of log.lines) assert(![PW, KEY, SMTP_PW].some((s) => l.includes(s)), l);
 });
 

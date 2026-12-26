@@ -1,13 +1,15 @@
 import { parse } from "yaml";
 import type { FileOptions, Runner } from "./runner.ts";
 import { NotFoundError } from "./errors.ts";
+import { CONFIG_DIR, inPlace } from "./places.ts";
 import { NOT_A_MAPPING, NOT_A_NAME, settingProblem } from "./extra-env.ts";
 
 /**
  * Secrets the operator writes by hand (root 600): the SMTP password, extra n8n settings
  * and the API key of the qdrant in `backup.qdrant`.
  */
-export const OPERATOR_SECRETS_PATH = "/etc/n8nctl/secrets.yaml";
+export const OPERATOR_SECRETS_PATH = `${CONFIG_DIR}/secrets.yaml`;
+
 
 /** A random secret as lowercase hex: `bytes` random bytes, so 2 * bytes characters. */
 export function generateSecret(bytes = 32): string {
@@ -80,7 +82,7 @@ function extraSecrets(path: string, raw: unknown): Record<string, string> {
     throw new Error(
       problem === NOT_A_NAME
         ? `${path}: n8nEnv: entry ${i + 1} ${problem}`
-        : `${path}: n8nEnv.${name}: ${problem}`,
+        : `${path}: n8nEnv.${name}: ${problem.replaceAll(OPERATOR_SECRETS_PATH, path)}`,
     );
   });
   return raw as Record<string, string>;
@@ -92,10 +94,9 @@ function extraSecrets(path: string, raw: unknown): Record<string, string> {
  */
 export async function secretSettingNames(
   runner: Runner,
-  path: string = OPERATOR_SECRETS_PATH,
 ): Promise<string[] | null> {
   try {
-    const raw: unknown = parse(await runner.readFile(path), { logLevel: "error" });
+    const raw: unknown = parse(await runner.readFile(await inPlace(runner, OPERATOR_SECRETS_PATH)), { logLevel: "error" });
     return isMapping(raw) && isMapping(raw.n8nEnv) ? Object.keys(raw.n8nEnv) : [];
   } catch (e) {
     return e instanceof NotFoundError ? [] : null;
@@ -108,8 +109,9 @@ export async function secretSettingNames(
  */
 export async function readOperatorSecrets(
   runner: Runner,
-  path: string = OPERATOR_SECRETS_PATH,
+  given: string = OPERATOR_SECRETS_PATH,
 ): Promise<OperatorSecrets> {
+  const path = await inPlace(runner, given);
   let text: string;
   try {
     text = await runner.readFile(path);

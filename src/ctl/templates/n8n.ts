@@ -46,7 +46,7 @@ const TEMPLATE_SETTINGS = {
   N8N_SMTP_HOST: "set n8n.smtp.host",
   N8N_SMTP_PORT: "set n8n.smtp.port",
   N8N_SMTP_USER: "set n8n.smtp.user",
-  N8N_SMTP_PASS: "set smtpPassword in /etc/n8nctl/secrets.yaml",
+  N8N_SMTP_PASS: "set smtpPassword in /etc/n8c/secrets.yaml",
   N8N_SMTP_SENDER: "set n8n.smtp.sender",
   N8N_SMTP_SSL: "set n8n.smtp.ssl",
 };
@@ -100,7 +100,7 @@ export function n8nEnv(cfg: EnvConfig, s: N8nEnvSecrets): string {
   const set = (name: keyof typeof TEMPLATE_SETTINGS, value: string | number | boolean) =>
     `${name}=${value}`;
   const lines = [
-    "# Managed by n8nctl; changes here are overwritten by `n8nctl install`.",
+    "# Managed by n8c ctl; changes here are overwritten by `n8c ctl install`.",
     set("NODE_ENV", "production"),
     set("N8N_USER_FOLDER", "/var/lib/n8n"),
     set("N8N_ENCRYPTION_KEY", s.encryptionKey),
@@ -145,7 +145,7 @@ export function n8nEnv(cfg: EnvConfig, s: N8nEnvSecrets): string {
   if (extra.length > 0) {
     lines.push(
       "",
-      "# Extra settings: n8n.env of the config and n8nEnv of /etc/n8nctl/secrets.yaml.",
+      "# Extra settings: n8n.env of the config and n8nEnv of /etc/n8c/secrets.yaml.",
       ...extra.map(([name, value]) => `${name}=${envQuote(value)}`),
     );
   }

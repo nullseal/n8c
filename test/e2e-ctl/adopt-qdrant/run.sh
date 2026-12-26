@@ -235,10 +235,10 @@ old_back() {
 }
 no_leftovers() {
   local left
-  left="$(q 'ls -d /var/lib/n8nctl/pending/* /run/n8nctl-qdrant-* /srv/vector-db/snapshots/full-* \
-    /var/lib/qdrant/snapshots/n8nctl-* 2>/dev/null | grep -v "\.tmp-" | tr "\n" " " || true')"
+  left="$(q 'ls -d /var/lib/n8c/pending/* /run/n8c-qdrant-* /srv/vector-db/snapshots/full-* \
+    /var/lib/qdrant/snapshots/n8c-* 2>/dev/null | grep -v "\.tmp-" | tr "\n" " " || true')"
   [ -z "$left" ] || fail "$1 left: $left"
-  [ -z "$(q "systemctl list-units --all --no-legend 'n8nctl-qdrant-*'")" ] || fail "$1 left a transient unit"
+  [ -z "$(q "systemctl list-units --all --no-legend 'n8c-qdrant-*'")" ] || fail "$1 left a transient unit"
 }
 n8n_is_ctls() { [ "$(q 'systemctl is-active n8n')" = active ] && n8n_ready || fail "$1: n8n does not run from n8c ctl's unit"; }
 
@@ -246,11 +246,11 @@ n8n_is_ctls() { [ "$(q 'systemctl is-active n8n')" = active ] && n8n_ready || fa
 phase "2. discover, and its config with the two qdrant blocks swapped as its comment says"
 ctl discover discover --output /root/discovered.yaml
 expect_code discover 0
-sh_in "install -d -m 700 /etc/n8nctl
+sh_in "install -d -m 700 /etc/n8c
   awk '/^nginx:/ { skip = 1; next } /^[^ #]/ { skip = 0 } !skip' /root/discovered.yaml |
-    sed -e '/^# qdrant:\$/,/^\$/s/^# //' -e '/^  qdrant:\$/,\$d' -e 's/^  # \(schedule\|keep\): /  \1: /' >/etc/n8nctl/config.yaml
-  sed -i 's/^  swapSize: .*/  swapSize: 0/; s/domain: .*/domain: n8n.example.test/' /etc/n8nctl/config.yaml
-  chmod 600 /etc/n8nctl/config.yaml"
+    sed -e '/^# qdrant:\$/,/^\$/s/^# //' -e '/^  qdrant:\$/,\$d' -e 's/^  # \(schedule\|keep\): /  \1: /' >/etc/n8c/config.yaml
+  sed -i 's/^  swapSize: .*/  swapSize: 0/; s/domain: .*/domain: n8n.example.test/' /etc/n8c/config.yaml
+  chmod 600 /etc/n8c/config.yaml"
 q 'tr -d "#\n" </root/discovered.yaml | tr -s " " | grep -q "To have .n8c ctl adopt. take this qdrant over with its data"' || fail "discover does not say how to take qdrant over"
 x sh -c 'while :; do ps -eo args; sleep 0.1; done >>/root/captured/ps.log' &
 
@@ -269,12 +269,12 @@ for line in "found n8n $N8N_VERSION, run by the systemd unit n8n-hand.service" \
 done
 nothing() {
   [ "$(units)$(q 'systemctl show -P MainPID vector-db')" = "$before" ] || fail "$1 touched qdrant"
-  q '! ls -d /etc/qdrant /var/lib/qdrant /usr/local/bin/qdrant /var/lib/n8nctl/state.json 2>/dev/null' || fail "$1 left something"
+  q '! ls -d /etc/qdrant /var/lib/qdrant /usr/local/bin/qdrant /var/lib/n8c/state.json 2>/dev/null' || fail "$1 left something"
 }
 nothing "the dry run"
 # refused LABEL MESSAGE SED: a real adopt with that change of the config refuses and changes nothing.
 refused() {
-  x sh -c 'sed "$1" /etc/n8nctl/config.yaml >/root/e2e/refused.yaml' _ "$3"
+  x sh -c 'sed "$1" /etc/n8c/config.yaml >/root/e2e/refused.yaml' _ "$3"
   ctl "$1" adopt --yes --config /root/e2e/refused.yaml
   grep '^ERROR' <<<"$out" | cut -c1-200 || true
   [ "$code" -ne 0 ] || fail "$1: not refused"
@@ -293,7 +293,7 @@ qdrant_ready
 # --- 3. a failure after the old qdrant stopped ------------------------------------------------------
 phase "3. both in one run; n8c's qdrant cannot run: n8n stays taken over, the old qdrant comes back by itself"
 # From the stop on, the program in n8c's place is one that fails: the snapshot works, the load does not.
-x sh -c 'until systemctl is-active -q n8nctl-qdrant-source || [ -e /root/e2e/stop-breaking ]; do sleep 0.02; done
+x sh -c 'until systemctl is-active -q n8c-qdrant-source || [ -e /root/e2e/stop-breaking ]; do sleep 0.02; done
   rm -f /usr/local/bin/qdrant; ln -s /bin/false /usr/local/bin/qdrant' &
 breaker=$!
 ctl broken adopt --yes
@@ -354,7 +354,7 @@ ctl again adopt --yes
 expect_code "a second adopt" 0
 has "a second adopt" "nothing to adopt"
 # backup.qdrant for that unit is explained.
-x sh -c "awk '/^qdrant:/ { skip = 1; next } /^[^ #]/ { skip = 0 } !skip' /etc/n8nctl/config.yaml | sed 's#^backup:\$#backup:\n  qdrant:\n    unit: vector-db.service\n    storagePath: /srv/vector-db/storage\n    snapshotsPath: /srv/vector-db/snapshots#' >/root/e2e/hand.yaml"
+x sh -c "awk '/^qdrant:/ { skip = 1; next } /^[^ #]/ { skip = 0 } !skip' /etc/n8c/config.yaml | sed 's#^backup:\$#backup:\n  qdrant:\n    unit: vector-db.service\n    storagePath: /srv/vector-db/storage\n    snapshotsPath: /srv/vector-db/snapshots#' >/root/e2e/hand.yaml"
 ctl hand-block backup --config /root/e2e/hand.yaml
 expect_code "backup.qdrant after the take-over" 1
 has "backup.qdrant after the take-over" "n8c ctl adopt took the qdrant of vector-db.service over"
@@ -396,7 +396,7 @@ killed() {
     for _ in $(seq 6000); do grep -q -- "$1" /root/captured/killed.out && break; kill -0 $pid 2>/dev/null || break; sleep 0.02; done
     kill -9 $pid; wait $pid; exit 0' _ "$@" 2>/dev/null
   x grep -q "adopt complete\|adopt undone" /root/captured/killed.out && fail "the run was not killed in time"
-  x test -e /var/lib/n8nctl/pending/adopt-qdrant || fail "the killed run left no mark"
+  x test -e /var/lib/n8c/pending/adopt-qdrant || fail "the killed run left no mark"
   sleep 2 # what it had started ends
   local command
   for command in "install --yes" backup status; do
@@ -444,7 +444,7 @@ has "adopt of a qdrant without a key" "WARN qdrant has no API key now, and n8c c
 [ "$(without_key)" = 401 ] || fail "n8c's qdrant answers without a key"
 q 'cp /etc/qdrant/api-key /root/e2e/key; test "$(wc -c </root/e2e/key)" -eq 65' || fail "no new key"
 point 1 "by hand" "adopt of a qdrant without a key"
-x sh -c '! grep -rqF -f /root/e2e/key /root/captured /var/log/n8nctl' || fail "the new key shows"
+x sh -c '! grep -rqF -f /root/e2e/key /root/captured /var/log/n8c' || fail "the new key shows"
 ctl undo-no-key adopt --undo --yes
 expect_code "its undo" 0
 sh_in 'cp -a /root/e2e/env.kept /etc/vector-db/env; systemctl restart vector-db'
@@ -463,8 +463,8 @@ old_back "the undo of n8n"
 phase "8. no secret in any output, log, journal, ps line or record"
 q 'journalctl -o cat --no-pager >/root/e2e/journal.txt; test -s /root/captured/ps.log' || fail "no ps samples"
 for secret in HandQdrantSECRET8w3z HandDbSECRET9k2m; do
-  hits="$(printf '%s\n' "$secret" | docker exec -i "$c" sh -c 'grep -rlF -f - /root/captured /var/log/n8nctl /root/e2e/journal.txt \
-    /etc/n8nctl/config.yaml /var/lib/n8nctl /var/backups/n8n/adopt-*/adopt.json || true')"
+  hits="$(printf '%s\n' "$secret" | docker exec -i "$c" sh -c 'grep -rlF -f - /root/captured /var/log/n8c /root/e2e/journal.txt \
+    /etc/n8c/config.yaml /var/lib/n8c /var/backups/n8n/adopt-*/adopt.json || true')"
   [ -z "$hits" ] || fail "the secret ${secret%%SECRET*} is in: $hits"
 done
 

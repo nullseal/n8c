@@ -231,9 +231,9 @@ expect_fail "nginx stopped" "service nginx=not active, enabled" \
 x systemctl start nginx
 wait_healthy "after nginx"
 
-x systemctl disable --quiet n8nctl-backup.timer
+x systemctl disable --quiet n8c-backup.timer
 expect_fail "backup timer disabled" "backup timer=not enabled"
-x systemctl enable --quiet n8nctl-backup.timer
+x systemctl enable --quiet n8c-backup.timer
 wait_healthy "after timer"
 
 newest="$(x sh -c 'ls -d /var/backups/n8n/*_* | sort | tail -1')"

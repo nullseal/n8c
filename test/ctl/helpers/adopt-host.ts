@@ -22,7 +22,7 @@ export const SECRETS = [PW, KEY, EXTRA_SECRET, OLD_SECRET];
 export const VERSION = "2.49.9";
 export const CTL_UNIT = "/etc/systemd/system/n8n.service";
 export const HBA = "/etc/postgresql/16/main/pg_hba.conf";
-export const MARK = "/var/lib/n8nctl/pending/adopt";
+export const MARK = "/var/lib/n8c/pending/adopt";
 export const COPY = "/var/backups/n8n/adopt-20261213T030000Z";
 export const CTL_PKG = "/usr/lib/node_modules/n8n";
 const ROOT = { mode: 0o644, owner: "root:root" };
@@ -528,7 +528,7 @@ export class AdoptHost extends FakeRunner {
         this.files.set("/usr/bin/n8n", "link");
         return {};
       case "mktemp":
-        return { stdout: "/var/tmp/n8nctl-npm.Ab12Cd\n" };
+        return { stdout: "/var/tmp/n8c-npm.Ab12Cd\n" };
       case "du":
         return { stdout: "12288\tx\n" };
       case "df":
@@ -720,7 +720,7 @@ async function withoutPauses<T>(f: () => Promise<T>): Promise<T> {
 }
 
 class Log extends MemoryLogger {
-  path = "/var/log/n8nctl/x.log";
+  path = "/var/log/n8c/x.log";
   private sink: string[];
   constructor(sink: string[]) {
     super();
@@ -760,7 +760,7 @@ export async function ctl(
   return { code, lines: all.filter((l) => !/^(detail |log: |if the connection drops)/.test(l)), all };
 }
 
-const TIMER = "n8nctl-backup.timer";
+const TIMER = "n8c-backup.timer";
 
 export function noSecret(h: AdoptHost, lines: string[]) {
   const said = [...lines, ...h.calls.map((c) => c.line)].join("\n");

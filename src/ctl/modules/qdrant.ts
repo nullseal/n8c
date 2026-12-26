@@ -4,6 +4,7 @@ import { type Config, qdrantOf } from "../core/config.ts";
 import type { InstallContext } from "../core/context.ts";
 import { runChecked } from "../core/exec.ts";
 import { isOwed, owe, settle } from "../core/pending.ts";
+import { onlyNameDiffers } from "../core/places.ts";
 import type { FetchResult, FileOptions, FolderOptions, Runner } from "../core/runner.ts";
 import { ensureSecretFile, readSecret, secretInEnvFile } from "../core/secrets.ts";
 import type { CheckResult, Step } from "../core/step.ts";
@@ -157,9 +158,9 @@ async function installBinary(ctx: InstallContext, apt: AptOptions): Promise<void
   if ((await runner.run("curl", ["--version"])).code !== 0) {
     await aptInstall(runner, ["ca-certificates", "curl"], apt);
   }
-  const tmp = (await runChecked(runner, "mktemp", ["-d", "/tmp/n8nctl-qdrant.XXXXXX"])).stdout
+  const tmp = (await runChecked(runner, "mktemp", ["-d", "/tmp/n8c-qdrant.XXXXXX"])).stdout
     .trim();
-  if (!tmp.startsWith("/tmp/n8nctl-qdrant.")) throw new Error(`mktemp gave an odd path: ${tmp}`);
+  if (!tmp.startsWith("/tmp/n8c-qdrant.")) throw new Error(`mktemp gave an odd path: ${tmp}`);
   try {
     const tarball = `${tmp}/qdrant.tar.gz`;
     const url = qdrantAssetUrl(qdrant.version, asset);
@@ -247,10 +248,20 @@ export function qdrantInstallSteps(
   if (!settings) return [];
   const base = `http://127.0.0.1:${settings.httpPort}`;
   const version = settings.version;
-  /** Before changing a file the running service reads at start: it owes a restart. */
+  /** Before changing a file the running service reads at start: it owes a restart for a new setting. */
   const changing = async (path: string, want: string) => {
-    if (await readOrNull(runner, path) !== want) await owe(runner, "qdrant-restart");
+    const have = await readOrNull(runner, path);
+    if (have !== want && !onlyNameDiffers(have, want)) await owe(runner, "qdrant-restart");
   };
+  /** Why a file that differs is written; the old name in its comments costs no restart. */
+  const why = (path: string, have: string, want: string, reason: string): CheckResult =>
+    onlyNameDiffers(have, want)
+      ? {
+        state: "needed",
+        reason: `only n8c's name in the comments of ${path} changes, so qdrant is not restarted`,
+        nameOnly: true,
+      }
+      : needed(reason);
 
   const binary: Step = {
     name: `qdrant binary ${version}`,
@@ -351,7 +362,9 @@ export function qdrantInstallSteps(
       const want = qdrantEnv(await readSecret(runner, QDRANT_KEY_PATH));
       const have = await readOrNull(runner, QDRANT_ENV_PATH);
       if (have === null) return needed(`${QDRANT_ENV_PATH} is missing`);
-      if (have !== want) return needed(`${QDRANT_ENV_PATH} does not match ${QDRANT_KEY_PATH}`);
+      if (have !== want) {
+        return why(QDRANT_ENV_PATH, have, want, `${QDRANT_ENV_PATH} does not match ${QDRANT_KEY_PATH}`);
+      }
       const wrong = await wrongMode(runner, QDRANT_ENV_PATH, ENV_FILE);
       return wrong ? needed(wrong) : done;
     },
@@ -368,7 +381,9 @@ export function qdrantInstallSteps(
     async check() {
       const have = await readOrNull(runner, QDRANT_CONFIG_PATH);
       if (have === null) return needed(`${QDRANT_CONFIG_PATH} is missing`);
-      if (have !== configText) return needed(`${QDRANT_CONFIG_PATH} differs from the template`);
+      if (have !== configText) {
+        return why(QDRANT_CONFIG_PATH, have, configText, `${QDRANT_CONFIG_PATH} differs from the template`);
+      }
       const wrong = await wrongMode(runner, QDRANT_CONFIG_PATH, CONFIG_FILE);
       return wrong ? needed(wrong) : done;
     },
@@ -384,7 +399,9 @@ export function qdrantInstallSteps(
     async check() {
       const have = await readOrNull(runner, `${UNIT_DIR}/${UNIT}`);
       if (have === null) return needed(`${UNIT} is missing`);
-      if (have !== unitText) return needed(`${UNIT} differs from the template`);
+      if (have !== unitText) {
+        return why(`${UNIT_DIR}/${UNIT}`, have, unitText, `${UNIT} differs from the template`);
+      }
       return await needsReload(runner, UNIT) ? needed(notLoaded(UNIT)) : done;
     },
     async apply() {

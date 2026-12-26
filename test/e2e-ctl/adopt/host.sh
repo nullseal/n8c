@@ -55,8 +55,8 @@ case "${1:-}" in
     key="$(sed -n 's/.*"encryptionKey": *"\([^"]*\)".*/\1/p' /home/n8n/.n8n/config)"
     api="$(sed -n 's/.*"apiKey":"\([^"]*\)".*/\1/p' /root/e2e/facts.json)"
     paths=""
-    for p in /root/captured /root/discovered.yaml /var/log/n8nctl /var/log/postgresql \
-      /var/log/nginx /root/e2e/journal.txt /etc/n8nctl/config.yaml /var/lib/n8nctl \
+    for p in /root/captured /root/discovered.yaml /var/log/n8c /var/log/postgresql \
+      /var/log/nginx /root/e2e/journal.txt /etc/n8c/config.yaml /var/lib/n8c \
       /var/backups/n8n/adopt-*/adopt.json; do
       [ -e "$p" ] && paths="$paths $p"
     done

@@ -125,7 +125,7 @@ for (const [name, host] of TWO) {
     for (const how of ["full", "fail"] as const) {
       const h = all.clone();
       if (how === "full") h.fullFrom = 1;
-      else h.failing = /^write \/var\/lib\/n8nctl\/pending\/adopt/;
+      else h.failing = /^write \/var\/lib\/n8c\/pending\/adopt/;
       const { code, lines } = await ctl(h, ["adopt", "--undo"]);
       const said = lines.join("\n");
       assertEquals(code, 1);
@@ -205,7 +205,7 @@ async function halfUndone(host: HostOptions): Promise<[string, AdoptHost][]> {
   // The old n8n that failed, and ctl's n8n that runs although the mark stayed.
   const broken = start.clone();
   broken.crashes.add("old");
-  broken.failing = /^remove \/var\/lib\/n8nctl\/pending\/adopt/;
+  broken.failing = /^remove \/var\/lib\/n8c\/pending\/adopt/;
   await ctl(broken, ["adopt", "--undo"]);
   assertEquals([broken.running(), broken.failed.has(broken.oldUnit) || broken.oldUnit === "n8n.service"], ["ctl", true]);
   assert(broken.files.has(MARK));
@@ -475,7 +475,7 @@ test("what is left is named only when it changed", async () => {
   h.failing = /^cp /;
   const copy = (await ctl(h, ["adopt"])).lines.join("\n");
   assertStringIncludes(copy, "the old n8n runs again");
-  for (const no of ["to give them back: ALTER ROLE", "OWNER TO", "the login rules", "n8nctl-backup.service"]) {
+  for (const no of ["to give them back: ALTER ROLE", "OWNER TO", "the login rules", "n8c-backup.service"]) {
     assert(!copy.slice(copy.indexOf("left as they are; once")).includes(no), `${no}\n${copy}`);
   }
   assertStringIncludes(copy, "the Ubuntu package postgresql-contrib, which adopt added");
@@ -490,7 +490,7 @@ test("what is left is named only when it changed", async () => {
 
   // The very mark: the safety copy with the dump stays.
   const mark = await adoptHost();
-  mark.failing = /^write \/var\/lib\/n8nctl\/pending\/adopt/;
+  mark.failing = /^write \/var\/lib\/n8c\/pending\/adopt/;
   assertStringIncludes((await ctl(mark, ["adopt"])).lines.join("\n"), `rm -rf ${COPY}`);
 });
 
@@ -839,11 +839,11 @@ test("a take-over that was taken back is not a finished one, whatever the state 
       h.units.get(h.oldUnit)!.enabled = false;
       h.files.delete(`/etc/systemd/system/multi-user.target.wants/${h.oldUnit}`);
     }
-    // From the removal of the mark on, nothing under /var/lib/n8nctl can be written.
+    // From the removal of the mark on, nothing under /var/lib/n8c can be written.
     const at = whole.changes.indexOf(`remove ${MARK}`);
     Object.defineProperty(h, "failing", {
       configurable: true,
-      get: () => h.changes.length > at ? /^(write|remove|mkdir) \/var\/lib\/n8nctl/ : null,
+      get: () => h.changes.length > at ? /^(write|remove|mkdir) \/var\/lib\/n8c/ : null,
       set: () => {},
     });
     assertEquals((await ctl(h, ["adopt"])).code, 1, name);
@@ -864,7 +864,7 @@ test("a home that is not back is a sign of the old n8n, when nothing else could 
     const at = whole.changes.indexOf(`remove ${MARK}`);
     Object.defineProperty(h, "failing", {
       configurable: true,
-      get: () => h.changes.length > at ? /^((write|remove|mkdir) \/var\/lib\/n8nctl|usermod )/ : null,
+      get: () => h.changes.length > at ? /^((write|remove|mkdir) \/var\/lib\/n8c|usermod )/ : null,
       set: () => {},
     });
     assertEquals((await ctl(h, ["adopt"])).code, 1, name);
@@ -964,7 +964,7 @@ test("the lines that start n8c ctl's n8n leave a healthy old one alone when ctl'
 test("after an undo systemd no longer knows n8c ctl's unit, and no restart is owed", async () => {
   const whole = await adoptHost();
   await ctl(whole, ["adopt"]);
-  const owed = "/var/lib/n8nctl/pending/n8n-restart";
+  const owed = "/var/lib/n8c/pending/n8n-restart";
   const h = await adoptHost();
   h.dieAt = whole.changes.indexOf(`write ${CTL_UNIT}`) + 1;
   await ctl(h, ["adopt"]);
@@ -993,7 +993,7 @@ test("the lines bring back an old n8n.service that did not start at boot, when c
   h.files.delete("/etc/systemd/system/multi-user.target.wants/n8n.service");
   Object.defineProperty(h, "failing", {
     configurable: true,
-    get: () => h.changes.length > started ? /^systemctl (stop|enable --now n8nctl)/ : null,
+    get: () => h.changes.length > started ? /^systemctl (stop|enable --now n8c-backup)/ : null,
     set: () => {},
   });
   const { code, lines } = await ctl(h, ["adopt"]);

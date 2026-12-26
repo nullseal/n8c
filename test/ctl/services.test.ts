@@ -116,7 +116,7 @@ test("backupChecks: no backups and no timer", async () => {
 });
 
 test("backupChecks: newest complete and recent", async () => {
-  const r = new FakeRunner().on("systemctl is-enabled n8nctl-backup.timer", {
+  const r = new FakeRunner().on("systemctl is-enabled n8c-backup.timer", {
     stdout: "enabled\n",
   });
   r.files.set(
@@ -193,7 +193,7 @@ test("postgres ready: accepting, not accepting, not installed", async () => {
 });
 
 test("backupChecks: ignores entries that are not backups", async () => {
-  const r = new FakeRunner().on("systemctl is-enabled n8nctl-backup.timer", {
+  const r = new FakeRunner().on("systemctl is-enabled n8c-backup.timer", {
     stdout: "enabled\n",
   });
   r.files.set(
@@ -240,7 +240,7 @@ test("backupChecks without backup.schedule: one line, no timer check, no age lim
 
 test("backupChecks: a static or alias timer is not enabled", async () => {
   for (const state of ["static", "alias", "enabled-runtime"]) {
-    const r = new FakeRunner().on("systemctl is-enabled n8nctl-backup.timer", {
+    const r = new FakeRunner().on("systemctl is-enabled n8c-backup.timer", {
       stdout: `${state}\n`,
     });
     assertEquals((await backupChecks(r, cfg, NOW))[1], {
@@ -252,7 +252,7 @@ test("backupChecks: a static or alias timer is not enabled", async () => {
 });
 
 test("backupChecks: an unlistable backup folder fails only the newest backup check", async () => {
-  const r = new FakeRunner().on("systemctl is-enabled n8nctl-backup.timer", {
+  const r = new FakeRunner().on("systemctl is-enabled n8c-backup.timer", {
     stdout: "enabled\n",
   });
   r.files.set(

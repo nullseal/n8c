@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import { assert, assertEquals, assertRejects } from "./helpers/assert.ts";
 import { IS_ROOT, unprivileged, withFsHook } from "./helpers/privileges.ts";
-import { acquireLock, LockError } from "../../src/ctl/core/lock.ts";
+import { acquireHostLock, acquireLock, LockError } from "../../src/ctl/core/lock.ts";
 import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
 
 const LOCK_MODULE = new URL("../../src/ctl/core/lock.ts", import.meta.url).href;
@@ -165,5 +165,29 @@ test("a lock file removed while it is held reports pid 0", { skip: "Deno" in glo
   assertEquals(err.pid, 0);
   assertEquals(err.message, "another n8c ctl run holds the lock (pid unknown)");
   await lock.release();
+  await rm(dir, { recursive: true, force: true });
+});
+
+test("the host's lock is also the one of 0.11.0, while its file is there", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "n8c-ctl-"));
+  const [now, old] = [`${dir}/n8c.lock`, `${dir}/n8nctl.lock`];
+  const alone = await acquireHostLock(now, old, []);
+  await assertRejects(() => stat(old), Error, "ENOENT");
+  await alone.release();
+  // A run of 0.11.0 goes on: refused, and the new lock is free again.
+  const running = await acquireLock(old, 4242);
+  assertEquals((await assertRejects(() => acquireHostLock(now, old), LockError)).pid, 4242);
+  await (await acquireLock(now)).release();
+  await running.release();
+  // On a host with an old folder the old lock is taken although its file is gone, as after a reboot.
+  await rm(old);
+  const rebooted = await acquireHostLock(now, old, [`${dir}/none`, dir]);
+  await assertRejects(() => acquireLock(old), LockError);
+  await rebooted.release();
+  // While n8c runs, 0.11.0 is refused too.
+  const both = await acquireHostLock(now, old);
+  await assertRejects(() => acquireLock(old), LockError);
+  await both.release();
+  await (await acquireLock(old)).release();
   await rm(dir, { recursive: true, force: true });
 });

@@ -27,6 +27,7 @@ import {
 } from "../core/host-probe.ts";
 import { type NginxConf, type NginxServer, parseNginxConf } from "../core/nginx-conf.ts";
 import type { FileRead, Runner, RunResult } from "../core/runner.ts";
+import { namesHere } from "../core/places.ts";
 import { OPERATOR_SECRETS_PATH, secretSettingNames } from "../core/secrets.ts";
 import { openState } from "../core/state.ts";
 import { UNIT_DIR } from "../core/systemd.ts";
@@ -1169,8 +1170,8 @@ function smtpFields(n8n: N8nFacts, notes: string[]): Pick<Draft["n8n"], "smtp" |
   notes.push(
     n8n.env.secrets.has("N8N_SMTP_PASS")
       ? "n8n has an SMTP password; discover does not copy it. Put it in " +
-        "/etc/n8nctl/secrets.yaml as `smtpPassword: '…'` (root, mode 600)."
-      : "n8n has no SMTP password set; n8c needs one in /etc/n8nctl/secrets.yaml " +
+        "/etc/n8c/secrets.yaml as `smtpPassword: '…'` (root, mode 600)."
+      : "n8n has no SMTP password set; n8c needs one in /etc/n8c/secrets.yaml " +
         "(`smtpPassword: '…'`, root, mode 600).",
   );
   return {
@@ -1296,10 +1297,10 @@ async function handQdrantFields(
   if (unit === null) {
     return without(`this qdrant runs as process ${pid}, outside a systemd service`);
   }
-  const header = qdrantUnit().split("\n")[0];
+  const headers = [qdrantUnit().split("\n")[0], "# Written by n8nctl install; local changes are overwritten."];
   if (
     unit === "qdrant.service" &&
-    (await readText(runner, `${UNIT_DIR}/${unit}`))?.split("\n")[0] === header
+    headers.includes((await readText(runner, `${UNIT_DIR}/${unit}`))?.split("\n")[0] ?? "")
   ) {
     return { block: null, note: "" };
   }
@@ -1733,7 +1734,8 @@ export async function runDiscover(
     return 1;
   }
   const draft = await discover(runner);
-  const text = configTemplate(draft, { version: opts.version, now: opts.now });
+  const here = await namesHere(runner);
+  const text = here(configTemplate(draft, { version: opts.version, now: opts.now }));
   if (!opts.output) {
     out(text.trimEnd());
     return 0;

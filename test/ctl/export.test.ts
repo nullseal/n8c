@@ -114,7 +114,7 @@ test("export writes a complete backup and changes nothing else on the host", asy
     status: "complete",
     createdAt: "2026-12-13T03:00:00.000Z",
     finishedAt: "2026-12-13T03:00:00.000Z",
-    n8nctlVersion: N8C,
+    n8cVersion: N8C,
     n8nVersion: VERSION,
     nodeVersion: "unknown",
     postgresVersion: "16.4",
@@ -161,7 +161,7 @@ test("export writes a complete backup and changes nothing else on the host", asy
       "postgres.database n8n",
       "postgres.user n8n_user",
       "n8n.port 5678 and n8n.listenAddress 127.0.0.1",
-      "n8nEnv of /etc/n8nctl/secrets.yaml: N8N_LICENSE_ACTIVATION_KEY",
+      "n8nEnv of /etc/n8c/secrets.yaml: N8N_LICENSE_ACTIVATION_KEY",
     ]
   ) assertStringIncludes(text, part);
   assert(!text.includes("qdrant runs"));

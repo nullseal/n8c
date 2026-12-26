@@ -45,7 +45,7 @@ function bareHost(): FakeRunner {
 }
 
 /** A host as n8c installs it with the example config (smtp, nginx, qdrant, no swap). */
-function n8nctlHost(): FakeRunner {
+function ctlHost(): FakeRunner {
   const r = bareHost();
   r.on("ps -eo pid=,args=", {
     stdout: lines(
@@ -136,7 +136,7 @@ function handQdrantHost(over: {
   args?: string[];
   unit?: Record<string, string>;
 } = {}): FakeRunner {
-  const r = n8nctlHost();
+  const r = ctlHost();
   const argv = ["/opt/vector-db/qdrant", ...over.args ?? ["--config-path", "/etc/vector-db/config.yaml"]];
   r.files.delete(STATE_PATH);
   r.files.delete("/etc/systemd/system/qdrant.service");
@@ -322,7 +322,7 @@ test("n8nRole tells the n8n server from workers, tools and n8c", () => {
   assertEquals(n8nRole("n8n webhook"), "queue");
   assertEquals(n8nRole("n8n export:workflow --all"), null);
   assertEquals(n8nRole("/usr/local/bin/n8c ctl status"), null);
-  assertEquals(n8nRole("/usr/local/bin/n8nctl status"), null);
+  assertEquals(n8nRole("/usr/local/bin/n8c ctl status"), null);
   assertEquals(n8nRole("node /usr/lib/node_modules/@nullseal/n8c/dist/cli.js ctl status"), null);
   assertEquals(n8nRole("tail -f /var/log/n8n"), null);
   assertEquals(
@@ -332,7 +332,7 @@ test("n8nRole tells the n8n server from workers, tools and n8c", () => {
 });
 
 test("on a host n8c installed, discover finds every value of its config", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   const draft = await discover(r);
   assertEquals(openPaths(draft), []);
   const text = configTemplate(draft, META);
@@ -498,7 +498,7 @@ test("n8n in a container on SQLite: what the process shows is read, the rest not
 
 test("a container that boots systemd: n8n's unit, not a container of its own", async () => {
   // The e2e hosts: systemd in a container that shares the host's cgroup namespace.
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.files.set("/proc/812/cgroup", "0::/docker/3f2a/system.slice/n8n.service\n");
   r.on("readlink /proc/812/ns/pid", { stdout: "pid:[4026532561]\n" });
   r.on("readlink /proc/self/ns/pid", { stdout: "pid:[4026532561]\n" });
@@ -547,7 +547,7 @@ test("a host without ps or ss says so instead of only finding no n8n", async () 
 });
 
 test("an IPv6 listen address and an unsupported system are named, not guessed", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.on("nginx -T", { code: 127 });
   r.on("ss -Htlnp", { stdout: lines(listen("[2001:db8::5]", 5678, 812)) });
   r.on("uname -m", { stdout: "riscv64\n" });
@@ -561,7 +561,7 @@ test("an IPv6 listen address and an unsupported system are named, not guessed", 
 });
 
 test("queue mode, several n8n processes and _FILE variables are noted", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.on("ps -eo pid=,args=", {
     stdout: lines("    812 n8n start", "    813 n8n start", "    900 n8n worker"),
   });
@@ -684,7 +684,7 @@ test("of the nginx servers that proxy to n8n, the one named for the domain wins"
       "  ssl_certificate_key /etc/ssl/b.key; client_max_body_size 32m;",
       "  location / { proxy_pass http://127.0.0.1:5678; } }",
     );
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.on("nginx -T", { stdout: two("tools.example.org", "www.example.org N8N.example.com") });
   let draft = await discover(r);
   assertEquals(draft.nginx, {
@@ -893,7 +893,7 @@ test("a command that gave no answer is not read as an absence", async () => {
 });
 
 test("a proxy_pass to a variable is could not tell, not no proxy", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.on("nginx -T", {
     stdout: lines(
       "# configuration file /etc/nginx/nginx.conf:",
@@ -912,7 +912,7 @@ test("a proxy_pass to a variable is could not tell, not no proxy", async () => {
 });
 
 test("every command discover runs has a timeout", async () => {
-  for (const r of [n8nctlHost(), foreignHost(), dockerHost(), bareHost()]) {
+  for (const r of [ctlHost(), foreignHost(), dockerHost(), bareHost()]) {
     assertEquals(await runDiscover(r, META, () => {}), 0);
     assert(r.calls.length > 3);
     assertEquals(r.calls.filter((c) => c.opts.timeoutMs !== 10_000).map((c) => c.line), []);
@@ -941,7 +941,7 @@ test("a command that times out is named, and discover goes on without it", async
   assertEquals(draft.postgres.user.state, "open");
 
   const out: string[] = [];
-  const stuck = n8nctlHost();
+  const stuck = ctlHost();
   stuck.on("id -u", { code: 143, timedOut: true });
   assertEquals(await runDiscover(stuck, META, (l) => out.push(l)), 1);
   assertEquals(out, [
@@ -1040,7 +1040,7 @@ test("a user folder discover cannot look into does not stop discover", async () 
 });
 
 test("EXECUTIONS_MODE=queue gives the queue-mode note, with or without a worker here", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.files.set(
     "/proc/812/environ",
     environ({ DB_TYPE: "postgresdb", DB_POSTGRESDB_USER: "n8n_user", EXECUTIONS_MODE: "queue" }),
@@ -1067,7 +1067,7 @@ test("EXECUTIONS_MODE=queue gives the queue-mode note, with or without a worker 
 });
 
 test("an N8N_HOST that is an IP address is not the domain; the comment says so", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   const env = (vars: Record<string, string>) =>
     r.files.set(
       "/proc/812/environ",
@@ -1132,7 +1132,7 @@ test("scalar quotes what YAML would read as something else", () => {
 
 test("runDiscover prints the template, or writes it once with a summary", async () => {
   const printed: string[] = [];
-  assertEquals(await runDiscover(n8nctlHost(), META, (l) => printed.push(l)), 0);
+  assertEquals(await runDiscover(ctlHost(), META, (l) => printed.push(l)), 0);
   assertEquals(printed.length, 1);
   assert(
     printed[0].startsWith("# n8c ctl config, written by `n8c ctl discover` 0.5.0 on 2026-12-21"),
@@ -1142,44 +1142,44 @@ test("runDiscover prints the template, or writes it once with a summary", async 
   const r = foreignHost();
   const out: string[] = [];
   assertEquals(
-    await runDiscover(r, { ...META, output: "/root/n8nctl.yaml" }, (l) => out.push(l)),
+    await runDiscover(r, { ...META, output: "/root/found.yaml" }, (l) => out.push(l)),
     0,
   );
   assertEquals(out, [
-    "wrote /root/n8nctl.yaml: 3 values to fill in: n8n.smtp.sender, n8n.smtp.ssl, postgres.user",
+    "wrote /root/found.yaml: 3 values to fill in: n8n.smtp.sender, n8n.smtp.ssl, postgres.user",
     'next: fill in every "FILL IN" value and look at every "check" comment in the file',
   ]);
-  assertEquals(r.fileOptions.get("/root/n8nctl.yaml"), { mode: 0o600 });
-  assertNoSecret(r.files.get("/root/n8nctl.yaml")!);
+  assertEquals(r.fileOptions.get("/root/found.yaml"), { mode: 0o600 });
+  assertNoSecret(r.files.get("/root/found.yaml")!);
 
   const again: string[] = [];
   assertEquals(
-    await runDiscover(r, { ...META, output: "/root/n8nctl.yaml" }, (l) => again.push(l)),
+    await runDiscover(r, { ...META, output: "/root/found.yaml" }, (l) => again.push(l)),
     1,
   );
   assertEquals(again, [
-    "discover: /root/n8nctl.yaml exists; discover never overwrites a file: remove it or pick " +
+    "discover: /root/found.yaml exists; discover never overwrites a file: remove it or pick " +
     "another path",
   ]);
 });
 
 test("runDiscover's final step refuses a path that appeared, or a dangling link", async () => {
   const r = foreignHost();
-  r.kinds.set("/root/n8nctl.yaml", "symlink");
+  r.kinds.set("/root/found.yaml", "symlink");
   const out: string[] = [];
   assertEquals(
-    await runDiscover(r, { ...META, output: "/root/n8nctl.yaml" }, (l) => out.push(l)),
+    await runDiscover(r, { ...META, output: "/root/found.yaml" }, (l) => out.push(l)),
     1,
   );
   assertEquals(out, [
-    "discover: /root/n8nctl.yaml exists; discover never overwrites a file: remove it or pick " +
+    "discover: /root/found.yaml exists; discover never overwrites a file: remove it or pick " +
     "another path",
   ]);
-  assertEquals(r.files.has("/root/n8nctl.yaml"), false);
+  assertEquals(r.files.has("/root/found.yaml"), false);
 });
 
 test("runDiscover refuses to run without root and reads nothing", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.on("id -u", { stdout: "1000\n" });
   const out: string[] = [];
   assertEquals(await runDiscover(r, META, (l) => out.push(l)), 1);
@@ -1207,7 +1207,7 @@ test("an n8n that is installed but does not run gives its version and the note t
 });
 
 test("an nginx that prints no config, or proxies elsewhere, leaves the nginx block out", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.on("nginx -T", { stdout: "\n" });
   let draft = await discover(r);
   assertEquals(draft.nginx, null);
@@ -1251,7 +1251,7 @@ test("an nginx that prints no config, or proxies elsewhere, leaves the nginx blo
 });
 
 test("without nginx, an address ss did not see comes from N8N_LISTEN_ADDRESS", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.on("nginx -T", { code: 127 });
   r.on("ss -Htlnp", { stdout: lines(listen("127.0.0.1", 6333, 1020, "qdrant")) });
   r.files.set(
@@ -1274,7 +1274,7 @@ test("without nginx, an address ss did not see comes from N8N_LISTEN_ADDRESS", a
 });
 
 test("two URL settings with IP addresses are both named as skipped", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.files.set(
     "/proc/812/environ",
     environ({
@@ -1293,7 +1293,7 @@ test("two URL settings with IP addresses are both named as skipped", async () =>
 });
 
 test("a Postgres on another host is noted; n8c keeps the database on this one", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.files.set(
     "/proc/812/environ",
     environ({ DB_TYPE: "postgresdb", DB_POSTGRESDB_HOST: "db.example.com", N8N_HOST: "n8n.example.com" }),
@@ -1312,7 +1312,7 @@ test("a Postgres on another host is noted; n8c keeps the database on this one", 
 });
 
 test("an encryption key folder discover may not look into is named, and the note goes on", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.files.set("/proc/812/environ", environ({ N8N_HOST: "n8n.example.com", HOME: "/home/n8n" }));
   const exists = r.exists.bind(r);
   r.exists = (p) =>
@@ -1326,7 +1326,7 @@ test("an encryption key folder discover may not look into is named, and the note
 });
 
 test("a port that answers 200 but not as qdrant is skipped; an exposed qdrant is noted", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.on("ss -Htlnp", {
     stdout: lines(
       listen("127.0.0.1", 5678, 812),
@@ -1350,7 +1350,7 @@ test("a port that answers 200 but not as qdrant is skipped; an exposed qdrant is
 });
 
 test("N8N_CONFIG_FILES is noted: discover does not read those files", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.files.set(
     "/proc/812/environ",
     environ({ N8N_HOST: "n8n.example.com", N8N_CONFIG_FILES: "/etc/n8n/config.json" }),
@@ -1434,7 +1434,7 @@ test("a package.json that is not n8n's at an exact version gives no version", as
 
 test("the listen address n8c takes: with nginx always 127.0.0.1, without it IPv4 only", async () => {
   const why = async (r: FakeRunner) => JSON.stringify((await discover(r)).n8n.listenAddress);
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.on("ss -Htlnp", { stdout: lines(listen("10.0.0.5", 5678, 812)) });
   assertStringIncludes(await why(r), "n8n listens on 10.0.0.5 here; with the nginx block");
   r.on("ss -Htlnp", { stdout: "" });
@@ -1445,7 +1445,7 @@ test("the listen address n8c takes: with nginx always 127.0.0.1, without it IPv4
 });
 
 test("one URL setting with an IP address is named as skipped", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.files.set("/proc/812/environ", environ({ WEBHOOK_URL: "https://192.0.2.11/" }));
   assertStringIncludes(
     JSON.stringify((await discover(r)).n8n.domain),
@@ -1454,7 +1454,7 @@ test("one URL setting with an IP address is named as skipped", async () => {
 });
 
 test("another database than SQLite or Postgres is named as it is set", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.files.set("/proc/812/environ", environ({ DB_TYPE: "mysqldb" }));
   assertStringIncludes(
     (await discover(r)).notes.join("\n"),
@@ -1463,7 +1463,7 @@ test("another database than SQLite or Postgres is named as it is set", async () 
 });
 
 test("smtp without a password, a port or a host is open where it lacks a value", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.files.set(
     "/proc/812/environ",
     environ({ N8N_EMAIL_MODE: "smtp", N8N_SMTP_PORT: "submission", N8N_SMTP_SSL: "yes" }),
@@ -1484,7 +1484,7 @@ test("smtp without a password, a port or a host is open where it lacks a value",
 });
 
 test("qdrant's gRPC port is the one other port, or the default when it cannot tell", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.on("ss -Htlnp", {
     stdout: lines(listen("127.0.0.1", 5678, 812), listen("127.0.0.1", 6333, 1020, "qdrant"),
       listen("127.0.0.1", 7000, 1020, "qdrant")),
@@ -1512,18 +1512,18 @@ test("an existing backup folder is noted with what install takes", async () => {
 
 test("runDiscover's summary: every value found, or one to fill in; a failed write propagates", async () => {
   const out: string[] = [];
-  const r = n8nctlHost();
+  const r = ctlHost();
   assertEquals(await runDiscover(r, { ...META, output: "/root/a.yaml" }, (l) => out.push(l)), 0);
   assertEquals(out[0], "wrote /root/a.yaml: every value was found or has a default to check");
 
-  const one = n8nctlHost();
+  const one = ctlHost();
   one.files.set("/proc/812/environ", environ({ N8N_HOST: "192.0.2.1" }));
   one.on("nginx -T", { code: 127 });
   out.length = 0;
   assertEquals(await runDiscover(one, { ...META, output: "/root/b.yaml" }, (l) => out.push(l)), 0);
   assertEquals(out[0], "wrote /root/b.yaml: 1 value to fill in: n8n.domain");
 
-  const broken = n8nctlHost();
+  const broken = ctlHost();
   broken.createFile = () => Promise.reject(new Error("disk full"));
   let thrown: unknown;
   try {
@@ -1615,7 +1615,7 @@ test("discover writes the extra settings as n8n.env, each with where it came fro
   assertStringIncludes(
     header,
     "n8n also has settings whose names look like secrets; discover does not write their values. " +
-      "Put each in /etc/n8nctl/secrets.yaml (root, mode 600) under `n8nEnv`: " +
+      "Put each in /etc/n8c/secrets.yaml (root, mode 600) under `n8nEnv`: " +
       "N8N_CUSTOM_PEM_SECRET, N8N_LICENSE_ACTIVATION_KEY, QUEUE_BULL_REDIS_PASSWORD, my_token.",
   );
 });
@@ -1668,34 +1668,34 @@ test("discover leaves out what the config would refuse, and says why", async () 
   assertStringIncludes(
     header,
     "HTTP_PROXY, N8N_X_URL hold an address with a user or password, which discover does not " +
-      "write. Put each in /etc/n8nctl/secrets.yaml (root, mode 600) under `n8nEnv`.",
+      "write. Put each in /etc/n8c/secrets.yaml (root, mode 600) under `n8nEnv`.",
   );
 });
 
 test("discover writes no value of a name that is under n8nEnv already", async () => {
   const r = extrasHost();
-  r.files.set("/etc/n8nctl/secrets.yaml", "n8nEnv:\n  MY_FLAG: MARKER\n  MY_BANNER: MARKER\n");
+  r.files.set("/etc/n8c/secrets.yaml", "n8nEnv:\n  MY_FLAG: MARKER\n  MY_BANNER: MARKER\n");
   const text = configTemplate(await discover(r), META);
   const env = parseConfig(fillIn(text)).n8n.env!;
   assert(!("MY_FLAG" in env) && !("MY_BANNER" in env));
   assertStringIncludes(
     text.replace(/\n# +/g, " "),
-    "MY_BANNER, MY_FLAG are in /etc/n8nctl/secrets.yaml under `n8nEnv`, so they are left out of " +
+    "MY_BANNER, MY_FLAG are in /etc/n8c/secrets.yaml under `n8nEnv`, so they are left out of " +
       "n8n.env.",
   );
 
-  r.files.set("/etc/n8nctl/secrets.yaml", "n8nEnv: [MARKER\n");
+  r.files.set("/etc/n8c/secrets.yaml", "n8nEnv: [MARKER\n");
   const broken = configTemplate(await discover(r), META);
   assert(!broken.includes("MARKER"));
   assertStringIncludes(
     broken.replace(/\n# +/g, " "),
-    "discover could not read /etc/n8nctl/secrets.yaml, so check that n8n.env holds none of its " +
+    "discover could not read /etc/n8c/secrets.yaml, so check that n8n.env holds none of its " +
       "secrets.",
   );
 });
 
 test("discover writes no n8n.env block on a host without extra settings", async () => {
-  for (const host of [n8nctlHost, foreignHost, dockerHost, bareHost]) {
+  for (const host of [ctlHost, foreignHost, dockerHost, bareHost]) {
     const text = configTemplate(await discover(host()), META);
     assert(!/^ {2}env:$/m.test(text));
     assert(!text.includes("n8nEnv") && !text.includes("n8n.env"));
@@ -1703,7 +1703,7 @@ test("discover writes no n8n.env block on a host without extra settings", async 
 });
 
 test("the template says above the qdrant block that deleting it leaves qdrant alone", async () => {
-  const text = configTemplate(await discover(n8nctlHost()), META);
+  const text = configTemplate(await discover(ctlHost()), META);
   const above = text.slice(0, text.indexOf("\nqdrant:\n")).split("\n\n").at(-1)!;
   assertEquals(
     above.split("\n").map((l) => l.replace(/^# /, "")).join(" "),
@@ -1713,7 +1713,7 @@ test("the template says above the qdrant block that deleting it leaves qdrant al
 });
 
 test("without N8N_USER_FOLDER and HOME the key is in n8n's working folder", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.files.set("/proc/812/environ", environ({ DB_TYPE: "postgresdb" }));
   r.files.set("/proc/812/root/.n8n/config", '{"encryptionKey":"enc-key-SECRET"}');
   const notes = async () => (await discover(r)).notes.join("\n");
@@ -1727,9 +1727,9 @@ test("without N8N_USER_FOLDER and HOME the key is in n8n's working folder", asyn
   );
 });
 
-/** The n8n of n8nctlHost, run from /usr/local by a node in /usr/bin, beside an unused one there. */
+/** The n8n of ctlHost, run from /usr/local by a node in /usr/bin, beside an unused one there. */
 function twoPackages(): FakeRunner {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.files.set("/proc/812/root/usr/local/lib/node_modules/n8n/package.json", JSON.stringify({ name: "n8n", version: "2.50.16" }));
   r.on("readlink -f /usr/local/bin/n8n", { stdout: "/usr/local/lib/node_modules/n8n/bin/n8n\n" });
   r.on("systemctl show n8n.service --property=ExecStart", execStart("/opt/run"));
@@ -1847,7 +1847,7 @@ test("a bare n8n in ExecStart= is looked up in the PATH of the process", async (
 });
 
 test("a package that nothing names as the running one is a check, not found", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.on("systemctl show n8n.service --property=ExecStart", execStart("/bin/sh /opt/n8n/start.sh"));
   const draft = await discover(r);
   assertEquals(draft.n8n.version, {
@@ -1859,7 +1859,7 @@ test("a package that nothing names as the running one is a check, not found", as
 });
 
 test("a package folder behind a link keeps the name n8c ctl knows it by", async () => {
-  const r = n8nctlHost();
+  const r = ctlHost();
   r.on("ps -eo pid=,args=", { stdout: lines("    812 node /usr/bin/n8n start") });
   r.on("readlink -f /usr/bin/n8n", { stdout: "/data/node_modules/n8n/bin/n8n\n" });
   r.on("readlink -f /usr/lib/node_modules/n8n", { stdout: "/data/node_modules/n8n\n" });
@@ -1873,7 +1873,7 @@ test("a package folder behind a link keeps the name n8c ctl knows it by", async 
 
 test("n8n sends mail when N8N_SMTP_HOST is set, unless N8N_EMAIL_MODE is empty", async () => {
   const smtp = async (vars: Record<string, string>) => {
-    const r = n8nctlHost();
+    const r = ctlHost();
     r.files.set("/proc/812/environ", environ(vars));
     return (await discover(r)).n8n;
   };
@@ -1945,17 +1945,21 @@ test("with backup.qdrant discover stays read-only, and a qdrant key shows up now
 
 test("a qdrant that n8c installed is written as before: by the state file, or by its unit's header", async () => {
   const without = (path: string) => {
-    const r = n8nctlHost();
+    const r = ctlHost();
     r.files.delete(path);
     return r;
   };
-  const before = configTemplate(await discover(n8nctlHost()), META);
+  const before = configTemplate(await discover(ctlHost()), META);
   assert(!before.includes("backup.qdrant"), before);
   for (const path of [STATE_PATH, "/etc/systemd/system/qdrant.service"]) {
     const draft = await discover(without(path));
     assertEquals(draft.backup.qdrant, null);
     assertEquals(configTemplate(draft, META), before);
   }
+  // The unit that 0.11.0 wrote is n8c's as well.
+  const old = without(STATE_PATH);
+  old.files.set("/etc/systemd/system/qdrant.service", qdrantUnit().replace("by n8c ctl install", "by n8nctl install"));
+  assertEquals((await discover(old)).backup.qdrant, null);
   // A qdrant.service of the operator's own is theirs.
   const r = without(STATE_PATH);
   r.files.set("/etc/systemd/system/qdrant.service", "[Service]\nExecStart=/usr/local/bin/qdrant\n");
@@ -2146,7 +2150,7 @@ test("a qdrant that needs a key says where it goes, as the backup would stop too
     note,
     "`n8c ctl backup` would stop at this qdrant as it is now, so there would be no backup of n8n " +
       "either: qdrant (vector-db.service) answers HTTP 401 to GET /collections; its API key goes into " +
-      "/etc/n8nctl/secrets.yaml as qdrantApiKey",
+      "/etc/n8c/secrets.yaml as qdrantApiKey",
   );
   // The same reason is not told twice.
   assertEquals(note.split("HTTP 401").length, 2);
@@ -2240,7 +2244,7 @@ test("a check of restore that fails does not hide what backup says", async () =>
   r.responses.set("http://127.0.0.1:6333/collections", { status: 401, body: "" });
   r.on(/^df -Pk /, { code: 1, stderr: "stale" });
   const note = (await discover(r)).qdrantNote;
-  assertStringIncludes(note, "its API key goes into /etc/n8nctl/secrets.yaml as qdrantApiKey.");
+  assertStringIncludes(note, "its API key goes into /etc/n8c/secrets.yaml as qdrantApiKey.");
   assertStringIncludes(note, "discover could not check whether `n8c ctl restore` takes this qdrant (");
 });
 
@@ -2257,4 +2261,13 @@ test("the web UI of a qdrant that n8c did not install is noted for a clean host 
     prose(configTemplate(await discover(r), META)),
     "to keep one on a clean host, uncomment the webUi block with the qdrant block",
   );
+});
+
+test("discover on a host that has the old names sends nobody to the new folders", async () => {
+  const r = ctlHost();
+  r.files.set("/etc/n8nctl/config.yaml", "x");
+  const lines: string[] = [];
+  assertEquals(await runDiscover(r, META, (l) => lines.push(l)), 0);
+  assertStringIncludes(lines.join("\n").replaceAll(/\n# +/g, " "), "/etc/n8nctl/config.yaml on the host");
+  assert(!lines.join("\n").includes("/etc/n8c/"));
 });
