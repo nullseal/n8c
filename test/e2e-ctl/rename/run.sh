@@ -526,7 +526,10 @@ one() {
   # The daily slot may have passed in the container's clock: a backup that a boot catches up ends first.
   for _ in $(seq 1 60); do x pgrep -x n8c >/dev/null || break; sleep 1; done
   binary new
+  # A kept BASE may have older ones.
   docker cp -q test/e2e-ctl/rename/host.sh "$c:/usr/local/bin/e2e-rename"
+  docker cp -q test/e2e-ctl/backup/data.sh "$c:/usr/local/sbin/e2e-data"
+  docker cp -q test/e2e-ctl/install/inspect.sh "$c:/usr/local/sbin/e2e-inspect"
   x chmod 755 /usr/local/bin/e2e-rename
   case "$1" in
     kill-*) s_kill "${1#kill-}" ;;

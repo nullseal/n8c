@@ -13,7 +13,7 @@ import { holdN8n, releaseN8n } from "../../src/ctl/core/unfinished.ts";
 import { type Deps, main, type RunLog } from "../../src/ctl/main.ts";
 import { backupTimerInstallSteps, manifestText, parseManifest } from "../../src/ctl/modules/backup.ts";
 import { EXAMPLE_YAML, exampleYamlWith, healthyRunner, SHIPPED_EXAMPLE_YAML } from "./helpers/helpers.ts";
-import { Killed, OldHost, STAMPS, UNITS } from "./helpers/old-host.ts";
+import { Killed, OLD_SERVICE, OldHost, STAMPS, UNITS } from "./helpers/old-host.ts";
 
 const NEW_TIMER = "n8c-backup.timer";
 const OLD_TIMER = "n8nctl-backup.timer";
@@ -452,6 +452,9 @@ test("adopt's timer steps on a host with old units keep the old names", async ()
     configPath: "/etc/n8nctl/config.yaml",
   });
   for (const s of steps) assertEquals(await s.check(), { state: "done" }, s.name);
+  // n8nctl 0.5.1's service runs another program: that is no matter of names.
+  r.files.set(`${UNITS}/n8nctl-backup.service`, OLD_SERVICE.replace("/bin/n8c ctl backup", "/bin/n8nctl backup"));
+  assertEquals((await steps[0].check()).state, "needed");
   r.files.set(`${UNITS}/n8nctl-backup.timer`, "changed");
   await steps[0].apply();
   assertEquals(await steps[0].check(), { state: "done" });

@@ -94,9 +94,9 @@ export function afterRename(path: string): string {
   return dir ? dir + path.slice(oldFolder(dir).length) : path;
 }
 
-/** A text that n8c wrote up to 0.11.0, with today's names. */
+/** A text that n8c wrote up to 0.11.0, with today's names; a path of the program n8nctl is no name of n8c's. */
 export const newWords = (text: string) =>
-  text.replaceAll("/etc/n8nctl/", `${CONFIG_DIR}/`).replaceAll("n8nctl", "n8c ctl");
+  text.replaceAll("/etc/n8nctl/", `${CONFIG_DIR}/`).replaceAll(/(?<!\/bin\/)n8nctl/g, "n8c ctl");
 
 /**
  * Whether a file differs from `want` only by the old name in its comments (`#`): the service that read
