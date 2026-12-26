@@ -18,7 +18,8 @@ pg() {
 q() {
   local key
   key="$(tr -d '\n' </etc/qdrant/api-key)"
-  curl -sS --max-time 20 -H "api-key: $key" -H 'content-type: application/json' \
+  # Not on the command line: the suites look for the key in ps.
+  curl -sS --max-time 20 -H @<(printf 'api-key: %s\n' "$key") -H 'content-type: application/json' \
     -X "$1" "http://127.0.0.1:6333$2" ${3:+-d "$3"}
 }
 problems=0
