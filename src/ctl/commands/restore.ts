@@ -35,10 +35,9 @@ import {
 import { restoreQdrantActions } from "../modules/qdrant-backup.ts";
 import { qdrantRestoreProblems, qdrantTarget } from "../modules/qdrant-target.ts";
 import { QDRANT_HOME, QDRANT_STORAGE } from "../templates/qdrant.ts";
-import { isRoot, spaceProblems } from "./backup.ts";
+import { isRoot, restoreNeeds, spaceProblems } from "./backup.ts";
 import { runStatus } from "./status.ts";
 
-const POSTGRES_DATA = "/var/lib/postgresql";
 /** The folders a restore renames aside; without a qdrant in the config, n8c's of an earlier one. */
 function asideFolders(cfg: Config): string[] {
   return ["/etc/n8n", "/var/lib/n8n", qdrantFolder(cfg)];
@@ -190,20 +189,15 @@ export async function restorePreflight(
   if (problems.length > 0) return { problems, notes, manifest };
 
   // Room for the second copy of everything that is renamed aside rather than replaced.
-  const dumpKb = Math.ceil(manifest.files["db.dump"]!.size / 1024);
-  const liveKb = Math.ceil((await databaseSizeBytes(runner, cfg.postgres.database)) / 1024);
-  const needs: [string, number][] = [[POSTGRES_DATA, Math.max(liveKb, dumpKb * 4)]];
-  if (!opts.dbOnly) {
-    const kb = (f: BackupFile) => Math.ceil(manifest.files[f]!.size / 1024);
-    needs.push(["/var/lib/n8n", (kb("etc-n8n.tar.gz") + kb("var-lib-n8n.tar.gz")) * 3]);
-    if (qdrant?.foreign) {
-      // Unpacked in the storage first; the copy it is read from may be on another disk.
-      needs.push([qdrant.storage, kb("qdrant.snapshot") * 2]);
-      needs.push([qdrant.snapshots, kb("qdrant.snapshot")]);
-    } else if (qdrant) needs.push([QDRANT_HOME, kb("qdrant.snapshot") * 2]);
-  }
+  const needs = await restoreNeeds(ctx, manifest, { dbOnly: opts.dbOnly, qdrant: qdrant !== null });
   needs.push(...opts.extraNeeds ?? []);
-  problems.push(...await spaceProblems(runner, needs, opts.what ?? "the restore"));
+  const estimate = manifest.databaseBytes === undefined
+    ? "; the room for the database is an estimate from the size of db.dump, because " +
+      `${name} does not record the size of its database: a new backup does`
+    : "";
+  problems.push(
+    ...(await spaceProblems(runner, needs, opts.what ?? "the restore")).map((p) => p + estimate),
+  );
 
   notes.push(...await leftovers(ctx));
   return { problems, notes, manifest };

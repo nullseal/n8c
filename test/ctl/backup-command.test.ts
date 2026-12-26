@@ -1,5 +1,5 @@
 import { test } from "node:test";
-import { assert, assertEquals } from "./helpers/assert.ts";
+import { assert, assertEquals, assertMatch, assertStringIncludes } from "./helpers/assert.ts";
 import { FakeRunner } from "../../src/ctl/core/fake-runner.ts";
 import { MemoryLogger } from "../../src/ctl/core/log.ts";
 import type { RunOptions, RunResult } from "../../src/ctl/core/runner.ts";
@@ -173,6 +173,48 @@ test("a dry run checks and lists, and writes nothing", async () => {
   assert(!r.dirs.has(F));
   assert(!r.calls.some((c) => /^(pg_dump|tar|mv) /.test(c.line)));
   assert(!r.fetchLog.some((f) => f.method === "POST"));
+});
+
+test("a backup records the size of the database", async () => {
+  const r = host();
+  assertEquals((await backup(r)).code, 0);
+  assertEquals(JSON.parse(r.files.get(`${F}/manifest.json`)!).databaseBytes, 8_000_000);
+});
+
+test("a backup warns when a restore of it would not fit now, and exits 0", async () => {
+  // Room for the backup (about 267 MB), not for a restore: the database and as much WAL, the files twice.
+  const tight = () => host().on(/^df -Pk /, { stdout: DF(275_000) });
+  const res = await backup(tight());
+  assertEquals(res.code, 0, res.lines.join("\n"));
+  const warn = res.lines.filter((l) => l.startsWith("WARN "));
+  assertEquals(warn.length, 1, res.lines.join("\n"));
+  assertMatch(
+    warn[0],
+    new RegExp(`^WARN a restore of ${NAME} would not fit on this host now: not enough free disk on / for a restore: ` +
+      "needs about \\d+ MB \\(for /var/lib/postgresql, /var/lib/n8n, /var/lib/qdrant\\), 269 MB free$"),
+  );
+  assertEquals(res.lines.at(-1), `backup complete: ${NAME}, 1 MB`);
+
+  const dry = await backup(tight(), true);
+  assertEquals(dry.code, 0);
+  assertEquals(dry.lines.filter((l) => l.startsWith("WARN ")).length, 1, dry.lines.join("\n"));
+  assertStringIncludes(dry.lines.join("\n"), "WARN a restore of this backup would not fit on this host now: not enough free disk on / for a restore: needs about ");
+
+  const roomy = await backup(host());
+  assertEquals(roomy.lines.filter((l) => l.startsWith("WARN ")), []);
+});
+
+test("a backup is complete also when the room for a restore cannot be told", async () => {
+  const blind = () => {
+    const r = host().on("df -Pk /var/lib/postgresql", { code: 1, stderr: "df: input/output error" });
+    r.dirs.set("/var/lib/postgresql", {});
+    return r;
+  };
+  for (const dryRun of [false, true]) {
+    const res = await backup(blind(), dryRun);
+    assertEquals(res.code, 0, res.lines.join("\n"));
+    assertEquals(res.lines.filter((l) => l.startsWith("WARN ")), []);
+  }
 });
 
 test("a failure leaves an incomplete manifest and exits 1", async () => {

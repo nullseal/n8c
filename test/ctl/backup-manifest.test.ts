@@ -140,6 +140,14 @@ test("parseManifest names each malformed field", () => {
   assertEquals(parseManifest(JSON.stringify(manifest({ files }))).files, files);
 });
 
+test("parseManifest takes a manifest with or without databaseBytes, and refuses a bad one", () => {
+  assertEquals(parseManifest(JSON.stringify(manifest())).databaseBytes, undefined);
+  assertEquals(parseManifest(JSON.stringify(manifest({ databaseBytes: 3_500_000_000 }))).databaseBytes, 3_500_000_000);
+  for (const v of [0, -1, 1.5, "7", null, true]) {
+    assertThrows(() => parseManifest(JSON.stringify({ ...manifest(), databaseBytes: v })), Error, "bad databaseBytes");
+  }
+});
+
 test("readManifest passes on an error other than a missing file", async () => {
   const r = new FakeRunner();
   r.files.set(`${DIR}/x/manifest.json`, JSON.stringify(manifest()));

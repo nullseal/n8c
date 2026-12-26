@@ -1,5 +1,5 @@
 import { test } from "node:test";
-import { assert, assertEquals, assertRejects, assertStringIncludes } from "./helpers/assert.ts";
+import { assertMatch, assert, assertEquals, assertRejects, assertStringIncludes } from "./helpers/assert.ts";
 import { DEFAULT_CONFIG_PATH } from "../../src/ctl/core/config.ts";
 import { MemoryLogger } from "../../src/ctl/core/log.ts";
 import type { ActionWatch } from "../../src/ctl/core/action.ts";
@@ -183,6 +183,33 @@ test("a dry run checks everything, prints the plan and changes nothing", async (
   assertEquals(r.files, before);
   assertEquals(r.changes(), []);
   assert(r.fetchLog.some((f) => f.url === npmVersionUrl(TO)), "the registry is asked");
+});
+
+test("an upgrade warns when its rollback would not have room afterwards, and goes on", async () => {
+  // Room for the backup and npm (2371109 kB), not also for the restore that a rollback is.
+  const tight = () => new UpgradeHost().on(/^df -Pk /, { stdout: DF(2_380_000) });
+  const dry = await upgrade(tight(), { dryRun: true });
+  assertEquals(dry.code, 0, dry.lines.join("\n"));
+  const warn = dry.lines.filter((l) => l.startsWith("WARN "));
+  assertEquals(warn.length, 1, dry.lines.join("\n"));
+  assertMatch(
+    warn[0],
+    /^WARN the upgrade can run, but a rollback afterwards would not fit: not enough free disk on \/ for the rollback: needs about \d+ MB \(for .*\/var\/lib\/postgresql.*\), 2325 MB free$/,
+  );
+  assertEquals(dry.lines.indexOf(warn[0]), dry.lines.indexOf("preflight passed") + 1);
+  // The run itself goes on past the warning.
+  const real = await upgrade(tight());
+  assertEquals(real.lines.filter((l) => l.startsWith("WARN ")), warn);
+  assert(real.lines.includes(`run   ${NPM}`), real.lines.join("\n"));
+  assertEquals((await upgrade(new UpgradeHost(), { dryRun: true })).lines.filter((l) => l.startsWith("WARN ")), []);
+});
+
+test("an upgrade goes on when the room for its rollback cannot be told", async () => {
+  const blind = new UpgradeHost().on("df -Pk /var/lib/postgresql", { code: 1, stderr: "df: input/output error" });
+  blind.dirs.set("/var/lib/postgresql", {});
+  const dry = await upgrade(blind, { dryRun: true });
+  assertEquals(dry.code, 0, dry.lines.join("\n"));
+  assertEquals(dry.lines.filter((l) => l.startsWith("WARN ")), []);
 });
 
 test("an upgrade warns of a backup.qdrant that restore would refuse, and goes on", async () => {

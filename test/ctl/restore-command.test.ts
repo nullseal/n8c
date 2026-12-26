@@ -241,6 +241,57 @@ test("preflight refusals change nothing", async () => {
   }
 });
 
+const df = (freeKb: number) => ({
+  stdout: `Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 25000000 1 ${freeKb} 9% /\n`,
+});
+
+test("with the recorded size a restore needs that much room and the WAL, whatever the dump and the live database are", async () => {
+  const sized = async (freeKb: number) => {
+    const r = await host();
+    r.files.set(`${F}/manifest.json`, manifest({ databaseBytes: 4_000_000_000 }));
+    return r.on(/^df -Pk /, df(freeKb));
+  };
+  // 3906250 kB of database, 1 GB of WAL, 6 kB and 2 kB for the files and qdrant, 256 MB spare.
+  const tight = await restore(await sized(5_000_000), { dryRun: true });
+  assertEquals(tight.code, 1);
+  assertEquals(tight.lines.slice(0, 2), [
+    "ERROR preflight: not enough free disk on / for the restore: needs about 5095 MB " +
+    "(for /var/lib/postgresql, /var/lib/n8n, /var/lib/qdrant), 4883 MB free",
+    "ERROR restore stopped before changing anything",
+  ]);
+  assertEquals((await restore(await sized(5_300_000), { dryRun: true })).code, 0);
+
+  // The live database is renamed, not copied: its size does not count.
+  const big = (await sized(5_300_000)).on(/^psql .*pg_database_size/, { stdout: "9000000000\n" });
+  assertEquals((await restore(big, { dryRun: true })).code, 0);
+
+  // max_wal_size as the server has it.
+  const wal = (await sized(5_300_000)).on(/^psql .*max_wal_size/, { stdout: "2147483648\n" });
+  const refused = await restore(wal, { dryRun: true });
+  assertStringIncludes(refused.lines[0], "needs about 6119 MB");
+
+  // A database smaller than max_wal_size writes no more WAL than it is large: 400 MB twice, and the spare.
+  const small = await host();
+  small.files.set(`${F}/manifest.json`, manifest({ databaseBytes: 409_600_000 }));
+  small.on(/^df -Pk /, df(1_000_000));
+  assertStringIncludes((await restore(small, { dryRun: true })).lines[0], "needs about 1038 MB");
+});
+
+test("without the recorded size the room is an estimate, and the refusal says so", async () => {
+  const r = (await host()).on(/^df -Pk /, df(200_000));
+  const res = await restore(r, { dryRun: true });
+  assertEquals(res.code, 1);
+  assertEquals(
+    res.lines[0],
+    "ERROR preflight: not enough free disk on / for the restore: needs about 264 MB " +
+      "(for /var/lib/postgresql, /var/lib/n8n, /var/lib/qdrant), 196 MB free; the room for the database is an " +
+      `estimate from the size of db.dump, because ${NAME} does not record the size of its database: a new backup does`,
+  );
+  // The estimate as it was: four times the dump, or the live database when that is more.
+  const live = (await host()).on(/^df -Pk /, df(5_000_000)).on(/^psql .*pg_database_size/, { stdout: "9000000000\n" });
+  assertStringIncludes((await restore(live, { dryRun: true })).lines[0], "needs about 8840 MB");
+});
+
 test("an older backup is allowed with a note", async () => {
   const r = await host();
   r.files.set(`${F}/manifest.json`, manifest({ n8nVersion: "2.48.0" }));

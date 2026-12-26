@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.11.1
+
+`n8c ctl` only: `restore` and `rollback` no longer refuse for lack of disk when there is room.
+
+### What was wrong
+
+`restore` took four times the size of `db.dump` as the room the database needs. For a database whose
+rows compress badly, such as a large `execution_data`, that is far too much: a 2 GB dump of a 3.5 GB
+database asked for 8 GB. As `rollback` is a restore, an `upgrade` could leave a host with no way
+back, and nothing said so until the restore was needed.
+
+### What changed
+
+- **A backup records the size of its database.** `backup` (also the backup of `upgrade`) and
+  `export` write `databaseBytes` into `manifest.json`: the size on the server just before the dump.
+  The format stays version 1, and backups without the field restore as before.
+- **`restore` and `rollback` ask for what the restore takes:** that size, plus the write-ahead log
+  Postgres writes while it loads it (as much again, up to the server's `max_wal_size`, 1 GB by
+  default), plus the 256 MB of spare as before. The 3.5 GB database above now needs about 4.8 GB.
+  The size of the live database no longer counts: it is renamed, not copied.
+- **Backups from 0.11.0 and earlier** keep the old estimate, and a refusal now ends with
+  `; the room for the database is an estimate from the size of db.dump, because <name> does not record the size of its database: a new backup does`.
+- **`backup` warns early.** After a backup, and in `backup --dry-run`, a
+  `WARN a restore of <name> would not fit on this host now: ...` line gives the MB needed and free
+  when a restore of it would be refused today. The exit code is unchanged.
+- **`upgrade` warns before it changes anything** when its `rollback` would not have room once the
+  backup is written: `WARN the upgrade can run, but a rollback afterwards would not fit: ...`. It
+  does not refuse.
+
+Docs: [docs/ctl/backup-restore.md](docs/ctl/backup-restore.md) sections 1, 3 and 8,
+[docs/ctl/upgrade-rollback.md](docs/ctl/upgrade-rollback.md).
+
 ## 0.11.0
 
 n8c supports n8n 2.49 and later, and 3.x. n8c 0.10.0 is the last version for older n8n.

@@ -440,6 +440,8 @@ function exportActions(
     qdrantVersion: "none",
     // The name it is restored under: restore compares it with the config.
     database: plan.cfg.postgres.database,
+    // As preflight measured it a moment ago, with n8n running.
+    databaseBytes: plan.database.sizeKb * 1024,
     n8nRunning: true,
     files: {},
     qdrantCollections: [],

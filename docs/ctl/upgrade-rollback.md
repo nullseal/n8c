@@ -36,6 +36,13 @@ second copy of the n8n package (about 3 GB; the installed one shows its size) an
 file system of `/usr/lib/node_modules`, and 1.5 GB in `/var/tmp` for npm's download cache, which
 is removed afterwards.
 
+A `rollback` needs more than that: it restores the backup, so it needs the room of a restore
+([backup-restore.md](backup-restore.md), section 3) at a time when the backup is on the disk too.
+The upgrade does not refuse for it, but says so before it changes anything:
+`WARN the upgrade can run, but a rollback afterwards would not fit: not enough free disk on <mount> for the rollback: needs about N MB (for ...), M MB free`.
+With that line, free the space first, or go on knowing that the way back is closed until you do.
+`upgrade --dry-run` prints it too.
+
 ```bash
 sudo du -sh /usr/lib/node_modules/n8n
 ```

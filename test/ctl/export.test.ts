@@ -120,6 +120,7 @@ test("export writes a complete backup and changes nothing else on the host", asy
     postgresVersion: "16.4",
     qdrantVersion: "none",
     database: "n8n",
+    databaseBytes: 83_886_080,
     n8nRunning: true,
     files: {
       "db.dump": { size: 4, sha256: SHA },

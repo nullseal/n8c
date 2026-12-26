@@ -54,6 +54,11 @@ export interface Manifest {
   qdrantVersion: string;
   /** postgres.database at the time of the backup. */
   database: string;
+  /**
+   * The size of that database just before it was dumped (pg_database_size). Backups of n8c 0.11.0
+   * and earlier lack it; restore then estimates the room from the dump.
+   */
+  databaseBytes?: number;
   n8nRunning: boolean;
   files: Partial<Record<BackupFile, { size: number; sha256: string }>>;
   qdrantCollections: string[];
@@ -93,6 +98,9 @@ export function parseManifest(text: string): Manifest {
     if (!isString(m[k])) throw new Error(`bad ${k}`);
   }
   if (typeof m.n8nRunning !== "boolean") throw new Error("bad n8nRunning");
+  if (m.databaseBytes !== undefined && !(Number.isSafeInteger(m.databaseBytes) && (m.databaseBytes as number) > 0)) {
+    throw new Error("bad databaseBytes");
+  }
   const files = m.files as Record<string, unknown>;
   if (typeof files !== "object" || files === null || Array.isArray(files)) {
     throw new Error("bad files");

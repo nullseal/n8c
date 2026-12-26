@@ -24,6 +24,7 @@ import {
   backupActions,
   backupReadiness,
   backupSpaceNeeds,
+  restoreNeedsNow,
   isRoot,
   spaceProblems,
 } from "./backup.ts";
@@ -78,6 +79,24 @@ export async function hostProblems(
     );
   }
   return problems;
+}
+
+/**
+ * A rollback restores the backup that the upgrade writes, and installs the old n8n again: it needs
+ * room for that after the backup is there. One line per file system that lacks it. Never throws.
+ */
+async function rollbackRoomWarnings(ctx: InstallContext): Promise<string[]> {
+  try {
+    const needs = [
+      ...await backupSpaceNeeds(ctx),
+      ...await restoreNeedsNow(ctx),
+      ...await npmSpaceNeeds(ctx.runner),
+    ];
+    return (await spaceProblems(ctx.runner, needs, "the rollback"))
+      .map((p) => `the upgrade can run, but a rollback afterwards would not fit: ${p}`);
+  } catch {
+    return [];
+  }
 }
 
 /** The problems of `target` against the installed `from` (decision 2). */
@@ -243,6 +262,7 @@ export async function runUpgrade(
     return 1;
   }
   log.info("preflight passed");
+  for (const w of await rollbackRoomWarnings(ctx)) log.info(`WARN ${w}`);
   for (const w of await qdrantRestoreWarnings(ctx)) log.info(`WARN ${w}`);
   const from = plan.from!;
   const node = plan.node!;

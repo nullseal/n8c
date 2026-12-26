@@ -13,7 +13,8 @@ import {
 } from "../modules/backup.ts";
 import { installedN8nVersion, N8N_CONFIG_DIR, N8N_HOME } from "../modules/n8n.ts";
 import { archiveN8nFiles } from "../modules/n8n-backup.ts";
-import { databaseSizeBytes, dumpDatabase, postgresServerVersion } from "../modules/postgres.ts";
+import { databaseSizeBytes, dumpDatabase, maxWalKb, POSTGRES_DATA, postgresServerVersion } from "../modules/postgres.ts";
+import { QDRANT_HOME } from "../templates/qdrant.ts";
 import { snapshotQdrant } from "../modules/qdrant-backup.ts";
 import {
   qdrantBackupProblems,
@@ -63,6 +64,86 @@ export async function spaceProblems(
     }
   }
   return out;
+}
+
+/**
+ * The disk a restore needs, in kB per path, for `spaceProblems`: a second copy of everything, as what
+ * is there is renamed aside and not replaced. `postgresKb` is for the database and the WAL that
+ * loading it writes, `n8nKb` for n8n's two folders (null: they are not restored), `qdrantKb` for the
+ * snapshot (null: qdrant is not restored).
+ */
+function restoreNeedsOf(
+  ctx: InstallContext,
+  sizes: { postgresKb: number; n8nKb: number | null; qdrantKb: number | null },
+): [string, number][] {
+  const needs: [string, number][] = [[POSTGRES_DATA, sizes.postgresKb]];
+  if (sizes.n8nKb !== null) needs.push([N8N_HOME, sizes.n8nKb]);
+  const q = sizes.qdrantKb === null ? null : qdrantTarget(ctx.cfg);
+  if (q?.foreign) {
+    // Unpacked in the storage first; the copy it is read from may be on another disk.
+    needs.push([q.storage, sizes.qdrantKb! * 2], [q.snapshots, sizes.qdrantKb!]);
+  } else if (q) needs.push([QDRANT_HOME, sizes.qdrantKb! * 2]);
+  return needs;
+}
+
+/**
+ * The room in Postgres for a database of `bytes` that pg_restore loads: the database, and the WAL of
+ * loading it, which is about as much as the data and which the server keeps up to max_wal_size.
+ */
+async function loadedDatabaseKb(runner: Runner, bytes: number): Promise<number> {
+  const kb = Math.ceil(bytes / 1024);
+  return kb + Math.min(kb, await maxWalKb(runner));
+}
+
+/** `restoreNeeds` for a backup that would be made now, from what is on the host. */
+export async function restoreNeedsNow(ctx: InstallContext): Promise<[string, number][]> {
+  const { runner, cfg } = ctx;
+  const q = qdrantTarget(cfg);
+  return restoreNeedsOf(ctx, {
+    postgresKb: await loadedDatabaseKb(runner, await databaseSizeBytes(runner, cfg.postgres.database)),
+    n8nKb: (await usedKb(runner, N8N_CONFIG_DIR)) + (await usedKb(runner, N8N_HOME)),
+    qdrantKb: q ? await usedKb(runner, q.storage) : null,
+  });
+}
+
+/**
+ * The disk a restore of the backup of `manifest` needs, whose files are all there. A backup that
+ * does not record the size of its database gets the estimate that n8c 0.11.0 made: four times the
+ * dump, or the live database when that is larger.
+ * `qdrant`: whether the snapshot is restored.
+ */
+export async function restoreNeeds(
+  ctx: InstallContext,
+  manifest: Manifest,
+  opts: { dbOnly: boolean; qdrant: boolean },
+): Promise<[string, number][]> {
+  const kb = (f: BackupFile) => Math.ceil(manifest.files[f]!.size / 1024);
+  const postgresKb = manifest.databaseBytes !== undefined
+    ? await loadedDatabaseKb(ctx.runner, manifest.databaseBytes)
+    : Math.max(
+      Math.ceil((await databaseSizeBytes(ctx.runner, ctx.cfg.postgres.database)) / 1024),
+      kb("db.dump") * 4,
+    );
+  return restoreNeedsOf(ctx, {
+    postgresKb,
+    n8nKb: opts.dbOnly ? null : (kb("etc-n8n.tar.gz") + kb("var-lib-n8n.tar.gz")) * 3,
+    qdrantKb: !opts.dbOnly && opts.qdrant ? kb("qdrant.snapshot") : null,
+  });
+}
+
+/** One line for each file system on which a restore of `of` would not fit now. Never throws. */
+export async function restoreRoomWarnings(
+  ctx: InstallContext,
+  needs: () => Promise<[string, number][]>,
+  of: string,
+  what = "a restore",
+): Promise<string[]> {
+  try {
+    return (await spaceProblems(ctx.runner, await needs(), what))
+      .map((p) => `a restore of ${of} would not fit on this host now: ${p}`);
+  } catch {
+    return [];
+  }
 }
 
 /** What must hold before a backup starts; one line per problem. Read-only. */
@@ -226,7 +307,11 @@ export async function backupActions(
     frame.begin,
     {
       name: "postgres: db.dump",
-      run: () => dumpDatabase(runner, cfg, `${folder}/db.dump`),
+      async run() {
+        // What a restore of this dump needs room for; the dump itself is much smaller.
+        manifest.databaseBytes = await databaseSizeBytes(runner, cfg.postgres.database);
+        await dumpDatabase(runner, cfg, `${folder}/db.dump`);
+      },
     },
     {
       name: "n8n files: etc-n8n.tar.gz, var-lib-n8n.tar.gz",
@@ -265,6 +350,7 @@ export async function runBackup(
   });
 
   if (opts.dryRun) {
+    for (const w of await restoreRoomWarnings(ctx, () => restoreNeedsNow(ctx), "this backup")) log.info(`WARN ${w}`);
     log.info(`backup: ${folder} (dry run)`);
     await runActions(actions, { dryRun: true, log });
     log.info("dry run: nothing written");
@@ -280,6 +366,8 @@ export async function runBackup(
     return 1;
   }
   for (const w of manifest.warnings) log.info(`WARN ${w}`);
+  const needs = () => restoreNeeds(ctx, manifest, { dbOnly: false, qdrant: manifest.files["qdrant.snapshot"] !== undefined });
+  for (const w of await restoreRoomWarnings(ctx, needs, name)) log.info(`WARN ${w}`);
 
   let code = 0;
   const backups = await listBackups(runner, cfg.backup.directory);

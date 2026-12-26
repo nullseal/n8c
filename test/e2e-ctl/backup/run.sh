@@ -277,7 +277,8 @@ x "$main" sh -c 'ls -d /etc/n8n.pre-restore-* /var/lib/n8n.pre-restore-* /var/li
   fail "a folder was not kept aside"
 x "$main" sh -c '! systemctl list-units --all --plain --no-legend | grep -q n8nctl-qdrant-restore' ||
   fail "the transient qdrant unit is left"
-[ -z "$(x "$main" find /var/lib/qdrant/snapshots -type f)" ] || fail "a file is left in /var/lib/qdrant/snapshots"
+left="$(x "$main" find /var/lib/qdrant/snapshots -type f)"
+[ -z "$left" ] || fail "a file is left in /var/lib/qdrant/snapshots: $left"
 echo "  ok   data back, key unchanged; kept $pre and the folders aside"
 ctl "$main" install-after-restore install --yes
 has "install after restore" "install: 0 steps applied"
@@ -365,6 +366,44 @@ x "$other" e2e-data check || fail "the second host lacks the restored data"
 [ "$(x "$other" e2e-data keysum)" = "$keysum" ] || fail "the second host has another key"
 echo "  ok   the second host runs n8n with the first host's key, database password and data"
 docker rm -f "$other" >/dev/null
+
+# --- 12a. the room a restore takes ------------------------------------------------------------------
+phase "12a. 400 MB of executions: a third host restores them within the room that restore asks for"
+x "$main" e2e-data bulk 4000 || fail "could not fill execution_data"
+ctl "$main" bulk-backup backup
+expect_code "backup of the large database" 0
+grep -q '^WARN a restore of' <<<"$out" && fail "the backup warns of a restore that has room"
+bulk="$(sed -n 's/^backup complete: \(.*\), [0-9]* MB$/\1/p' <<<"$out")"
+[ -n "$bulk" ] || fail "the backup did not say its name"
+db_kb=$(($(x "$main" sed -n 's/^  "databaseBytes": \([0-9]*\),$/\1/p' "$DIR/$bulk/manifest.json") / 1024))
+dump_kb=$(($(x "$main" stat -c %s "$DIR/$bulk/db.dump") / 1024))
+[ "$db_kb" -gt 400000 ] || fail "databaseBytes is $db_kb kB; the database should be over 400 MB"
+[ "$dump_kb" -lt "$db_kb" ] || fail "the dump ($dump_kb kB) is not smaller than the database ($db_kb kB)"
+third="$tag-third"
+boot third
+ctl "$third" third-install install --yes
+grep -E '^FAIL' <<<"$out" | grep -v 'newest backup' && fail "third install: a check failed"
+docker cp -q "$main:$DIR/$bulk" "$work/$bulk"
+docker cp -q "$work/$bulk" "$third:$DIR/$bulk"
+x "$third" sh -c "chown -R root:root $DIR/$bulk && chmod 700 $DIR/$bulk && chmod 600 $DIR/$bulk/*"
+wal_kb="$(x "$third" runuser -u postgres -- psql -X -q -A -t -c "SELECT pg_size_bytes(current_setting('max_wal_size')) / 1024")"
+pg_before="$(x "$third" sh -c 'du -sk /var/lib/postgresql | cut -f1')"
+x "$third" sh -c 'echo $$ >/run/e2e-peak.pid; exec e2e-data pg-peak /run/e2e-peak' &
+ctl "$third" third-restore restore "$bulk" --yes
+x "$third" sh -c 'sleep 1; kill "$(cat /run/e2e-peak.pid)"' || true
+wait || true
+expect_code "restore of the large database" 0
+[ "$(x "$third" e2e-data sql 'SELECT count(*) FROM execution_data')" = 4000 ] || fail "the executions are not all back"
+grown=$(($(x "$third" cat /run/e2e-peak) - pg_before))
+# What restore asks for in /var/lib/postgresql, before its 256 MB of spare.
+asked=$((db_kb + (db_kb < wal_kb ? db_kb : wal_kb)))
+echo "  database $((db_kb / 1024)) MB, db.dump $((dump_kb / 1024)) MB, max_wal_size $((wal_kb / 1024)) MB"
+echo "  /var/lib/postgresql grew by $((grown / 1024)) MB at most; restore asks for $((asked / 1024)) MB and 256 MB spare"
+[ "$grown" -gt "$db_kb" ] || fail "the restore took less room than the database: the measurement is wrong"
+[ "$grown" -le $((asked + 262144)) ] || fail "the restore took more room than restore asks for"
+echo "  ok   the restore fits in what restore asks for"
+docker rm -f "$third" >/dev/null
+x "$main" e2e-data sql "DELETE FROM workflow_entity WHERE id = 'e2e-bulk'" >/dev/null || fail "could not remove the executions"
 
 # --- 13. no schedule, no keep -------------------------------------------------------------------------
 phase "13. without schedule and keep: no timer, no pruning; put back, the timer is there again"

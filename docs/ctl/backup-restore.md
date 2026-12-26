@@ -15,7 +15,7 @@ it is root:root 600.
 | `etc-n8n.tar.gz` | `/etc/n8n`: **the encryption key and the database password** |
 | `var-lib-n8n.tar.gz` | `/var/lib/n8n`: n8n's own files, community nodes, binary data |
 | `qdrant.snapshot` | Only with the `qdrant` block or `backup.qdrant` (section 1a) in the config. Every qdrant collection and alias: a full snapshot through the qdrant API, checked against qdrant's sha256 |
-| `manifest.json` | Versions, size and sha256 of each file, `complete` or `incomplete` |
+| `manifest.json` | Versions, size and sha256 of each file, the size of the database (`databaseBytes`), `complete` or `incomplete` |
 
 The two archives hold the folders' contents, also when a folder is a symbolic link to another disk.
 
@@ -40,6 +40,16 @@ How a backup runs:
 - If a file in `/var/lib/n8n` changed while it was archived (n8n writes its event log all the
   time), the backup is still complete, and the output and the manifest have a `WARN` line.
 - Each run is logged in `/var/log/n8nctl/<time>-backup.log`.
+
+The manifest's field `databaseBytes` holds the size of the database on the server just before the
+dump (`pg_database_size`). A dump is compressed, so it is much smaller than the database it becomes
+again; `restore` and `rollback` use this number to know how much room they need (section 3).
+Backups made by n8c 0.11.0 and earlier do not have it.
+
+- After a backup, and in `backup --dry-run`, a line
+  `WARN a restore of <name> would not fit on this host now: not enough free disk on <mount> for a restore: needs about N MB (for ...), M MB free`
+  says that a restore of this backup would be refused today. The backup is complete and the exit
+  code stays 0: free the space before you need the restore, not when you do.
 
 The manifest's field `n8nctlVersion` holds the version of the tool that made the backup: n8c's
 version since n8c 0.8.0, n8nctl's before. The name stays so that every backup reads the same way.
@@ -171,6 +181,24 @@ no backup or an old one is no failure: the line says when the newest was taken, 
 `backup.schedule is not set`. An incomplete or unreadable newest backup still fails.
 
 ## 3. Retention and disk space
+
+**What a restore needs.** A restore replaces nothing in place: it loads the backup beside what is
+there and renames the old data aside (section 4). So it needs room for a second copy, on the file
+system of each path, plus 256 MB:
+
+| Path | Room |
+| --- | --- |
+| `/var/lib/postgresql` | The database as large as it was when backed up (`databaseBytes`), plus the write-ahead log (WAL) that Postgres writes while it loads it: as much again, up to the server's `max_wal_size` (1 GB by default). The size of the live database does not count: it is renamed, not copied |
+| `/var/lib/n8n` | Three times the two n8n archives (not with `--db-only`) |
+| qdrant's home | Twice the snapshot (not with `--db-only`; with `backup.qdrant` also once in `snapshotsPath`) |
+
+Example: a 3.5 GB database with the default `max_wal_size` needs about 4.8 GB in
+`/var/lib/postgresql`, whatever the size of `db.dump`.
+
+A backup without `databaseBytes` (n8c 0.11.0 and earlier) gets an estimate instead: four times the
+size of `db.dump`, or the size of the live database when that is more. For a database whose rows
+compress badly, such as a large `execution_data`, that is far more than the restore takes. When a
+restore is refused on the estimate, the message says so (section 8).
 
 Pruning is optional. **Without `backup.keep` n8c deletes no backup**, not even an incomplete one, and
 the disk fills up in time: look at it now and then, and remove what you do not need by hand
@@ -375,6 +403,9 @@ incomplete backup, which the next good backup deletes when `backup.keep` is set.
 | `WARN could not check whether restore would refuse this qdrant: ...` | The check itself failed; `sudo n8c ctl restore <name> --dry-run` says whether a restore works |
 | `ERROR backup failed at "qdrant (<unit>): qdrant.snapshot": qdrant wrote <file>, but it is not in <folder>; ...` | `snapshotsPath` is wrong. The snapshot was deleted again through qdrant's API |
 | `ERROR preflight: postgres does not accept connections` | Postgres is down |
+| `WARN a restore of <name> would not fit on this host now: ...` | The backup is fine. Free the space it names, so that a restore is possible when you need one (section 3) |
+| `ERROR preflight: not enough free disk on <mount> for the restore: needs about N MB (for ...), M MB free` | Free space on that file system: old `*.pre-restore-*` copies and `*_pre_restore_*` databases of earlier restores are the first place to look (section 4) |
+| The same line, ending `; the room for the database is an estimate from the size of db.dump, because <name> does not record the size of its database: a new backup does` | The backup is from n8c 0.11.0 or earlier, and the estimate may be far too high. Free the space it asks for. If this is the current data and n8n still runs, take a new backup instead: it records the real size |
 | `ERROR preflight: not enough free disk on <mount> for a backup: needs about N MB ...` | Free space, or set or lower `backup.keep` |
 | `ERROR preflight: <dir> (backup.directory) does not exist; run ...` | Run `sudo n8c ctl install` first |
 | `ERROR backup failed at "<step>": ...`, then `ERROR backup incomplete: <folder>` once a step had finished | That backup is incomplete; the next good backup deletes it when `backup.keep` is set, else remove it by hand |

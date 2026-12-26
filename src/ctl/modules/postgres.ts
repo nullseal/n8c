@@ -587,6 +587,27 @@ export async function databaseSizeBytes(runner: Runner, database: string): Promi
   return size;
 }
 
+/** Where the clusters of Ubuntu's Postgres keep their data, the WAL included. */
+export const POSTGRES_DATA = "/var/lib/postgresql";
+
+/** max_wal_size of a server that does not say: Postgres's default. */
+const DEFAULT_MAX_WAL_KB = 1024 * 1024;
+
+/**
+ * How much WAL the server keeps while a database is loaded: its max_wal_size, in kB. It is a
+ * soft limit, and what the disk check adds as spare covers a little more.
+ */
+export async function maxWalKb(runner: Runner): Promise<number> {
+  let bytes = NaN;
+  try {
+    const answer = await adminQuery(runner, "postgres", "SELECT pg_size_bytes(current_setting('max_wal_size'))");
+    if (answer !== "") bytes = Number(answer);
+  } catch {
+    // The default then: the disk check must not fail on this question.
+  }
+  return Number.isFinite(bytes) && bytes > 0 ? Math.ceil(bytes / 1024) : DEFAULT_MAX_WAL_KB;
+}
+
 /** The server's version, for example 16.4. */
 export async function postgresServerVersion(runner: Runner): Promise<string> {
   return (await adminQuery(runner, "postgres", "SHOW server_version")).split(" ")[0];

@@ -8,6 +8,8 @@
 #   e2e-data check      the seeded data is all there; exit 1 otherwise
 #   e2e-data keysum     sha256 of the n8n encryption key
 #   e2e-data dbs        the database names, one per line
+#   e2e-data bulk N     N executions of about 100 kB of random text each in n8n's execution_data
+#   e2e-data pg-peak F  until killed: the highest size of /var/lib/postgresql seen, in kB, in the file F
 #   e2e-data sql Q      runs the query Q as the n8n role in the n8n database; prints the rows
 set -uo pipefail
 
@@ -60,6 +62,28 @@ case "${1:-}" in
     q GET /collections/e2e/points/1 | grep -q '"k":"one"' && ok "qdrant payload of point 1" ||
       bad "qdrant point 1 has lost its payload"
     [ "$problems" -eq 0 ]
+    ;;
+  bulk)
+    pg "INSERT INTO workflow_entity (id, name, active, nodes, connections, \"versionId\")
+        VALUES ('e2e-bulk', 'e2e bulk', false, '[]', '{}', '00000000-0000-4000-8000-000000000000')" || exit 1
+    pg "WITH e AS (
+          INSERT INTO execution_entity (finished, mode, status, \"workflowId\")
+          SELECT true, 'manual', 'success', 'e2e-bulk' FROM generate_series(1, ${2:?}) RETURNING id
+        )
+        INSERT INTO execution_data (\"executionId\", \"workflowData\", data)
+        SELECT id, '{}', (SELECT string_agg(md5(random()::text || id::text || g::text), '')
+                          FROM generate_series(1, 3200) g) FROM e" || exit 1
+    ;;
+  pg-peak)
+    peak=0
+    while :; do
+      kb="$(du -sk /var/lib/postgresql 2>/dev/null | cut -f1)"
+      if [ "${kb:-0}" -gt "$peak" ]; then
+        peak=$kb
+        echo "$peak" >"${2:?}"
+      fi
+      sleep 0.1
+    done
     ;;
   keysum)
     sha256sum /etc/n8n/encryption-key | cut -d' ' -f1
