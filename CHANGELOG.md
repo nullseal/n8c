@@ -2,8 +2,38 @@
 
 ## 0.12.0
 
-`n8c ctl` only: a server can be copied to another machine in two commands, and every run says what it
-is doing while it does it.
+`n8c ctl` only: its names on a server are now n8c, a server can be copied to another machine in two
+commands, and every run says what it is doing while it does it.
+
+### Upgrading from 0.11.1 or earlier: the names on the server change
+
+Up to now, what `n8c ctl` put on a server had the name n8nctl, the program it came from. With the new
+binary, every command goes on working on the old names, the backup timer too, and `status` has a line
+`WARN old names`. **The next `sudo n8c ctl install` renames them**, as its first steps:
+
+| Before | Now |
+| --- | --- |
+| `/etc/n8nctl/` (`config.yaml`, `secrets.yaml`) | `/etc/n8c/` |
+| `/var/lib/n8nctl/` | `/var/lib/n8c/` |
+| `/var/log/n8nctl/` | `/var/log/n8c/` |
+| `n8nctl-backup.timer`, `n8nctl-backup.service` and your drop-ins | `n8c-backup.timer`, `n8c-backup.service` |
+| `/run/n8nctl.lock` | `/run/n8c.lock` |
+
+- n8n, Postgres and qdrant are not restarted; nginx is reloaded once. The timer keeps its schedule
+  and its last run. `sudo n8c ctl install --dry-run` shows the steps first.
+- A run that is cut off leaves a host on which every command works; run `install` again.
+- **Change your own scripts, monitoring and links that name an old path or unit**, for example
+  `--config /etc/n8nctl/config.yaml` or `journalctl -u n8nctl-backup`: the old paths are gone after
+  the rename.
+- `install` refuses while the config or `n8nEnv` names a file in a folder that is renamed (such as
+  a certificate in `/etc/n8nctl`), and while a restore, rollback or adopt is unfinished.
+- A folder that has something in it under both names stops every command: n8c never merges them.
+- Backups stay as they are. New ones name the tool's version `n8cVersion` in the manifest, and
+  `n8nctlVersion` too, so that 0.11.x still reads them.
+- A new server gets the new names from the start.
+
+Details, and the way back to 0.11.x:
+[docs/ctl/install.md](docs/ctl/install.md), section 10.
 
 ### New: `n8c ctl snapshot` and `n8c ctl install --from`
 

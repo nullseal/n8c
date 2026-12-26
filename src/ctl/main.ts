@@ -19,9 +19,10 @@ import type { ActionWatch } from "./core/action.ts";
 import { adoptionLines } from "./core/adoption.ts";
 import { type Config, ConfigError, DEFAULT_CONFIG_PATH, loadConfig } from "./core/config.ts";
 import type { InstallContext } from "./core/context.ts";
-import { acquireLock, type Lock, LOCK_PATH, LockError } from "./core/lock.ts";
+import { acquireHostLock, type Lock, LOCK_PATH, LockError } from "./core/lock.ts";
 import { RunGuard } from "./core/interrupt.ts";
 import { ConsoleLogger, FileLogger, logFileName, type Logger, safeEcho } from "./core/log.ts";
+import { CONFIG_DIR, FOLDERS, inPlace, logPlace, namesHere, place, STATE_DIR } from "./core/places.ts";
 import { LoggingRunner } from "./core/logging-runner.ts";
 import { RealRunner } from "./core/real-runner.ts";
 import type { Runner } from "./core/runner.ts";
@@ -33,8 +34,6 @@ import { PermissionDeniedError } from "./core/errors.ts";
 
 /** The version of n8c, which `ctl` is part of. */
 export const VERSION = packageVersion();
-
-export const LOG_DIR = "/var/log/n8nctl";
 
 const USAGE = `n8c ctl ${VERSION} - install and operate a self-hosted n8n server
 
@@ -146,7 +145,7 @@ interface Args {
 }
 
 /**
- * Reads the command line the way n8nctl did: its argument loop follows `parseArgs` of
+ * Reads the command line; its argument loop follows `parseArgs` of
  * @std/cli 1.0.32 with ctl's booleans, `config`, `output` and `from` as strings, and `-h`, `-y` as
  * aliases, so every message stays the same. In short: `--opt=value` and `--opt value`; a string
  * option with no value, or one followed by an option, is ""; a long boolean takes `=value`
@@ -298,7 +297,7 @@ export interface Deps {
   /** Take the host-wide lock. */
   lock: () => Promise<Lock>;
   /** Open the log of a mutating run. */
-  openLog: (command: string, now: Date, out: (line: string) => void) => RunLog;
+  openLog: (command: string, now: Date, out: (line: string) => void, dir: string) => RunLog;
   /** Replaces the install steps; for tests of the command flow only. */
   installSteps?: (ctx: InstallContext) => Step[];
   /** Replaces what backup, restore, upgrade or rollback does; for tests of the command flow. */
@@ -345,8 +344,8 @@ export function readLineFrom(stdin: NodeJS.ReadableStream): Promise<string | nul
 const defaults: Omit<Deps, "runner" | "out" | "now"> = {
   isTerminal: () => process.stdin.isTTY === true,
   readLine: () => readLineFrom(process.stdin),
-  lock: () => acquireLock(),
-  openLog: (command, now, out) => new FileLogger(`${LOG_DIR}/${logFileName(command, now)}`, out),
+  lock: () => acquireHostLock(),
+  openLog: (command, now, out, dir) => new FileLogger(`${dir}/${logFileName(command, now)}`, out),
   guard: (say) => new RunGuard(say),
 };
 
@@ -439,6 +438,9 @@ async function run(
   // n8c (see GUARDED).
   const runner = deps.runner ??
     new RealRunner({ detached: GUARDED.includes(String(command)) || args.from !== undefined });
+  // Before anything else: a thing under its old and its new name at once is for the operator to settle.
+  const uses = command === "install" ? FOLDERS : [CONFIG_DIR, STATE_DIR] as const;
+  for (const dir of uses) await place(runner, dir);
   if (command === "discover") {
     // Read-only, and run on a host with no config yet: no config, lock or run log.
     return await runDiscover(runner, { output: args.output, version: VERSION, now: now() }, out);
@@ -450,7 +452,9 @@ async function run(
       { dryRun: args["dry-run"], output: absolute(args.output ?? DEFAULT_OUTPUT), version: VERSION },
     );
   }
-  const configFile = args.config ?? DEFAULT_CONFIG_PATH;
+  const configFile = await inPlace(runner, args.config ?? DEFAULT_CONFIG_PATH);
+  const here = await namesHere(runner);
+  const say = (line: string) => out(here(line));
   let cfg: Config;
   // install --from: the config may come from the snapshot file.
   let source: SnapshotSource | null = null;
@@ -461,13 +465,13 @@ async function run(
     } else cfg = await loadConfig(runner, configFile);
   } catch (e) {
     if (e instanceof ConfigError) {
-      for (const problem of e.problems) out(`config: ${problem}`);
+      for (const problem of e.problems) say(`config: ${problem}`);
       return 2;
     }
     throw e;
   }
   if (command === "status") {
-    return await runStatus(runner, cfg, { json: args.json, now: now() }, out);
+    return await runStatus(runner, cfg, { json: args.json, now: now() }, say);
   }
   const configPath = absolute(configFile);
   const full: Deps = { ...defaults, ...deps, runner, out, now };
@@ -584,11 +588,13 @@ async function mutating(
   runCommand: (ctx: InstallContext, dryRun: boolean, watch?: ActionWatch) => Promise<number>,
 ): Promise<number> {
   const { runner, out, now } = deps;
+  // Messages name the places of this host; install renames them, and its own say which is which.
+  const here = command === "install" ? (line: string) => line : await namesHere(runner);
   const context = (r: Runner, log: Logger): InstallContext => ({
     runner: r,
     cfg,
     state: openState(r),
-    log,
+    log: { info: (line) => log.info(here(line)), error: (line) => log.error(here(line)) },
     now,
     configPath: opts.configPath,
   });
@@ -661,11 +667,12 @@ async function locked(
       }
     }
     let log: RunLog;
+    const { dir: logDir, both } = await logPlace(runner);
     try {
-      log = deps.openLog(command, now(), out);
+      log = deps.openLog(command, now(), out, logDir);
     } catch (e) {
       if (e instanceof PermissionDeniedError) {
-        out(`${command} must run as root (use sudo): cannot write the log in ${LOG_DIR}`);
+        out(`${command} must run as root (use sudo): cannot write the log in ${logDir}`);
         return 1;
       }
       throw e;
@@ -673,6 +680,7 @@ async function locked(
     opened(log);
     try {
       if (log.path) out(`log: ${log.path}`);
+      if (both) log.info(`WARN ${both}`);
       if (log.path && guard) {
         out(`if the connection drops, the run goes on; follow it with: sudo tail -f ${log.path}`);
       }

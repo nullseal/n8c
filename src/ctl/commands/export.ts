@@ -431,7 +431,7 @@ function exportActions(
     formatVersion: 1,
     status: "incomplete",
     createdAt: started.toISOString(),
-    n8nctlVersion: opts.version,
+    n8cVersion: opts.version,
     n8nVersion: plan.n8nVersion,
     // The Node.js in root's PATH need not be the one that runs n8n, and that one may be a program of
     // another user, which root must not run to ask.

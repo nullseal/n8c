@@ -1,8 +1,9 @@
 import type { Runner } from "./runner.ts";
 import { NotFoundError } from "./errors.ts";
+import { inPlace, STATE_DIR } from "./places.ts";
 
 /** Where n8c records what it installed (root 600). */
-export const STATE_PATH = "/var/lib/n8nctl/state.json";
+export const STATE_PATH = `${STATE_DIR}/state.json`;
 
 export type Component = "swap" | "postgres" | "node" | "n8n" | "qdrant" | "nginx" | "backupTimer";
 
@@ -220,16 +221,20 @@ function isUpgradeRecord(v: unknown): v is UpgradeRecord {
 
 class FileState implements StateStore {
   private runner: Runner;
-  private path: string;
+  private given: string;
   constructor(runner: Runner, path: string) {
     this.runner = runner;
-    this.path = path;
+    this.given = path;
   }
 
+  /** Looked up each time: `install` renames the folder in the middle of its run. */
+  private path = () => inPlace(this.runner, this.given);
+
   private async load(): Promise<StateFile> {
+    const path = await this.path();
     let text: string;
     try {
-      text = await this.runner.readFile(this.path);
+      text = await this.runner.readFile(path);
     } catch (e) {
       if (e instanceof NotFoundError) return { components: {} };
       throw e;
@@ -238,40 +243,41 @@ class FileState implements StateStore {
     try {
       data = JSON.parse(text);
     } catch {
-      throw new Error(`state file ${this.path} is not valid JSON`);
+      throw new Error(`state file ${path} is not valid JSON`);
     }
     const components = (data as { components?: unknown })?.components;
     if (typeof components !== "object" || components === null || Array.isArray(components)) {
-      throw new Error(`state file ${this.path} has no components object`);
+      throw new Error(`state file ${path} has no components object`);
     }
     const folders = (data as { folders?: unknown }).folders;
     if (
       folders !== undefined &&
       (typeof folders !== "object" || folders === null || Array.isArray(folders))
     ) {
-      throw new Error(`state file ${this.path} has no folders object`);
+      throw new Error(`state file ${path} has no folders object`);
     }
     const last = (data as { lastUpgrade?: unknown }).lastUpgrade;
     if (last !== undefined && !isUpgradeRecord(last)) {
-      throw new Error(`state file ${this.path} has an unreadable lastUpgrade`);
+      throw new Error(`state file ${path} has an unreadable lastUpgrade`);
     }
     const adoption = (data as { adoption?: unknown }).adoption;
     if (adoption !== undefined && !isAdoption(adoption)) {
-      throw new Error(`state file ${this.path} has an unreadable adoption`);
+      throw new Error(`state file ${path} has an unreadable adoption`);
     }
     const qdrant = (data as { qdrantAdoption?: unknown }).qdrantAdoption;
     if (qdrant !== undefined && !isQdrantAdoption(qdrant)) {
-      throw new Error(`state file ${this.path} has an unreadable qdrantAdoption`);
+      throw new Error(`state file ${path} has an unreadable qdrantAdoption`);
     }
     return data as StateFile;
   }
 
   private async save(data: StateFile): Promise<void> {
-    await this.runner.mkdir(this.path.slice(0, this.path.lastIndexOf("/")) || "/", {
+    const path = await this.path();
+    await this.runner.mkdir(path.slice(0, path.lastIndexOf("/")) || "/", {
       mode: 0o700,
       owner: "root:root",
     });
-    await this.runner.writeFile(this.path, `${JSON.stringify(data, null, 2)}\n`, {
+    await this.runner.writeFile(path, `${JSON.stringify(data, null, 2)}\n`, {
       mode: 0o600,
       owner: "root:root",
     });

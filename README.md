@@ -1240,7 +1240,7 @@ type stripping:
 npm under systemd, Postgres, optionally qdrant and nginx, and backups, on a schedule when the config
 has one. Its commands are `install`, `status`, `backup`, `restore`, `upgrade`, `rollback`, `discover`,
 `adopt` and `export`. It runs as root
-on that host. It is n8nctl 0.5.1, moved into n8c. `ctl` has its own options and exit codes (0, 1, 2),
+on that host. `ctl` has its own options and exit codes (0, 1, 2),
 and `n8c mcp` does not expose it.
 
 It supports n8n 2.49.0 and later: `install` refuses an older `n8n.version`, `upgrade` an older target,
@@ -1268,7 +1268,7 @@ binary: on Node.js they refuse, except with `--dry-run`.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/nullseal/n8c/main/install.sh | sudo bash   # on the server
-sudo n8c ctl install --dry-run                                          # after writing /etc/n8nctl/config.yaml
+sudo n8c ctl install --dry-run                                          # after writing /etc/n8c/config.yaml
 sudo n8c ctl install
 ```
 
@@ -1276,7 +1276,8 @@ You can also build it from a checkout with `npm run build:server` (needs Deno 2)
 [docs/ctl/install.md](docs/ctl/install.md#2-put-the-binary-on-the-server).
 
 [docs/ctl/README.md](docs/ctl/README.md) is its guide, with install, backup and restore, upgrade and
-rollback, discover, taking over a host that was installed by hand, and switching a host from n8nctl.
+rollback, discover, taking over a host that was installed by hand, and hosts that n8c 0.11.0 or earlier
+installed, whose files still have the name n8nctl: the next `install` renames them.
 
 ## Architecture
 

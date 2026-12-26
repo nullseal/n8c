@@ -156,7 +156,7 @@ export function configTemplate(draft: Draft, meta: { version: string; now: Date 
       "This config is for `n8c ctl adopt` on this host, when n8n is from npm, a systemd unit " +
         "runs it, and its database is in a Postgres from Ubuntu packages on the same host. For " +
         "every other stack it is for `n8c ctl install` on a clean host. Copy it to " +
-        "/etc/n8nctl/config.yaml on the host where you run the command." +
+        "/etc/n8c/config.yaml on the host where you run the command." +
         (draft.backup.qdrant
           ? " On a clean host, first swap the two qdrant blocks, as the comment above the commented " +
             "qdrant block says."
@@ -178,7 +178,7 @@ export function configTemplate(draft: Draft, meta: { version: string; now: Date 
     }),
     ...(draft.n8n.smtp
       ? [
-        "  smtp: # the password goes into /etc/n8nctl/secrets.yaml (smtpPassword)",
+        "  smtp: # the password goes into /etc/n8c/secrets.yaml (smtpPassword)",
         ...entries("    ", draft.n8n.smtp),
       ]
       : comment(draft.n8n.smtpNote, "  ")),

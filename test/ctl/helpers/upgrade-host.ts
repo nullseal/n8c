@@ -21,7 +21,7 @@ export const SUM = "a".repeat(64);
 export const PKG = "/usr/lib/node_modules/n8n/package.json";
 export const BIN = "/usr/bin/n8n";
 export const READY = "http://127.0.0.1:5678/healthz/readiness";
-export const NPM_CACHE = "/var/tmp/n8nctl-npm.Ab12Cd";
+export const NPM_CACHE = "/var/tmp/n8c-npm.Ab12Cd";
 export const SNAP = "full-snapshot-2026-12-13-03-00-00.snapshot";
 /** The example config without its nginx block, comments and all, as a host of setup A has it. */
 export const YAML = EXAMPLE_YAML.replace(/^nginx:\n(?:(?: .*)?\n)*/m, "");
@@ -47,7 +47,7 @@ export function manifestOf(n8nVersion: string, over: Record<string, unknown> = {
     formatVersion: 1,
     status: "complete",
     createdAt: "2026-12-12T02:30:00Z",
-    n8nctlVersion: "0.4.0",
+    n8cVersion: "0.4.0",
     n8nVersion,
     nodeVersion: "24.1.0",
     postgresVersion: "16.4",
@@ -126,7 +126,7 @@ export class UpgradeHost extends FakeRunner {
       .on("/usr/local/bin/qdrant --version", { stdout: "qdrant 1.18.1\n" })
       .on("systemctl is-active n8n", { stdout: "active\n" })
       .on("npm prefix -g", { stdout: "/usr\n" })
-      .on(/^mktemp -d \/var\/tmp\/n8nctl-npm\.XXXXXX$/, { stdout: `${NPM_CACHE}\n` })
+      .on(/^mktemp -d \/var\/tmp\/n8c-npm\.XXXXXX$/, { stdout: `${NPM_CACHE}\n` })
       .on(/^sha256sum /, { stdout: `${SUM}  f\n` });
     const qdrant = "http://127.0.0.1:6333";
     this.responses.set(`GET ${qdrant}/readyz`, { status: 200, body: "" });

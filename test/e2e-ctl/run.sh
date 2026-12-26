@@ -89,7 +89,7 @@ echo "$output" | grep -qF 'n8c ctl takes no n8c option before it' ||
 # (exit 1, one line per problem, no stack trace) and the dry run must leave no trace.
 set +e
 output="$(run sh -c \
-  'n8c ctl install --dry-run; code=$?; ls -d /var/log/n8nctl /var/lib/n8nctl /run/n8nctl.lock 2>/dev/null; exit $code' 2>&1)"
+  'n8c ctl install --dry-run; code=$?; ls -d /var/log/n8c /var/lib/n8c /run/n8c.lock 2>/dev/null; exit $code' 2>&1)"
 code=$?
 set -e
 [ "$code" -eq 1 ] || fail "install --dry-run on a bare host should fail preflight with exit 1, got $code: $output"
@@ -97,7 +97,7 @@ echo "$output" | grep -q '^ERROR preflight: nginx.certificate not found: ' ||
   fail "install --dry-run should name the missing certificate: $output"
 echo "$output" | grep -q '^ERROR preflight: n8n.smtp is set but ' ||
   fail "install --dry-run should name the missing SMTP secret: $output"
-if echo "$output" | grep -Eq '^\s+at |^error: |^(/var/log/n8nctl|/var/lib/n8nctl|/run/n8nctl\.lock)$'; then
+if echo "$output" | grep -Eq '^\s+at |^error: |^(/var/log/n8c|/var/lib/n8c|/run/n8c\.lock)$'; then
   fail "install --dry-run printed a stack trace, an unexpected error or left files behind: $output"
 fi
 

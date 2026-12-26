@@ -80,23 +80,23 @@ const changes = (r: FakeRunner) =>
 
 test("backup unit templates render exactly", () => {
   assertEquals(
-    backupService({ configPath: "/etc/n8nctl/config.yaml" }),
-    `# Managed by n8nctl.
+    backupService({ configPath: "/etc/n8c/config.yaml" }),
+    `# Managed by n8c ctl.
 [Unit]
-Description=n8nctl backup of n8n, Postgres and qdrant
+Description=n8c ctl backup of n8n, Postgres and qdrant
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/n8c ctl backup --config /etc/n8nctl/config.yaml
+ExecStart=/usr/local/bin/n8c ctl backup --config /etc/n8c/config.yaml
 Nice=10
 IOSchedulingClass=idle
 `,
   );
   assertEquals(
     backupTimer({ schedule: "*-*-* 02:30:00" }),
-    `# Managed by n8nctl.
+    `# Managed by n8c ctl.
 [Unit]
-Description=Scheduled n8nctl backup
+Description=Scheduled n8c ctl backup
 
 [Timer]
 OnCalendar=*-*-* 02:30:00
@@ -132,7 +132,7 @@ test("backup timer install writes units, folder, enables the timer, records stat
     log: new MemoryLogger(),
   });
   assertEquals(reports.map((x) => x.outcome), ["applied", "applied", "applied"]);
-  assertEquals(r.files.get(SERVICE_PATH), backupService({ configPath: "/etc/n8nctl/config.yaml" }));
+  assertEquals(r.files.get(SERVICE_PATH), backupService({ configPath: "/etc/n8c/config.yaml" }));
   assertEquals(r.files.get(TIMER_PATH), backupTimer({ schedule: "*-*-* 02:30:00" }));
   assertEquals(r.fileOptions.get(TIMER_PATH), { mode: 0o644, owner: "root:root" });
   assertEquals(r.dirs.get("/var/backups/n8n"), { mode: 0o700, owner: "root:root" });
@@ -227,7 +227,7 @@ test("units step: done only when both units match and the timer is recorded", as
   const r = host();
   const ctx = ctxFor(r);
   const s = step(backupTimerInstallSteps(ctx), "backup timer units");
-  r.files.set(SERVICE_PATH, backupService({ configPath: "/etc/n8nctl/config.yaml" }));
+  r.files.set(SERVICE_PATH, backupService({ configPath: "/etc/n8c/config.yaml" }));
   assertEquals(await s.check(), { state: "needed", reason: `${TIMER_PATH} is missing` });
   r.files.set(TIMER_PATH, backupTimer({ schedule: "*-*-* 02:30:00" }));
   assertEquals(await s.check(), {
@@ -306,7 +306,7 @@ test("timer step: needed when enabled but not active", async () => {
 test("timer step reports a failed enable", async () => {
   const r = host().on(`systemctl enable --now ${BACKUP_TIMER}`, {
     code: 1,
-    stderr: "Failed to enable unit: Unit file n8nctl-backup.timer does not exist.",
+    stderr: "Failed to enable unit: Unit file n8c-backup.timer does not exist.",
   });
   const s = step(backupTimerInstallSteps(ctxFor(r)), "backup timer enabled");
   await assertRejects(() => s.apply(), Error, "does not exist");
@@ -315,10 +315,10 @@ test("timer step reports a failed enable", async () => {
 test("the backup service names the --config path of the install run", async () => {
   const r = host();
   const ctx = ctxFor(r);
-  ctx.configPath = "/srv/n8nctl/prod.yaml";
+  ctx.configPath = "/srv/ctl/prod.yaml";
   await runSteps(backupTimerInstallSteps(ctx), { dryRun: false, log: new MemoryLogger() });
-  assertEquals(r.files.get(SERVICE_PATH), backupService({ configPath: "/srv/n8nctl/prod.yaml" }));
-  assert(r.files.get(SERVICE_PATH)!.includes("backup --config /srv/n8nctl/prod.yaml\n"));
+  assertEquals(r.files.get(SERVICE_PATH), backupService({ configPath: "/srv/ctl/prod.yaml" }));
+  assert(r.files.get(SERVICE_PATH)!.includes("backup --config /srv/ctl/prod.yaml\n"));
 });
 
 test("a config path a unit line cannot hold is refused before any unit is written", async () => {
@@ -347,7 +347,7 @@ test("a schedule systemd-analyze refuses without a message names its exit code",
 
 test("units step: a unit file it may not read is an error, not a missing unit", async () => {
   const r = host();
-  r.files.set(SERVICE_PATH, backupService({ configPath: "/etc/n8nctl/config.yaml" }));
+  r.files.set(SERVICE_PATH, backupService({ configPath: "/etc/n8c/config.yaml" }));
   r.denied.add(SERVICE_PATH);
   const s = step(backupTimerInstallSteps(ctxFor(r)), "backup timer units");
   await assertRejects(() => s.check(), PermissionDeniedError, "permission denied");

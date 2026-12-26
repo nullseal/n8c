@@ -31,7 +31,7 @@ preflight passed: room for the backup and for the snapshot file
 snapshot step 1 of 2: a new backup of this host into /var/backups/n8n; n8n keeps running
 ...
 backup complete: 20261226T143855Z_2.49.9, 233 MB
-snapshot step 2 of 2: writing /var/backups/n8c-snapshot/n8c-snapshot-20261226T143855Z_2.49.9.tar: the backup 20261226T143855Z_2.49.9 (233 MB), /etc/n8nctl/config.yaml and /etc/n8nctl/secrets.yaml
+snapshot step 2 of 2: writing /var/backups/n8c-snapshot/n8c-snapshot-20261226T143855Z_2.49.9.tar: the backup 20261226T143855Z_2.49.9 (233 MB), /etc/n8c/config.yaml and /etc/n8c/secrets.yaml
   this copies the backup once; a large one takes a few minutes
   written; flushing it to the disk
 snapshot complete: /var/backups/n8c-snapshot/n8c-snapshot-20261226T143855Z_2.49.9.tar, 233 MB
@@ -48,8 +48,8 @@ snapshot complete: /var/backups/n8c-snapshot/n8c-snapshot-20261226T143855Z_2.49.
 | In the file | What it is |
 | --- | --- |
 | `snapshot.json` | The name of the backup, the time, n8c's version |
-| `config.yaml` | The config this run used (`--config`, by default `/etc/n8nctl/config.yaml`) |
-| `secrets.yaml` | `/etc/n8nctl/secrets.yaml`, when the server has one |
+| `config.yaml` | The config this run used (`--config`, by default `/etc/n8c/config.yaml`) |
+| `secrets.yaml` | `/etc/n8c/secrets.yaml`, when the server has one |
 | `<backup name>/` | The backup folder, as `backup` writes it ([backup-restore.md](backup-restore.md), section 1) |
 
 It is a plain tar file: `sudo tar -tf <file>` lists it.
@@ -91,8 +91,8 @@ install --from complete: this host runs n8n with the data of the snapshot /root/
 ```
 
 1. **Config and secrets.** With no config on the machine, it writes the one from the file to
-   `/etc/n8nctl/config.yaml` (or the path of `--config`), and the secrets file to
-   `/etc/n8nctl/secrets.yaml`, both root 600. **A config or a secrets file that is there already is
+   `/etc/n8c/config.yaml` (or the path of `--config`), and the secrets file to
+   `/etc/n8c/secrets.yaml`, both root 600. **A config or a secrets file that is there already is
    kept and used.**
 2. **Install**, exactly as `n8c ctl install` ([install.md](install.md)).
 3. **Unpack** the backup into `backup.directory`.
@@ -108,14 +108,14 @@ The config travels as it is. When the new machine needs another one (another `ng
 other certificate paths, another address), write it first and the run uses yours:
 
 ```bash
-sudo mkdir -p /etc/n8nctl
+sudo mkdir -p /etc/n8c
 ```
 
 ```bash
-sudo sh -c 'tar -xOf /root/n8c-snapshot-20261226T143855Z_2.49.9.tar config.yaml > /etc/n8nctl/config.yaml'
+sudo sh -c 'tar -xOf /root/n8c-snapshot-20261226T143855Z_2.49.9.tar config.yaml > /etc/n8c/config.yaml'
 ```
 
-Edit `/etc/n8nctl/config.yaml`, then run step 3. `postgres.database` must stay the same, and
+Edit `/etc/n8c/config.yaml`, then run step 3. `postgres.database` must stay the same, and
 `n8n.version` must not be older than the snapshot's.
 
 With the `nginx` block, the certificate files that the config names must be on the new machine

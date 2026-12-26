@@ -21,7 +21,7 @@ test("record writes a root-only state file and has() sees it", async () => {
     components: { postgres: { installedAt: "2026-12-13T03:00:00.000Z" } },
   });
   assertEquals(r.fileOptions.get(STATE_PATH), { mode: 0o600, owner: "root:root" });
-  assertEquals((await r.stat("/var/lib/n8nctl"))?.mode, 0o700);
+  assertEquals((await r.stat("/var/lib/n8c"))?.mode, 0o700);
 });
 
 test("an adoption is recorded, and goes with n8n and postgres when it is undone", async () => {

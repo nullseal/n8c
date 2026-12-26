@@ -35,11 +35,11 @@ is added while the old n8n still runs, and only when apt says that it changes no
 2. Write the config from what runs there. `discover` fills in most of it:
 
 ```bash
-sudo install -d -m 700 /etc/n8nctl
+sudo install -d -m 700 /etc/n8c
 ```
 
 ```bash
-sudo n8c ctl discover --output /etc/n8nctl/config.yaml
+sudo n8c ctl discover --output /etc/n8c/config.yaml
 ```
 
 3. Complete it ([discover.md](discover.md), section 3):
@@ -55,7 +55,7 @@ sudo n8c ctl discover --output /etc/n8nctl/config.yaml
        `backup.qdrant`, as the comment in the file says. Read section 8 first.
    - **Delete the `qdrant` block** when it is not a comment and no qdrant runs here that `adopt` is to
      take over: with it, `install` would add one.
-   - Put the settings that the header lists as secrets into `/etc/n8nctl/secrets.yaml` under `n8nEnv`
+   - Put the settings that the header lists as secrets into `/etc/n8c/secrets.yaml` under `n8nEnv`
      (root:root 600; [install.md](install.md), section 3).
    - A setting that points into the old `.n8n` folder must point at the same place under
      `/var/lib/n8n/.n8n`, or go when it is n8n's default.
@@ -86,7 +86,7 @@ settings that change (now -> after):
   N8N_USER_FOLDER: "/home/node" -> "/var/lib/n8n"
 settings carried by the config and the secrets file: GENERIC_TIMEZONE, N8N_LICENSE_ACTIVATION_KEY
 settings that n8n has now and loses: MY_SERVICE_TOKEN, N8N_METRICS
-  to keep one, stop here and put it in n8n.env of the config, or in n8nEnv of /etc/n8nctl/secrets.yaml when its value is a secret
+  to keep one, stop here and put it in n8n.env of the config, or in n8nEnv of /etc/n8c/secrets.yaml when its value is a secret
 left as they are: /home/node/.n8n, the unit file of n8n-hand.service (disabled), /etc/default/n8n, every other database and program on this host
 would safety copy in /var/backups/n8n/adopt-20261213T030000Z: db.dump, the unit's files, /etc/default/n8n
 would mark the run as unfinished
@@ -210,7 +210,7 @@ settings files can hold the database password and the encryption key. A key that
 folder is not in the copy: it is in `/etc/n8n/encryption-key` and in the old place.
 
 The run goes on when the SSH session drops. Follow it with `sudo tail -f` on the log it names, in
-`/var/log/n8nctl`. Ctrl-C before the old n8n is stopped ends the run between two actions, and n8n was
+`/var/log/n8c`. Ctrl-C before the old n8n is stopped ends the run between two actions, and n8n was
 never down. From the stop on, Ctrl-C only prints a line: the run goes on until an n8n runs again. The same
 holds for `adopt --undo`.
 
@@ -296,7 +296,7 @@ n8n, and both commands can be run again.
 
 It leaves these on the host and prints how to remove each: `/etc/n8n`, `/var/lib/n8n`, `n8c ctl`'s n8n
 package, `postgresql-contrib` when adopt added it, the units of the backup timer if there are any, the
-first `pg_hba.conf` that n8c kept (`pg_hba.conf.n8nctl-orig`), the swap file when n8c made it, and the safety
+first `pg_hba.conf` that n8c kept (`pg_hba.conf.n8c-orig`), the swap file when n8c made it, and the safety
 copy. It prints the login rules that adopt added to `pg_hba.conf`, without a command: take those lines
 out by hand. It names only what is there. Remove `/etc/n8n` and `/var/lib/n8n` only when the old n8n does
 not use them.
@@ -445,8 +445,8 @@ both units are named `n8n.service`. The two commands find out how far the run ca
 | `/etc/n8n/… is missing, which the first run had written …` | Undo, then adopt again |
 | `n8n's unit has changed since the adopt that began at …` | Undo, then adopt again |
 | `/etc/systemd/system/n8n.service is neither n8c ctl's unit nor the old one in the safety copy …` | Somebody edited it since the take-over began. Both commands refuse, as a wrong guess could leave the host without n8n. When it is the old n8n's unit, run the two lines that it prints: the first keeps the original in the safety copy, as `n8n.service.original`, and with the second `--undo` goes back to the edited file |
-| `cannot check what n8c installed: … whether the adoption of … had finished is recorded there …` | Repair `/var/lib/n8nctl/state.json`, then run the command again |
-| `… its record /var/lib/n8nctl/pending/adopt cannot be read` | The next lines say how to restore it from the safety copy |
+| `cannot check what n8c installed: … whether the adoption of … had finished is recorded there …` | Repair `/var/lib/n8c/state.json`, then run the command again |
+| `… its record /var/lib/n8c/pending/adopt cannot be read` | The next lines say how to restore it from the safety copy |
 
 ### Refusals of `--undo`
 
@@ -498,7 +498,7 @@ They end with `ERROR adopt --undo stopped before changing anything`.
   n8n, and a later `--undo` puts it there for the old n8n. The old unit's own drop-in is still in the
   safety copy.
 - A `kill -9` in the very instant of a write can leave that write's temporary file beside the file, named
-  `<file>.tmp-<id>`, for example in `/var/lib/n8nctl/pending/`. Nothing reads it, and it can be removed.
+  `<file>.tmp-<id>`, for example in `/var/lib/n8c/pending/`. Nothing reads it, and it can be removed.
 - A run that was cut off after it copied n8n's files, and before `n8c ctl`'s n8n was enabled, copies
   them again when `adopt` goes on. The disk then needs room for a second copy. The first one is set aside
   under `/var/lib/n8n-before-adopt/<time>`, and the closing lines name it.
@@ -523,7 +523,7 @@ There are two ways to it, with the same command:
   qdrant's run fails, the old qdrant comes back and n8n stays taken over. A run that was cut off while n8n
   is down finishes n8n first, whatever qdrant's state is, and says when it left qdrant out.
 - **n8n is `n8c ctl`'s already**, from an earlier `adopt` or from `install`: add the `qdrant` block to
-  `/etc/n8nctl/config.yaml` and run `adopt` again. It takes over the qdrant and does not touch n8n.
+  `/etc/n8c/config.yaml` and run `adopt` again. It takes over the qdrant and does not touch n8n.
 
 The block names the version to install and the ports the qdrant has now:
 
@@ -575,7 +575,7 @@ dry run: nothing changed
   need a lost one, do not take this qdrant over.
 - **`WARN qdrant has no API key now …`**: `n8c ctl`'s qdrant always has a key, so every client must send one
   from then on. To change nothing for them at that moment, choose a key of letters and digits first, put
-  it into `/etc/n8nctl/secrets.yaml` as `qdrantApiKey`, and give it to the clients. A qdrant without a key does
+  it into `/etc/n8c/secrets.yaml` as `qdrantApiKey`, and give it to the clients. A qdrant without a key does
   not mind a client that sends one. `adopt` then uses that key. Without it, `adopt` makes a new one, in
   `/etc/qdrant/api-key`.
 
@@ -637,7 +637,7 @@ As in section 6: every problem at once, nothing changed. To leave the qdrant alo
 | `qdrant listens on <address>, and n8c ctl's listens on 127.0.0.1 only …` | Without `service.host`, qdrant listens on every address. Set it to `127.0.0.1` in qdrant's config, restart it, and see whether a client is missing |
 | `… a snapshot does not load into an older qdrant …`, `… only into the same or the next minor version …` | Change `qdrant.version` and `qdrant.sha256`, or upgrade the old qdrant step by step first |
 | `qdrant.sha256 in the config is not the digest of …` | Put in the digest that the message names |
-| `qdrant needs an API key, and adopt did not find the one that it takes …` | Put it into `/etc/n8nctl/secrets.yaml` as `qdrantApiKey` |
+| `qdrant needs an API key, and adopt did not find the one that it takes …` | Put it into `/etc/n8c/secrets.yaml` as `qdrantApiKey` |
 | `qdrant's API key has a space, a backslash or a quote …` | Give qdrant another key, of letters and digits |
 | `<path> is there already, where n8c ctl puts its own qdrant …` | `/usr/local/bin/qdrant`, `/etc/qdrant`, `/var/lib/qdrant` and `qdrant.service` must be free. When your qdrant uses one of them, move it and change its unit and config first |
 | `<path> has no folder collections in it …`, `<path>, where qdrant writes its snapshots, is not a folder …` | Check `storage_path` and `snapshots_path` in qdrant's config; a relative one starts at `WorkingDirectory=` |

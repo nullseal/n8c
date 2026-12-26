@@ -1,5 +1,6 @@
 import type { ActionWatch } from "../core/action.ts";
-import { type Config, ConfigError, loadConfig, parseConfig } from "../core/config.ts";
+import { type Config, ConfigError, DEFAULT_CONFIG_PATH, loadConfig, parseConfig } from "../core/config.ts";
+import { inPlace } from "../core/places.ts";
 import type { InstallContext } from "../core/context.ts";
 import { flush } from "../core/disk.ts";
 import { type Pace, timed } from "../core/progress.ts";
@@ -118,7 +119,9 @@ export async function runSnapshot(
   const file = `${opts.output}/${snapshotFileName(name)}`;
   const stage = `${opts.output}/.n8c-snapshot-${name}`;
   const partial = `${file}.partial`;
-  const secrets = await runner.exists(OPERATOR_SECRETS_PATH);
+  // Where this host has it: under the old name until install has renamed the folder.
+  const secretsPath = await inPlace(runner, OPERATOR_SECRETS_PATH);
+  const secrets = await runner.exists(secretsPath);
   const backupMb = Math.ceil(
     Object.values((await readManifest(runner, `${cfg.backup.directory}/${name}`)).files)
       .reduce((sum, f) => sum + f!.size, 0) / 1048576,
@@ -142,7 +145,7 @@ export async function runSnapshot(
     await runner.writeFile(`${stage}/${INFO}`, `${JSON.stringify(info, null, 2)}\n`, ROOT_ONLY);
     await runner.writeFile(`${stage}/${CONFIG}`, await runner.readFile(ctx.configPath), ROOT_ONLY);
     if (secrets) {
-      await runner.writeFile(`${stage}/${SECRETS}`, await runner.readFile(OPERATOR_SECRETS_PATH), ROOT_ONLY);
+      await runner.writeFile(`${stage}/${SECRETS}`, await runner.readFile(secretsPath), ROOT_ONLY);
       entries.push(SECRETS);
     }
     // Created empty and root-only first: tar must never write the secrets into a readable file.
@@ -172,7 +175,7 @@ export async function runSnapshot(
   log.info("To set up another host from it:");
   log.info("  1. copy the file to that host and put n8c there (the same version of n8c or a later one)");
   log.info(`  2. on that host: sudo n8c ctl install --from <the file>`);
-  log.info("     It uses the config in the file. To change it first (a domain, an address), put your own config at /etc/n8nctl/config.yaml there before step 2.");
+  log.info(`     It uses the config in the file. To change it first (a domain, an address), put your own config at ${DEFAULT_CONFIG_PATH} there before step 2.`);
   log.info("n8n on this host keeps running and nothing here changed. Two n8n with the same data both run the schedules and webhooks: stop the one you do not want (sudo systemctl stop n8n).");
   return code;
 }
@@ -362,7 +365,8 @@ export async function runInstallFrom(
     log.error("install stopped before changing anything");
     return 1;
   }
-  const writeSecrets = src.secretsText !== null && !(await runner.exists(OPERATOR_SECRETS_PATH));
+  const secretsPath = await inPlace(runner, OPERATOR_SECRETS_PATH);
+  const writeSecrets = src.secretsText !== null && !(await runner.exists(secretsPath));
   const backupMb = Math.ceil(Object.values(src.manifest.files).reduce((sum, f) => sum + f!.size, 0) / 1048576);
   const databaseMb = Math.ceil((src.manifest.databaseBytes ?? 0) / 1048576);
   const what = `the database${databaseMb > 0 ? ` (${databaseMb} MB)` : ""}, n8n's files` +
@@ -375,8 +379,8 @@ export async function runInstallFrom(
     const coming = new Map<string, string>();
     if (src.configText !== null) coming.set(ctx.configPath, src.configText);
     if (writeSecrets) {
-      coming.set(OPERATOR_SECRETS_PATH, src.secretsText!);
-      log.info(`would write ${OPERATOR_SECRETS_PATH} from the snapshot`);
+      coming.set(secretsPath, src.secretsText!);
+      log.info(`would write ${secretsPath} from the snapshot`);
     }
     step(2, `install n8n ${cfg.n8n.version} and what it needs on this host (dry run)`);
     const dry = { ...ctx, runner: withFiles(runner, coming) };
@@ -399,9 +403,9 @@ export async function runInstallFrom(
     log.info(`wrote ${ctx.configPath}`);
   }
   if (writeSecrets) {
-    await runner.mkdir(OPERATOR_SECRETS_PATH.replace(/\/[^/]*$/, ""));
-    await runner.createFile(OPERATOR_SECRETS_PATH, src.secretsText!, ROOT_ONLY);
-    log.info(`wrote ${OPERATOR_SECRETS_PATH}`);
+    await runner.mkdir(secretsPath.replace(/\/[^/]*$/, ""));
+    await runner.createFile(secretsPath, src.secretsText!, ROOT_ONLY);
+    log.info(`wrote ${secretsPath}`);
   }
   step(2, `install n8n ${cfg.n8n.version} and what it needs on this host; this is the long part on a new host`);
   const again = `fix what it names, then run the same command again: sudo n8c ctl install --from ${src.file}`;

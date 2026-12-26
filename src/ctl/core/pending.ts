@@ -1,5 +1,5 @@
 import type { Runner } from "./runner.ts";
-import { STATE_PATH } from "./state.ts";
+import { place, STATE_DIR } from "./places.ts";
 
 /**
  * Restarts and reloads that a run owes a service. A step that writes a file a
@@ -13,24 +13,28 @@ import { STATE_PATH } from "./state.ts";
  */
 export type Owed = "n8n-restart" | "qdrant-restart" | "nginx-reload" | "restore" | "adopt" | "adopt-qdrant";
 
-const STATE_DIR = STATE_PATH.slice(0, STATE_PATH.lastIndexOf("/"));
 /** One marker file per debt (folder root 700, files root 600), empty but for those three. */
 export const PENDING_DIR = `${STATE_DIR}/pending`;
 
-const marker = (what: Owed) => `${PENDING_DIR}/${what}`;
+/** The file of one debt, in the state folder where that is now (`places.ts`). */
+export async function marker(runner: Runner, what: Owed): Promise<string> {
+  return `${await place(runner, STATE_DIR)}/pending/${what}`;
+}
 
 /** Record the debt. Call it before writing the file that causes it. */
 export async function owe(runner: Runner, what: Owed, content = ""): Promise<void> {
-  await runner.mkdir(STATE_DIR, { mode: 0o700, owner: "root:root" });
-  await runner.mkdir(PENDING_DIR, { mode: 0o700, owner: "root:root" });
-  await runner.writeFile(marker(what), content, { mode: 0o600, owner: "root:root" });
+  const dir = await place(runner, STATE_DIR);
+  await runner.mkdir(dir, { mode: 0o700, owner: "root:root" });
+  await runner.mkdir(`${dir}/pending`, { mode: 0o700, owner: "root:root" });
+  await runner.writeFile(`${dir}/pending/${what}`, content, { mode: 0o600, owner: "root:root" });
 }
 
-export function isOwed(runner: Runner, what: Owed): Promise<boolean> {
-  return runner.exists(marker(what));
+export async function isOwed(runner: Runner, what: Owed): Promise<boolean> {
+  return await runner.exists(await marker(runner, what));
 }
 
 /** Clear the debt. Call it after the restart or reload succeeded. */
 export async function settle(runner: Runner, what: Owed): Promise<void> {
-  if (await runner.exists(marker(what))) await runner.remove(marker(what));
+  const path = await marker(runner, what);
+  if (await runner.exists(path)) await runner.remove(path);
 }

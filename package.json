@@ -49,6 +49,7 @@
     "e2e:ctl:backup": "bash test/e2e-ctl/backup/run.sh",
     "e2e:ctl:upgrade": "bash test/e2e-ctl/upgrade/run.sh",
     "e2e:ctl:switch": "bash test/e2e-ctl/switch/run.sh",
+    "e2e:ctl:rename": "bash test/e2e-ctl/rename/run.sh",
     "e2e:ctl:adopt": "bash test/e2e-ctl/adopt/run.sh",
     "e2e:ctl:adopt-qdrant": "bash test/e2e-ctl/adopt-qdrant/run.sh",
     "e2e:ctl:export": "bash test/e2e-ctl/export/run.sh",

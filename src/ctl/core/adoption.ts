@@ -1,6 +1,7 @@
 import { flush } from "./disk.ts";
 import { PermissionDeniedError } from "./errors.ts";
-import { isOwed, owe, PENDING_DIR, settle } from "./pending.ts";
+import { isOwed, marker, owe, PENDING_DIR, settle } from "./pending.ts";
+import { logPlace } from "./places.ts";
 import type { Runner } from "./runner.ts";
 import { type Adoption, isAdoption, isQdrantAdoption, type QdrantAdoption } from "./state.ts";
 
@@ -15,10 +16,16 @@ export const ADOPT_MARK = `${PENDING_DIR}/adopt`;
 /** The same for the adoption of a qdrant, which runs after n8n's and on its own on a host that is n8c's. */
 export const QDRANT_ADOPT_MARK = `${PENDING_DIR}/adopt-qdrant`;
 
+/** The folder of the marks, where it is now. */
+async function marksFolder(runner: Runner): Promise<string> {
+  const mark = await marker(runner, "adopt");
+  return mark.slice(0, mark.lastIndexOf("/"));
+}
+
 /** Writes the mark, on disk before it returns: what follows must not outlive it in a power cut. */
 export async function markAdoption(runner: Runner, a: Adoption): Promise<void> {
   await owe(runner, "adopt", `${JSON.stringify(a, null, 2)}\n`);
-  await flush(runner, [ADOPT_MARK, PENDING_DIR]);
+  await flush(runner, [await marker(runner, "adopt"), await marksFolder(runner)]);
 }
 
 /**
@@ -27,7 +34,7 @@ export async function markAdoption(runner: Runner, a: Adoption): Promise<void> {
  */
 export async function clearAdoptionMark(runner: Runner): Promise<void> {
   await settle(runner, "adopt");
-  await flush(runner, [PENDING_DIR]).catch(() => {});
+  await flush(runner, [await marksFolder(runner)]).catch(() => {});
 }
 
 /** Whether an adoption is recorded as unfinished; false when only root could tell. */
@@ -44,7 +51,7 @@ export async function hasUnfinishedAdoption(runner: Runner): Promise<boolean> {
 export async function unfinishedAdoption(runner: Runner): Promise<Adoption | "unreadable" | null> {
   if (!(await hasUnfinishedAdoption(runner))) return null;
   try {
-    const a: unknown = JSON.parse(await runner.readFile(ADOPT_MARK));
+    const a: unknown = JSON.parse(await runner.readFile(await marker(runner, "adopt")));
     return isAdoption(a) ? a : "unreadable";
   } catch (e) {
     if (e instanceof SyntaxError) return "unreadable";
@@ -54,12 +61,12 @@ export async function unfinishedAdoption(runner: Runner): Promise<Adoption | "un
 
 export async function markQdrantAdoption(runner: Runner, a: QdrantAdoption): Promise<void> {
   await owe(runner, "adopt-qdrant", `${JSON.stringify(a, null, 2)}\n`);
-  await flush(runner, [QDRANT_ADOPT_MARK, PENDING_DIR]);
+  await flush(runner, [await marker(runner, "adopt-qdrant"), await marksFolder(runner)]);
 }
 
 export async function clearQdrantAdoptionMark(runner: Runner): Promise<void> {
   await settle(runner, "adopt-qdrant");
-  await flush(runner, [PENDING_DIR]).catch(() => {});
+  await flush(runner, [await marksFolder(runner)]).catch(() => {});
 }
 
 /** As `unfinishedAdoption`, for a qdrant. */
@@ -68,7 +75,7 @@ export async function unfinishedQdrantAdoption(
 ): Promise<QdrantAdoption | "unreadable" | null> {
   try {
     if (!(await isOwed(runner, "adopt-qdrant"))) return null;
-    const a: unknown = JSON.parse(await runner.readFile(QDRANT_ADOPT_MARK));
+    const a: unknown = JSON.parse(await runner.readFile(await marker(runner, "adopt-qdrant")));
     return isQdrantAdoption(a) ? a : "unreadable";
   } catch (e) {
     if (e instanceof PermissionDeniedError) return null; // only root could tell
@@ -82,22 +89,27 @@ export const STILL_RUNNING = "a program that the run started may still run; wait
   "nothing: pgrep -af '[n]pm install|[c]p -a --|[p]g_dump|[a]pt-get|[c]hown -Rh'";
 
 /** What an operator does about a mark that nobody can read. */
-export function unreadableAdoptionLines(backupDirectory: string): string[] {
+export async function unreadableAdoptionLines(runner: Runner, backupDirectory: string): Promise<string[]> {
+  const mark = await marker(runner, "adopt");
   return [
-    `an adopt has not finished, and its record ${ADOPT_MARK} cannot be read`,
+    `an adopt has not finished, and its record ${mark} cannot be read`,
     `the newest ${backupDirectory}/adopt-<time> holds a copy of the record from the start of the run ` +
     "(adopt.json), the old unit's files and a dump of the database; look at the newest adopt log in " +
-    "/var/log/n8nctl too",
-    `to go on, copy that adopt.json over ${ADOPT_MARK} and run \`sudo n8c ctl adopt --undo\``,
+    `${(await logPlace(runner)).dir} too`,
+    `to go on, copy that adopt.json over ${mark} and run \`sudo n8c ctl adopt --undo\``,
   ];
 }
 
-export function unreadableQdrantAdoptionLines(backupDirectory: string): string[] {
+export async function unreadableQdrantAdoptionLines(
+  runner: Runner,
+  backupDirectory: string,
+): Promise<string[]> {
+  const mark = await marker(runner, "adopt-qdrant");
   return [
-    `an adopt of qdrant has not finished, and its record ${QDRANT_ADOPT_MARK} cannot be read`,
+    `an adopt of qdrant has not finished, and its record ${mark} cannot be read`,
     `the newest ${backupDirectory}/adopt-qdrant-<time> holds a copy of the record from the start of the ` +
     "run (adopt.json) and the old unit's files; the old qdrant's own data was not changed",
-    `to go on, copy that adopt.json over ${QDRANT_ADOPT_MARK} and run \`sudo n8c ctl adopt --undo\``,
+    `to go on, copy that adopt.json over ${mark} and run \`sudo n8c ctl adopt --undo\``,
   ];
 }
 
@@ -105,7 +117,7 @@ export function unreadableQdrantAdoptionLines(backupDirectory: string): string[]
 async function qdrantAdoptionLines(runner: Runner, backupDirectory: string): Promise<string[] | null> {
   const a = await unfinishedQdrantAdoption(runner);
   if (a === null) return null;
-  if (a === "unreadable") return unreadableQdrantAdoptionLines(backupDirectory);
+  if (a === "unreadable") return await unreadableQdrantAdoptionLines(runner, backupDirectory);
   return [
     a.undoing
       ? "an `adopt --undo` of qdrant has not finished; run `sudo n8c ctl adopt --undo` again to finish it, " +
@@ -121,7 +133,7 @@ async function qdrantAdoptionLines(runner: Runner, backupDirectory: string): Pro
 export async function adoptionLines(runner: Runner, backupDirectory: string): Promise<string[] | null> {
   const a = await unfinishedAdoption(runner);
   if (a === null) return await qdrantAdoptionLines(runner, backupDirectory);
-  if (a === "unreadable") return unreadableAdoptionLines(backupDirectory);
+  if (a === "unreadable") return await unreadableAdoptionLines(runner, backupDirectory);
   return [
     a.undoing
       ? "an `adopt --undo` has not finished; run `sudo n8c ctl adopt --undo` again to finish it, or " +

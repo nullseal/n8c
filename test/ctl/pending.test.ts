@@ -9,7 +9,7 @@ test("owe records a restart in a root-only marker file; settle clears it", async
   await owe(r, "qdrant-restart");
   assertEquals(await isOwed(r, "qdrant-restart"), true);
   assertEquals(await isOwed(r, "nginx-reload"), false);
-  assertEquals(r.dirs.get("/var/lib/n8nctl"), { mode: 0o700, owner: "root:root" });
+  assertEquals(r.dirs.get("/var/lib/n8c"), { mode: 0o700, owner: "root:root" });
   assertEquals(r.dirs.get(PENDING_DIR), { mode: 0o700, owner: "root:root" });
   assertEquals(r.fileOptions.get(`${PENDING_DIR}/qdrant-restart`), {
     mode: 0o600,

@@ -115,13 +115,13 @@ boot() {
   }
   docker cp -q "$work/n8c" "$c:/usr/local/bin/n8c"
   docker cp -q "$work/inspect.sh" "$c:/usr/local/sbin/e2e-inspect"
-  x "$c" mkdir -p /etc/n8nctl /root/captured
-  docker cp -q "$work/secrets.yaml" "$c:/etc/n8nctl/secrets.yaml"
-  x "$c" sh -c 'chown root:root /etc/n8nctl/secrets.yaml && chmod 600 /etc/n8nctl/secrets.yaml'
+  x "$c" mkdir -p /etc/n8c /root/captured
+  docker cp -q "$work/secrets.yaml" "$c:/etc/n8c/secrets.yaml"
+  x "$c" sh -c 'chown root:root /etc/n8c/secrets.yaml && chmod 600 /etc/n8c/secrets.yaml'
   use_config "$c" config.yaml
 }
 
-use_config() { docker cp -q "$work/$2" "$1:/etc/n8nctl/config.yaml"; }
+use_config() { docker cp -q "$work/$2" "$1:/etc/n8c/config.yaml"; }
 
 # ctl NAME LABEL ARGS...: run `n8c ctl ARGS`, keep its combined output in $out (and a copy in
 # the container for the secret search), its exit code in $code.
@@ -211,7 +211,7 @@ has "dry run" "dry run: 31 steps would run, 1 already done"
   diff <(echo "$before") <(snapshot "$main") >&2 || true
   fail "dry run changed the host"
 }
-for p in /var/log/n8nctl /run/n8nctl.lock /var/lib/n8nctl; do
+for p in /var/log/n8c /run/n8c.lock /var/lib/n8c; do
   x "$main" test ! -e "$p" || fail "the dry run left $p"
 done
 
@@ -256,9 +256,9 @@ has "install" "preflight passed"
 recorded="$(x "$main" /usr/local/sbin/e2e-inspect recorded)"
 [ "$recorded" = "backupTimer n8n nginx node postgres qdrant" ] || fail "state: '$recorded'"
 wd=""
-# The backup timer's service keeps n8nctl's unit name and runs the n8c server binary.
-x "$main" grep -qxF 'ExecStart=/usr/local/bin/n8c ctl backup --config /etc/n8nctl/config.yaml' \
-  /etc/systemd/system/n8nctl-backup.service || fail "n8nctl-backup.service does not run n8c ctl backup"
+# The backup timer's service runs the n8c server binary.
+x "$main" grep -qxF 'ExecStart=/usr/local/bin/n8c ctl backup --config /etc/n8c/config.yaml' \
+  /etc/systemd/system/n8c-backup.service || fail "n8c-backup.service does not run n8c ctl backup"
 
 phase "c. status on the freshly installed host"
 ctl "$main" status status
@@ -285,7 +285,7 @@ has "second install" "install: 0 steps applied, 32 already done"
 [ -z "$(applied)" ] || fail "second install applied: $(applied)"
 [ "$(x "$main" /usr/local/sbin/e2e-inspect stamps)" = "$stamps" ] ||
   fail "second install restarted a service: $stamps"
-x "$main" sh -c '! grep -hE "systemctl (restart|reload|enable)" "$(ls -t /var/log/n8nctl/*-install.log | head -1)"' ||
+x "$main" sh -c '! grep -hE "systemctl (restart|reload|enable)" "$(ls -t /var/log/n8c/*-install.log | head -1)"' ||
   fail "second install ran a restart, reload or enable"
 
 # --- k. discover on the installed host ----------------------------------------------------------
@@ -322,16 +322,16 @@ has "discover as a user" "discover must run as root (use sudo)"
 x "$main" /usr/local/sbin/e2e-inspect secrets || fail "a secret is in discover's output"
 
 phase "k. install --dry-run with the discovered config: only the timer goes; uncommented, nothing"
-x "$main" cp /root/discovered.yaml /etc/n8nctl/config.yaml
+x "$main" cp /root/discovered.yaml /etc/n8c/config.yaml
 if [ -n "$(x "$main" awk 'NR > 1' /proc/swaps)" ]; then
   echo "NOTE the Docker VM has swap; swapSize set back to 0 for the dry run"
-  x "$main" sed -i 's/^  swapSize: .*/  swapSize: 0/' /etc/n8nctl/config.yaml
+  x "$main" sed -i 's/^  swapSize: .*/  swapSize: 0/' /etc/n8c/config.yaml
 fi
 ctl "$main" k-dry-off install --dry-run
 expect_code "dry run without a schedule" 0
 has "dry run without a schedule" "would backup timer off: "
 has "dry run without a schedule" "dry run: 1 steps would run, 30 already done"
-x "$main" sed -i 's/^  # \(schedule\|keep\): /  \1: /' /etc/n8nctl/config.yaml
+x "$main" sed -i 's/^  # \(schedule\|keep\): /  \1: /' /etc/n8c/config.yaml
 ctl "$main" k-dry install --dry-run
 expect_code "dry run with the discovered config" 0
 has "dry run with the discovered config" "dry run: 0 steps would run, 32 already done"
@@ -351,7 +351,7 @@ want="$(printf '%s\n' "n8n readiness" "n8n service" "nginx running" "nginx vhost
 x "$main" grep -q "client_max_body_size 32m;" /etc/nginx/sites-available/n8n
 [ "$(x "$main" readlink /etc/nginx/sites-enabled/n8n)" = /etc/nginx/sites-available/n8n ]
 x "$main" systemctl is-active --quiet n8n
-x "$main" sh -c 'grep -hE "[$] systemctl (reload|restart) " "$(ls -t /var/log/n8nctl/*-install.log | head -1)"'
+x "$main" sh -c 'grep -hE "[$] systemctl (reload|restart) " "$(ls -t /var/log/n8c/*-install.log | head -1)"'
 
 # --- swap: a non-zero size fails cleanly in a container and records nothing --------------------
 phase "swap: system.swapSize 1G on a host that refuses swap"
@@ -386,7 +386,7 @@ ctl "$main" webui-badsum install --yes
 expect_code "web ui wrong checksum" 1
 has "web ui wrong checksum" 'ERROR install failed at step "qdrant web ui 0.2.12": sha256 of dist-qdrant.zip is '
 x "$main" test ! -e /usr/local/share/qdrant-web-ui || fail "web ui files after a checksum mismatch"
-x "$main" sh -c '! ls -d /tmp/n8nctl-qdrant-web-ui.* 2>/dev/null' || fail "the download was left"
+x "$main" sh -c '! ls -d /tmp/n8c-qdrant-web-ui.* 2>/dev/null' || fail "the download was left"
 [ "$(x "$main" sha256sum /etc/qdrant/config.yaml)" = "$qconfig" ] || fail "the qdrant config changed"
 [ "$(x "$main" /usr/local/sbin/e2e-inspect stamps)" = "$stamps" ] ||
   fail "a service restarted after the checksum mismatch"
@@ -409,7 +409,7 @@ for u in '^n8n ' '^nginx [^w]' '^postgresql@' '^nginx workers '; do
   [ "$(grep -E "$u" <<<"$after")" = "$(grep -E "$u" <<<"$stamps")" ] || fail "'$u' was restarted"
 done
 [ "$(grep '^qdrant ' <<<"$after")" != "$(grep '^qdrant ' <<<"$stamps")" ] || fail "qdrant did not restart"
-[ "$(x "$main" sh -c 'grep -c "[$] systemctl restart qdrant" "$(ls -t /var/log/n8nctl/*-install.log | head -1)"')" = 1 ] ||
+[ "$(x "$main" sh -c 'grep -c "[$] systemctl restart qdrant" "$(ls -t /var/log/n8c/*-install.log | head -1)"')" = 1 ] ||
   fail "qdrant was not restarted exactly once"
 echo "  ok   n8n, Postgres and nginx kept running; qdrant restarted once"
 x "$main" /usr/local/sbin/e2e-inspect webui 0.2.12 || fail "web ui checks failed (see above)"

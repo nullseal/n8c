@@ -117,17 +117,17 @@ test("restoreQdrantActions: stop, storage aside, load through a transient unit, 
   });
   const actions = restoreQdrantActions(ctxFor(r), FILE, ["docs"], TS, { intervalMs: 1 });
   for (const a of actions) await a.run();
-  const copy = `${QDRANT_SNAPSHOTS}/n8nctl-restore-${TS}.snapshot`;
+  const copy = `${QDRANT_SNAPSHOTS}/n8c-restore-${TS}.snapshot`;
   assertEquals(lines(r), [
     "systemctl stop qdrant",
     `cp ${FILE} ${copy}`,
     `chown qdrant:qdrant ${copy}`,
     `chmod 600 ${copy}`,
-    "systemd-run --unit=n8nctl-qdrant-restore --property=User=qdrant --property=Group=qdrant " +
+    "systemd-run --unit=n8c-qdrant-restore --property=User=qdrant --property=Group=qdrant " +
     "--property=EnvironmentFile=/etc/qdrant/qdrant.env --property=WorkingDirectory=/var/lib/qdrant " +
     `/usr/local/bin/qdrant --config-path /etc/qdrant/config.yaml --storage-snapshot ${copy}`,
-    "systemctl stop n8nctl-qdrant-restore",
-    "systemctl reset-failed n8nctl-qdrant-restore",
+    "systemctl stop n8c-qdrant-restore",
+    "systemctl reset-failed n8c-qdrant-restore",
     "systemctl start qdrant",
   ]);
   assertEquals(r.dirs.get(QDRANT_STORAGE), { mode: 0o750, owner: "qdrant:qdrant" });
@@ -153,8 +153,8 @@ test("a load that never shows the collections stops the transient unit and fails
   await actions[0].run();
   await actions[1].run();
   await assertRejects(() => actions[2].run(), Error, "want docs");
-  assert(lines(r).includes("systemctl stop n8nctl-qdrant-restore"));
-  assert(!r.files.has(`${QDRANT_SNAPSHOTS}/n8nctl-restore-${TS}.snapshot`));
+  assert(lines(r).includes("systemctl stop n8c-qdrant-restore"));
+  assert(!r.files.has(`${QDRANT_SNAPSHOTS}/n8c-restore-${TS}.snapshot`));
 });
 
 test("qdrantCollections: no answer, a refusal, and an answer without collections", async () => {
@@ -219,7 +219,7 @@ test("a load that never gets ready names no collections and wants none", async (
   await assertRejects(
     () => actions[2].run(),
     Error,
-    "it lists no collections, want none; see journalctl -u n8nctl-qdrant-restore",
+    "it lists no collections, want none; see journalctl -u n8c-qdrant-restore",
   );
   assert(!r.fetchLog.some((f) => f.url.endsWith("/collections")), "never asked before ready");
 });

@@ -243,7 +243,7 @@ function manifest(over: Record<string, unknown> = {}) {
     formatVersion: 1,
     status: "complete",
     createdAt: "2026-12-13T03:00:00.000Z",
-    n8nctlVersion: "0.12.0",
+    n8cVersion: "0.12.0",
     n8nVersion: "2.49.9",
     nodeVersion: "24.1.0",
     postgresVersion: "16.4",

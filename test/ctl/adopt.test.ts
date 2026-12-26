@@ -32,7 +32,7 @@ import type { InstallContext } from "../../src/ctl/core/context.ts";
 import { openState, STATE_PATH } from "../../src/ctl/core/state.ts";
 import { UNFINISHED_PATH } from "../../src/ctl/core/unfinished.ts";
 
-const TIMER = "n8nctl-backup.timer";
+const TIMER = "n8c-backup.timer";
 /** The first action after which the host is without n8n. */
 const STOP = "stop and disable n8n-hand.service";
 
@@ -654,7 +654,7 @@ test("the last check sees a new n8n that stopped, that is not ready, and an old 
       const run = h.run.bind(h);
       h.run = async (cmd, args, opts) => {
         const res = await run(cmd, args, opts);
-        if (args.join(" ") === "enable --now n8nctl-backup.timer") h.units.get(h.oldUnit)!.active = true;
+        if (args.join(" ") === "enable --now n8c-backup.timer") h.units.get(h.oldUnit)!.active = true;
         return res;
       };
     }, "the old n8n-hand.service runs again"],
@@ -662,7 +662,7 @@ test("the last check sees a new n8n that stopped, that is not ready, and an old 
       const run = h.run.bind(h);
       h.run = async (cmd, args, opts) => {
         const res = await run(cmd, args, opts);
-        if (args.join(" ") === "enable --now n8nctl-backup.timer") h.ready.ctl = false;
+        if (args.join(" ") === "enable --now n8c-backup.timer") h.ready.ctl = false;
         return res;
       };
     }, "n8n is not ready"],
@@ -723,7 +723,7 @@ test("a safety copy whose host lost the mark still leads back to the old n8n", a
 
 test("a mark that only root can see is no unfinished adoption for another user", async () => {
   const h = await adoptHost();
-  h.denied.add("/var/lib/n8nctl");
+  h.denied.add("/var/lib/n8c");
   assertEquals(await hasUnfinishedAdoption(h), false);
   h.exists = () => Promise.reject(new Error("the disk is broken"));
   await assertRejects(() => hasUnfinishedAdoption(h), Error, "the disk is broken");
@@ -970,7 +970,7 @@ test("the lines about what is left name the backup units, and folders only when 
   const h = await adoptHost(MEASURED_HOST);
   await ctl(h, ["adopt"]);
   const said = (await ctl(h, ["adopt", "--undo"])).lines.join("\n");
-  assertStringIncludes(said, "n8nctl-backup.service and n8nctl-backup.timer (disabled; the state file still names backupTimer)");
+  assertStringIncludes(said, "n8c-backup.service and n8c-backup.timer (disabled; the state file still names backupTimer)");
   assertStringIncludes(said, "the Ubuntu package postgresql-contrib, which adopt added");
   assert(!said.includes("the rights"), said);
   assert(!said.includes("put the owner and mode of"), said);
@@ -1101,14 +1101,14 @@ test("the undo names the swap file and the first pg_hba.conf when n8c made them"
   assert(h.files.has("/swapfile") && h.files.get("/etc/fstab")!.includes("/swapfile"));
   const said = (await ctl(h, ["adopt", "--undo"])).lines.join("\n");
   assertStringIncludes(said, "  the swap file /swapfile, which n8c made: swapoff /swapfile && rm -f /swapfile, and take its line out of /etc/fstab");
-  assertStringIncludes(said, `  ${HBA}.n8nctl-orig (pg_hba.conf from before n8c first changed it): rm -f ${HBA}.n8nctl-orig`);
+  assertStringIncludes(said, `  ${HBA}.n8c-orig (pg_hba.conf from before n8c first changed it): rm -f ${HBA}.n8c-orig`);
   // Nothing of it when somebody else made the swap file, and the rules were there.
   const g = await adoptHost();
   g.files.set("/swapfile", "x");
   g.files.set(HBA, h.files.get(HBA)!);
   await ctl(g, ["adopt"]);
   const other = (await ctl(g, ["adopt", "--undo"])).lines.join("\n");
-  assert(!other.includes("swap") && !other.includes("n8nctl-orig"), other);
+  assert(!other.includes("swap") && !other.includes("n8c-orig"), other);
 });
 
 test("a settings file that never existed is not named as left behind", async () => {
@@ -1156,8 +1156,8 @@ test("a home that cannot be set again does not keep n8c ctl's n8n from coming ba
 
 /** A config that asks for no automatic backups. */
 const BY_HAND = adoptYaml((r) => withoutBackupDefaults(r as { backup: Record<string, unknown> }));
-const TIMER_FILES = [`/etc/systemd/system/${TIMER}`, "/etc/systemd/system/n8nctl-backup.service"];
-const timerCalls = (h: AdoptHost) => h.changes.filter((c) => c.includes("n8nctl-backup"));
+const TIMER_FILES = [`/etc/systemd/system/${TIMER}`, "/etc/systemd/system/n8c-backup.service"];
+const timerCalls = (h: AdoptHost) => h.changes.filter((c) => c.includes("n8c-backup"));
 
 test("without backup.schedule adopt and its undo have no timer step and touch no timer", async () => {
   const h = await adoptHost({ yaml: BY_HAND });
@@ -1219,10 +1219,10 @@ test("install on a host of n8c 0.9.2 has nothing to do, and without the schedule
   const h = await adoptHost();
   await ctl(h, ["adopt"]);
   // What 0.9.2 wrote, to the letter.
-  h.files.set(TIMER_FILES[0], "# Managed by n8nctl.\n[Unit]\nDescription=Scheduled n8nctl backup\n\n[Timer]\n" +
+  h.files.set(TIMER_FILES[0], "# Managed by n8c ctl.\n[Unit]\nDescription=Scheduled n8c ctl backup\n\n[Timer]\n" +
     "OnCalendar=*-*-* 02:30:00\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n");
-  h.files.set(TIMER_FILES[1], "# Managed by n8nctl.\n[Unit]\nDescription=n8nctl backup of n8n, Postgres and qdrant\n\n" +
-    "[Service]\nType=oneshot\nExecStart=/usr/local/bin/n8c ctl backup --config /etc/n8nctl/config.yaml\n" +
+  h.files.set(TIMER_FILES[1], "# Managed by n8c ctl.\n[Unit]\nDescription=n8c ctl backup of n8n, Postgres and qdrant\n\n" +
+    "[Service]\nType=oneshot\nExecStart=/usr/local/bin/n8c ctl backup --config /etc/n8c/config.yaml\n" +
     "Nice=10\nIOSchedulingClass=idle\n");
   const same = await ctl(h, ["install", "--dry-run"]);
   assertStringIncludes(same.lines.at(-1)!, "dry run: 0 steps would run");

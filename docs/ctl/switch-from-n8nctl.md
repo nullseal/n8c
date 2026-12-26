@@ -9,14 +9,12 @@ what you can see of that on the host.
 On a host that n8nctl installed, the switch changes two things:
 
 - the binary: `/usr/local/bin/n8c` takes the place of `/usr/local/bin/n8nctl`;
-- one line of `n8nctl-backup.service`: `ExecStart=/usr/local/bin/n8c ctl backup --config <path>`
-  in place of `ExecStart=/usr/local/bin/n8nctl backup --config <path>`.
+- the names on the host: the first `n8c ctl install` renames `/etc/n8nctl`, `/var/lib/n8nctl`,
+  `/var/log/n8nctl`, the backup units and the lock to n8c's names, as on a host of n8c 0.11.0 or earlier.
+  [install.md](install.md), section 10, says what moves, what stays and what a script of yours must change.
 
-Everything else stays: `/etc/n8nctl/config.yaml` and `secrets.yaml`, the state file
-`/var/lib/n8nctl/state.json` (same file, same format, so nothing on the host is taken for foreign),
-the logs in `/var/log/n8nctl`, the lock `/run/n8nctl.lock`, the unit names `n8nctl-backup.service`
-and `n8nctl-backup.timer`, the backup folder and every backup in it. The files that `install`
-writes keep their headers (`Managed by n8nctl`, `Written by n8nctl install`).
+The state file keeps its format, so nothing on the host is taken for foreign. The backup folder and every
+backup in it stay as they are.
 
 ## 1. Start from n8nctl 0.5.1
 
@@ -66,7 +64,7 @@ sudo cp -p /etc/n8nctl/config.yaml /root/config.yaml.before-n8c
 
 - If n8nctl was installed with `--config` and a path other than `/etc/n8nctl/config.yaml`, pass
   the same `--config` to every `n8c ctl` command below. The backup service names the config path of
-  the `install` run that wrote it.
+  the `install` run that wrote it. A path in `/etc/n8nctl` is in `/etc/n8c` after the switch.
 
 ## 3. Install n8c
 
@@ -81,23 +79,31 @@ sudo install -m 755 -o root -g root /tmp/n8c-linux-x86_64 /usr/local/bin/n8c
 n8c --version
 ```
 
-Expected: `0.8.0`.
-
-## 4. The dry run lists one step
+## 4. The dry run lists the rename
 
 ```bash
 sudo n8c ctl install --dry-run
 ```
 
-It must list exactly one step, `backup timer units`, and skip every other one (`skip  <step>`).
-The lines that matter:
+It lists the steps below and skips every other one (`skip  <step>`). Without `backup.schedule`, the
+`qdrant` or the `nginx` block, those of that part are not there:
 
 ```text
+would rename the backup timer: n8nctl-backup.timer and n8nctl-backup.service become n8c-backup.timer and n8c-backup.service
+would rename /etc/n8nctl: it becomes /etc/n8c
+would rename /var/lib/n8nctl: it becomes /var/lib/n8c
+would rename /var/log/n8nctl: it becomes /var/log/n8c
+would remove the old lock file: /run/n8nctl.lock; the lock is /run/n8c.lock now
+would n8n env file: write /etc/n8n/n8n.env: only n8c's name in its comments changes, so n8n is not restarted
+would qdrant env file: ...
+would qdrant config: ...
+would qdrant unit: ...
 would backup timer units: /etc/systemd/system/n8nctl-backup.service differs from the config
-dry run: 1 steps would run, <N> already done
+would nginx vhost n8n: ...
 ```
 
-`<N>` is the number of steps that `sudo n8nctl install --dry-run` showed as done.
+`backup timer units` is there because the service still runs `n8nctl backup`; the rename writes it anew, so
+`install` then has nothing left to do in that step.
 
 Two other steps may be listed, and `install` may run them:
 
@@ -119,18 +125,16 @@ changes neither.
 sudo n8c ctl install
 ```
 
-It shows the plan and asks `Proceed? [y/N]`; type `y`. It applies `backup timer units`: it writes
-the new `n8nctl-backup.service` and reloads systemd. The timer's schedule did not change, so the
-timer is not restarted. n8n, Postgres, qdrant and nginx are not touched. It ends with the status
-report.
+It shows the plan and asks `Proceed? [y/N]`; type `y`. n8n, Postgres and qdrant are not restarted, nginx is
+reloaded once, and the timer keeps its schedule. It ends with the status report.
 
 Check the service's command line:
 
 ```bash
-systemctl cat n8nctl-backup.service | grep ExecStart
+systemctl cat n8c-backup.service | grep ExecStart
 ```
 
-Expected: `ExecStart=/usr/local/bin/n8c ctl backup --config /etc/n8nctl/config.yaml`.
+Expected: `ExecStart=/usr/local/bin/n8c ctl backup --config /etc/n8c/config.yaml`.
 
 A second dry run has nothing to do. Expected last line: `dry run: 0 steps would run, <N> already
 done`.
@@ -143,11 +147,11 @@ To see a backup made through n8c now rather than at the next scheduled time, sta
 once. It makes a full backup, so pick a quiet hour.
 
 ```bash
-sudo systemctl start n8nctl-backup.service
+sudo systemctl start n8c-backup.service
 ```
 
 ```bash
-journalctl -u n8nctl-backup -n 20 --no-pager
+journalctl -u n8c-backup -n 20 --no-pager
 ```
 
 Then `status`. Expected last line: `all checks passed`.
@@ -161,16 +165,17 @@ sudo n8c ctl status
 The backups that n8nctl 0.3.0 to 0.5.1 made stay in `backup.directory`. They count for
 `backup.keep` and for the `newest backup` check like the ones n8c makes, and `n8c ctl restore` and
 `n8c ctl rollback` take them. Their manifests keep the field `n8nctlVersion` with n8nctl's version;
-the backups n8c makes have the same field with n8c's version. The last upgrade that n8nctl recorded
-in the state file stays the rollback point.
+the backups n8c makes have n8c's
+version as `n8cVersion`, and under the old name too. The last upgrade that n8nctl recorded in the state file
+stays the rollback point.
 
 ## 7. What differs from n8nctl 0.5.1 on the host
 
 Besides the tool's name in messages (`n8c ctl ...`, `n8c supports ...`):
 
 - During a `restore` or `rollback`, and after one that did not finish, there is a drop-in,
-  `/etc/systemd/system/n8n.service.d/n8nctl-restore.conf`, and a record,
-  `/var/lib/n8nctl/pending/restore`. n8n does not start while both are there
+  `/etc/systemd/system/n8n.service.d/n8c-restore.conf`, and a record,
+  `/var/lib/n8c/pending/restore`. n8n does not start while both are there
   (`Assertion failed on job for n8n.service.`). `install`, `backup`, the nightly one included,
   `restore`, `upgrade` and `rollback` then stop with exit 1 and print what to do, and `status` has a
   line `FAIL unfinished restore`.
@@ -192,7 +197,7 @@ Besides the tool's name in messages (`n8c ctl ...`, `n8c supports ...`):
 ## 8. The old binary
 
 `/usr/local/bin/n8nctl` stays until you remove it. Nothing runs it after the switch. Do not run
-`n8nctl install` again: it would write its own `ExecStart` back into the backup service. Once the
+`n8nctl install` again: it looks for its things under the old names and does not find them. Once the
 first nightly backup through n8c has run, remove it:
 
 ```bash
@@ -204,9 +209,10 @@ need `n8c ctl` instead, for example `n8c ctl status` for `n8nctl status`.
 
 ## 9. Going back
 
-While `/usr/local/bin/n8nctl` is still there, `sudo n8nctl install` writes n8nctl's `ExecStart`
-back, and n8nctl 0.5.1 runs the host again. Backups that n8c made carry n8c's version in their
-manifest; restoring them with n8nctl 0.5.1 is not tested.
+While `/usr/local/bin/n8nctl` is still there, give the host its old names back with the lines under "The way
+back" in [install.md](install.md), section 10, without the last one, which installs a binary. Then
+`sudo n8nctl install` sets up its own backup timer, and n8nctl 0.5.1 runs the host again. Restoring a backup
+that n8c made with n8nctl 0.5.1 is not tested.
 
 Finish an unfinished restore or rollback before you go back: n8nctl does not know its record, and n8n
 does not start while it is there.

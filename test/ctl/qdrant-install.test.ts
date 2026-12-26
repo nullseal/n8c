@@ -56,7 +56,7 @@ test("qdrant steps come in order", () => {
 test("qdrant config template", () => {
   assertEquals(
     qdrantConfig({ httpPort: 6333, grpcPort: 6334 }),
-    `# Written by n8nctl install; local changes are overwritten.
+    `# Written by n8c ctl install; local changes are overwritten.
 # The API key is not in this file: systemd passes it to qdrant as
 # QDRANT__SERVICE__API_KEY from /etc/qdrant/qdrant.env.
 log_level: INFO
@@ -78,7 +78,7 @@ telemetry_disabled: true
 test("qdrant env template", () => {
   assertEquals(
     qdrantEnv("ab12"),
-    `# Written by n8nctl install from /etc/qdrant/api-key; read by systemd for qdrant.service.
+    `# Written by n8c ctl install from /etc/qdrant/api-key; read by systemd for qdrant.service.
 QDRANT__SERVICE__API_KEY=ab12
 `,
   );
@@ -87,7 +87,7 @@ QDRANT__SERVICE__API_KEY=ab12
 test("qdrant unit template", () => {
   assertEquals(
     qdrantUnit(),
-    `# Written by n8nctl install; local changes are overwritten.
+    `# Written by n8c ctl install; local changes are overwritten.
 [Unit]
 Description=Qdrant vector search engine
 Documentation=https://qdrant.tech/documentation/
@@ -154,7 +154,7 @@ test("binary: downloads, verifies, extracts, then installs root 755 and records 
     `${QDRANT_BIN} --version`,
     "uname -m",
     "curl --version",
-    "mktemp -d /tmp/n8nctl-qdrant.XXXXXX",
+    "mktemp -d /tmp/n8c-qdrant.XXXXXX",
     `curl -fsSL --proto =https --tlsv1.2 --retry 3 -o ${TARBALL} ${BASE}/qdrant-aarch64-unknown-linux-musl.tar.gz`,
     `sha256sum ${TARBALL}`,
     `tar -xzf ${TARBALL} -C ${TMP} --no-same-owner qdrant`,
@@ -791,4 +791,21 @@ test("qdrantAsset and installedQdrantVersion, as discover, backup and restore us
   assertEquals(await installedQdrantVersion(r), null);
   r.version = "1.18.1";
   assertEquals(await installedQdrantVersion(r), "1.18.1");
+});
+
+test("the files of 0.11.0 get the new name in their comments without a restart", async () => {
+  const r = await installedHost();
+  const paths = [QDRANT_ENV_PATH, QDRANT_CONFIG_PATH, UNIT_PATH];
+  const want = paths.map((p) => r.files.get(p)!);
+  paths.forEach((p, i) => r.files.set(p, want[i].replace("# Written by n8c ctl install", "# Written by n8nctl install")));
+  r.calls = [];
+  const reports = await runSteps(stepsFor(r), { dryRun: false, log: new MemoryLogger() });
+  assertEquals(reports.filter((x) => x.outcome === "applied").map((x) => [x.name, x.reason]), [
+    ["qdrant env file", `only n8c's name in the comments of ${QDRANT_ENV_PATH} changes, so qdrant is not restarted`],
+    ["qdrant config", `only n8c's name in the comments of ${QDRANT_CONFIG_PATH} changes, so qdrant is not restarted`],
+    ["qdrant unit", `only n8c's name in the comments of ${UNIT_PATH} changes, so qdrant is not restarted`],
+  ]);
+  assertEquals(paths.map((p) => r.files.get(p)!), want);
+  assert(!lines(r).includes("systemctl restart qdrant"));
+  assert(lines(r).includes("systemctl daemon-reload"));
 });

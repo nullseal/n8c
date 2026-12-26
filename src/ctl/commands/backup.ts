@@ -10,6 +10,7 @@ import {
   listBackups,
   MANIFEST,
   type Manifest,
+  manifestText,
   pruneList,
 } from "../modules/backup.ts";
 import { installedN8nVersion, N8N_CONFIG_DIR, N8N_HOME } from "../modules/n8n.ts";
@@ -233,7 +234,7 @@ export function backupFrame(
   const writeManifest = () =>
     runner.writeFile(
       `${folder}/${MANIFEST}`,
-      `${JSON.stringify(manifest, null, 2)}\n`,
+      manifestText(manifest),
       MANIFEST_FILE,
     );
   return {
@@ -286,7 +287,7 @@ export async function backupActions(
     formatVersion: 1,
     status: "incomplete",
     createdAt: started.toISOString(),
-    n8nctlVersion: opts.version,
+    n8cVersion: opts.version,
     ...v,
     database: cfg.postgres.database,
     n8nRunning: opts.n8nRunning,

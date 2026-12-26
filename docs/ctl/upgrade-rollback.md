@@ -56,11 +56,11 @@ of that major, the upgrade brings it from the NodeSource repository first and sa
 If it needs another major, the upgrade refuses (section 7).
 
 **Keep a copy of the config.** `upgrade` and `rollback` change one line of
-`/etc/n8nctl/config.yaml`, the `version:` line in the `n8n:` block, and nothing else: comments,
+`/etc/n8c/config.yaml`, the `version:` line in the `n8n:` block, and nothing else: comments,
 order and quotes stay. The config is not in any backup.
 
 ```bash
-sudo cp -p /etc/n8nctl/config.yaml /root/config.yaml.before-upgrade
+sudo cp -p /etc/n8c/config.yaml /root/config.yaml.before-upgrade
 ```
 
 ## 2. Upgrade
@@ -95,7 +95,7 @@ sudo n8c ctl upgrade 2.50.16
 ```
 
 Right after the `log:` line it prints
-`if the connection drops, the run goes on; follow it with: sudo tail -f /var/log/n8nctl/<time>-upgrade.log`.
+`if the connection drops, the run goes on; follow it with: sudo tail -f /var/log/n8c/<time>-upgrade.log`.
 Then, in order, one `run   <step>` line each:
 
 1. `n8n: stop`.
@@ -106,7 +106,7 @@ Then, in order, one `run   <step>` line each:
 3. `state: upgrade 2.49.9 -> 2.50.16, backup <name>`: the state file records the rollback point.
 4. `Node.js: newest 24.x (n8n needs …)`: only when the `NOTE` said so.
 5. `n8n: npm install -g n8n@2.50.16`: in place, up to 3 tries.
-6. `config: n8n.version 2.50.16 in /etc/n8nctl/config.yaml`.
+6. `config: n8n.version 2.50.16 in /etc/n8c/config.yaml`.
 7. `n8n env file: N8N_WEBHOOK_URL for n8n <version> in /etc/n8n/n8n.env`: only for an upgrade from
    n8n before 2.30.0 to 2.30.0 or later. n8n 2.30.0 reads the webhook address from
    `N8N_WEBHOOK_URL`, older versions only from `WEBHOOK_URL`, so the env file is written as
@@ -167,7 +167,7 @@ What it does, in order:
 1. `n8n: stop`. From here to step 5 n8n cannot start, also after a reboot.
 2. `n8n: npm install -g n8n@<version>`: only when the installed version differs. It runs before any
    data is touched, because it is the step that needs the network.
-3. `config: n8n.version <version> in /etc/n8nctl/config.yaml`: only when it differs.
+3. `config: n8n.version <version> in /etc/n8c/config.yaml`: only when it differs.
 4. The steps of `restore`: the database, `/etc/n8n`, `/var/lib/n8n`, qdrant, the role's password.
    The env file in `/etc/n8n` comes back as it was in the backup, with the webhook variable that the
    older n8n reads.
@@ -191,7 +191,7 @@ see the end of section 4 of [backup-restore.md](backup-restore.md).
 `backup.keep`; both need `backup.directory`. Without `backup.keep` no backup is deleted at all, and the
 rest of this section does not apply.
 
-The state file `/var/lib/n8nctl/state.json` keeps only the last upgrade. Its backup stays until the
+The state file `/var/lib/n8c/state.json` keeps only the last upgrade. Its backup stays until the
 next upgrade names another, even with `backup.keep: 1`; each later backup then prints
 `kept <name> (the backup of the last upgrade; rollback uses it)`. So there is at most one backup
 more than `backup.keep`. Older rollback points can still be used by name while they exist.
@@ -208,7 +208,7 @@ programs they run (npm, `pg_dump`, `pg_restore`): each runs in a session of its 
 on; the terminal shows nothing more. Log in again and follow it:
 
 ```bash
-sudo tail -f /var/log/n8nctl/<time>-upgrade.log
+sudo tail -f /var/log/n8c/<time>-upgrade.log
 ```
 
 The run is over when the log shows the status report, or an `ERROR` report. Until then a second
@@ -224,7 +224,7 @@ n8n from starting until you have run the printed commands.
 
 ## 7. If something fails
 
-Keep the output and the log `/var/log/n8nctl/<time>-<command>.log` of any failed run.
+Keep the output and the log `/var/log/n8c/<time>-<command>.log` of any failed run.
 
 | Message | Meaning, what to do |
 | --- | --- |

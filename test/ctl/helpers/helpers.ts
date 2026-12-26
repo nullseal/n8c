@@ -209,7 +209,7 @@ export function healthyRunner(r = new FakeRunner()): FakeRunner {
     stdout: "LoadState=loaded\nMemoryCurrent=524288000\nMemoryMax=2621440000\n",
   });
   r.on("pg_isready -q");
-  r.on("systemctl is-enabled n8nctl-backup.timer", { stdout: "enabled\n" });
+  r.on("systemctl is-enabled n8c-backup.timer", { stdout: "enabled\n" });
   r.on("node --version", { stdout: "v24.1.0\n" });
   r.on("psql --version", { stdout: "psql (PostgreSQL) 16.4\n" });
   r.on("qdrant --version", { stdout: "qdrant 1.18.1\n" });

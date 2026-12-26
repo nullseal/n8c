@@ -6,9 +6,8 @@ schedule when you set one. It runs as root on that host. The rest of n8c manages
 (workflows, prompts, credentials) from a laptop or CI; `ctl` manages the host itself. The two do not
 overlap.
 
-`n8c ctl` is n8nctl 0.5.1, moved into n8c. It keeps n8nctl's steps, checks, files, exit codes and host
-paths. The tool's name in its messages changed, and the fixes that the
-[changelog](../../CHANGELOG.md) lists under "Fixed compared with n8nctl 0.5.1".
+`n8c ctl` began as a program of its own, n8nctl. Up to n8c 0.11.0 its files on a server still had that
+name; `install` renames them ([install.md](install.md), section 10).
 
 The guides, in the order of work:
 
@@ -138,7 +137,7 @@ n8c's options (`-e`, `--allow-shell-env`, `--pipe`, `--debug`) go with n8c's own
 
 **What a run prints.** Every command that changes the host prints one line per step before it runs it
 (`run   <action>`, or `apply <step>: <reason>` for `install`), and the same lines go into its log
-`/var/log/n8nctl/<time>-<command>.log`. A step that takes long is never silent:
+`/var/log/n8c/<time>-<command>.log`. A step that takes long is never silent:
 
 ```text
 run   postgres: db.dump
@@ -159,7 +158,7 @@ Options:
 
 | Option | Meaning |
 | --- | --- |
-| `--config PATH` | The host config. Default `/etc/n8nctl/config.yaml`. Not with `discover` or `export` |
+| `--config PATH` | The host config. Default `/etc/n8c/config.yaml`. Not with `discover` or `export` |
 | `--output PATH` | `discover`: write the config to `PATH`, which must not exist. Default: print it. `export`: the folder in which it makes the backup's own folder. Default `/var/backups/n8n` |
 | `--dry-run` | Show what the command would change, and change nothing. Takes no lock and writes no log |
 | `-y`, `--yes` | Do not ask before changing the host (`install`, `restore`, `upgrade`, `rollback`, `adopt`) |
@@ -190,7 +189,7 @@ The backup timer and the guides depend on these codes. n8c's own commands exit 1
 ### Runs that change the host
 
 `install`, `backup`, `restore`, `upgrade`, `rollback` and `adopt` take the host-wide lock
-`/run/n8nctl.lock`. A second run meanwhile stops with
+`/run/n8c.lock`. A second run meanwhile stops with
 `another n8c ctl run holds the lock (pid N)`, exit 1. The kernel drops the lock when the run ends, so
 a crashed run leaves no stale lock. A dry run takes no lock.
 
@@ -201,7 +200,7 @@ does not start meanwhile ([backup-restore.md](backup-restore.md), section 4).
 After an `adopt` that was cut off, only `adopt` and `adopt --undo` run, to finish it or to go back
 ([adopt.md](adopt.md), section 6). Do not start an n8n by hand meanwhile.
 
-Each real run writes its log to `/var/log/n8nctl/<time>-<command>.log`, readable by root only: the
+Each real run writes its log to `/var/log/n8c/<time>-<command>.log`, readable by root only: the
 console lines plus every command it ran and its exit code. Never stdin, environment values or file
 contents, which is where secrets travel.
 
@@ -213,7 +212,7 @@ they have stopped an n8n: they go on until one runs again ([adopt.md](adopt.md),
 
 ## The config and the secrets
 
-The config is `/etc/n8nctl/config.yaml` (or `--config PATH`). It holds no secrets.
+The config is `/etc/n8c/config.yaml` (or `--config PATH`). It holds no secrets.
 [example.yaml](example.yaml) has every key, and [install.md](install.md), section 3, says what each
 one allows.
 
@@ -229,7 +228,7 @@ one allows.
 `n8nEnv` of the secrets file instead. Both end up at the end of the env file, sorted by name, and a
 change restarts n8n at the next `install`. The rules are in [install.md](install.md), section 3.
 
-The secrets you write yourself go in `/etc/n8nctl/secrets.yaml`, root:root 600: the SMTP password,
+The secrets you write yourself go in `/etc/n8c/secrets.yaml`, root:root 600: the SMTP password,
 only with an `n8n.smtp` block, as `smtpPassword: '<the password>'`, the `n8nEnv` mapping, and
 `qdrantApiKey` for the qdrant in `backup.qdrant`. Every
 other secret is generated on the host by `install`:
@@ -242,25 +241,25 @@ other secret is generated on the host by `install`:
 | `/etc/qdrant/qdrant.env` | The same key for systemd, which hands it to qdrant (root:root 600) |
 
 A backup holds `/etc/n8n`, so the encryption key and the database password. It holds neither
-`/etc/n8nctl` nor `/etc/qdrant`: keep a copy of the config and `secrets.yaml` off the host.
+`/etc/n8c` nor `/etc/qdrant`: keep a copy of the config and `secrets.yaml` off the host.
 
 ## Files and paths on a host
 
-The host paths keep n8nctl's names, so that a host n8nctl installed needs no migration. Only the
-binary is n8c's.
+Up to 0.11.0 these had the name n8nctl. On such a host every command goes on working on the old names, and
+the next `install` renames them ([install.md](install.md), section 10).
 
 | Path | What it is |
 | --- | --- |
 | `/usr/local/bin/n8c` | The server binary |
-| `/etc/n8nctl/config.yaml` | The config |
-| `/etc/n8nctl/secrets.yaml` | The SMTP password, the `n8nEnv` secrets and `qdrantApiKey` (root 600) |
-| `/var/lib/n8nctl/state.json` | What `n8c ctl` installed, the folders it created, the last upgrade and an adoption (root 600) |
-| `/var/lib/n8nctl/pending/` | Restarts and reloads a run still owes a service, so that the next run does them. `restore` there is the record of an unfinished restore or rollback, `adopt` and `adopt-qdrant` that of an unfinished adopt |
-| `/etc/systemd/system/n8n.service.d/n8nctl-restore.conf` | Only during a restore or rollback, and after an unfinished one: keeps n8n from starting |
-| `/var/log/n8nctl/` | One log per run that changes the host |
-| `/run/n8nctl.lock` | The host-wide lock; it holds the pid of the run that has it |
-| `/etc/systemd/system/n8nctl-backup.service` | Only with `backup.schedule`. One backup: `ExecStart=/usr/local/bin/n8c ctl backup --config <path>` |
-| `/etc/systemd/system/n8nctl-backup.timer` | Only with `backup.schedule`: starts the service then |
+| `/etc/n8c/config.yaml` | The config |
+| `/etc/n8c/secrets.yaml` | The SMTP password, the `n8nEnv` secrets and `qdrantApiKey` (root 600) |
+| `/var/lib/n8c/state.json` | What `n8c ctl` installed, the folders it created, the last upgrade and an adoption (root 600) |
+| `/var/lib/n8c/pending/` | Restarts and reloads a run still owes a service, so that the next run does them. `restore` there is the record of an unfinished restore or rollback, `adopt` and `adopt-qdrant` that of an unfinished adopt |
+| `/etc/systemd/system/n8n.service.d/n8c-restore.conf` | Only during a restore or rollback, and after an unfinished one: keeps n8n from starting |
+| `/var/log/n8c/` | One log per run that changes the host |
+| `/run/n8c.lock` | The host-wide lock; it holds the pid of the run that has it |
+| `/etc/systemd/system/n8c-backup.service` | Only with `backup.schedule`. One backup: `ExecStart=/usr/local/bin/n8c ctl backup --config <path>` |
+| `/etc/systemd/system/n8c-backup.timer` | Only with `backup.schedule`: starts the service then |
 | `/etc/n8n`, `/var/lib/n8n` | n8n's settings and files; the unit `n8n.service` |
 | `/usr/lib/node_modules/n8n` | The n8n package (`npm install -g`) |
 | `/etc/qdrant`, `/var/lib/qdrant`, `/usr/local/bin/qdrant` | qdrant; the unit `qdrant.service` |
@@ -269,10 +268,9 @@ binary is n8c's.
 | `/swapfile` | The swap file, unless `system.swapSize` is `0` |
 | `backup.directory` | The backups, root:root 700. `adopt-<time>` and `adopt-qdrant-<time>` there are the safety copies of an `adopt`; `backup` never deletes them |
 
-The files `install` writes keep n8nctl's name in their header (`Managed by n8nctl` or
-`Written by n8nctl install`); `n8n.service` has no header. The state file lets `install` tell its
-own work from software it must not take over; a host that n8nctl installed reads the same way
-([switch-from-n8nctl.md](switch-from-n8nctl.md)).
+The files `install` writes name `n8c ctl` in their header (`Managed by n8c ctl` or
+`Written by n8c ctl install`); `n8n.service` has no header. The state file lets `install` tell its
+own work from software it must not take over.
 
 ## Known limits
 
@@ -337,7 +335,8 @@ install, backup, upgrade, switch, export and both adopt suites on Ubuntu 22.04.
 | `npm run e2e:ctl:install` | A real install with and without the `nginx` block, re-runs, refusals, the qdrant Web UI and `discover`. 10 to 40 minutes |
 | `npm run e2e:ctl:backup` | A real install, then backup, retention and restore |
 | `npm run e2e:ctl:upgrade` | A real install, then upgrade and rollback, a dropped session and Ctrl-C. About 30 minutes |
-| `npm run e2e:ctl:switch` | A host installed by the n8nctl 0.5.1 binary, then `n8c ctl`: one step, then n8nctl's backup restores. `N8NCTL_BIN` names that binary |
+| `npm run e2e:ctl:rename` | A host installed by the released n8c 0.11.0, with the old names, then this `n8c ctl`: every command before and after the rename, the rename killed after each change, the refusals, and the way back |
+| `npm run e2e:ctl:switch` | A host installed by the n8nctl 0.5.1 binary, then `n8c ctl`: the rename, then n8nctl's backup restores. `N8NCTL_BIN` names that binary |
 | `npm run e2e:ctl:adopt` | A host where n8n was installed by hand, with real data, a qdrant and an nginx that are not n8c's: `discover`, `adopt`, the adopted host, `backup.qdrant`, `adopt --undo`, failures, Ctrl-C and kills, then upgrade, rollback and an undo after an upgrade. About 25 minutes |
 | `npm run e2e:ctl:adopt-qdrant` | A host where n8n and a qdrant with an API key were installed by hand: `adopt` takes over both, and qdrant alone while a client writes without a pause; backup and restore, `adopt --undo`, failures and kills, a qdrant without a key. About 10 minutes |
 | `npm run e2e:ctl:export` | A host where n8n was installed by hand, with real data: refusals and `export`, the host unchanged; then a clean host: `install`, `restore`, and all of the data there. About 10 minutes |

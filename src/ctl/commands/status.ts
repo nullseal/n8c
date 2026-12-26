@@ -1,6 +1,7 @@
 import { type CheckItem, item } from "../core/check.ts";
 import { ALL_INTERFACES, type Config } from "../core/config.ts";
 import { adoptionLines } from "../core/adoption.ts";
+import { logPlace } from "../core/places.ts";
 import type { Runner } from "../core/runner.ts";
 import { hasUnfinished } from "../core/unfinished.ts";
 import { backupChecks } from "../modules/backup.ts";
@@ -9,6 +10,7 @@ import { nginxChecks } from "../modules/nginx.ts";
 import { postgresChecks } from "../modules/postgres.ts";
 import { qdrantChecks } from "../modules/qdrant.ts";
 import { handQdrantChecks } from "../modules/qdrant-target.ts";
+import { oldNames } from "./rename.ts";
 import { portChecks, type PortSpec, resourceChecks } from "../modules/system.ts";
 
 /** Run one group of checks; an unexpected error becomes one failed item for the group. */
@@ -57,6 +59,14 @@ export async function collectStatus(runner: Runner, cfg: Config, now: Date): Pro
       // The words of the commands that refuse over it.
       const lines = await adoptionLines(runner, cfg.backup.directory);
       return lines === null ? [] : [item("unfinished adopt", false, lines[0])];
+    }),
+    // A warning: install puts it right, and everything works until then.
+    ...await group("old names", async () => {
+      const old = await oldNames(runner);
+      if (old.length === 0) return [];
+      const both = (await logPlace(runner)).both;
+      const next = `${old.join(", ")}; the next \`sudo n8c ctl install\` renames them to n8c's`;
+      return [{ ...item("old names", false, both ?? next), warning: true }];
     }),
     ...await group("n8n", () => n8nChecks(runner, cfg)),
     ...await group("postgres", () => postgresChecks(runner)),

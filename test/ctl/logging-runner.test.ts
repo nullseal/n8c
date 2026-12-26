@@ -14,7 +14,7 @@ test("LoggingRunner logs command lines, exits and changes, never stdin, env valu
     owner: "root:n8n",
   });
   await r.mkdir("/var/lib/n8n", { mode: 0o750 });
-  await r.createFile("/root/n8nctl.yaml", "x: 1", { mode: 0o644 });
+  await r.createFile("/root/found.yaml", "x: 1", { mode: 0o644 });
   await r.rename("/etc/n8n/n8n.env", "/etc/n8n/old.env");
   await r.remove("/etc/n8n/old.env");
   await r.readFile("/etc/hostname").catch(() => {});
@@ -25,7 +25,7 @@ test("LoggingRunner logs command lines, exits and changes, never stdin, env valu
     "  exit 1",
     "write /etc/n8n/n8n.env (mode 640, owner root:n8n)",
     "mkdir /var/lib/n8n (mode 750)",
-    "create /root/n8nctl.yaml (mode 644)",
+    "create /root/found.yaml (mode 644)",
     "rename /etc/n8n/n8n.env -> /etc/n8n/old.env",
     "remove /etc/n8n/old.env",
   ]);

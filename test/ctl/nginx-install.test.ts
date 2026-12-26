@@ -183,7 +183,7 @@ test("nginx vhost template renders the example config exactly", () => {
       clientMaxBodySize: "16m",
       ipv6: true,
     }),
-    `# Managed by n8nctl; changes here are overwritten by the next install.
+    `# Managed by n8c ctl; changes here are overwritten by the next install.
 map $http_upgrade $n8n_connection_upgrade {
     default upgrade;
     ''      close;
@@ -731,4 +731,20 @@ test("nginxChecks: the version from nginx -v and the service state", async () =>
     { name: "nginx version", ok: true, detail: "nginx version: nginx/1.24.0 (Ubuntu)" },
     { name: "service nginx", ok: true, detail: "active, enabled, 0 restarts" },
   ]);
+});
+
+test("the vhost of 0.11.0 gets the new name in its comment, and nginx one reload", async () => {
+  const path = "/etc/nginx/sites-available/n8n";
+  const r = await installed();
+  const want = r.files.get(path)!;
+  r.files.set(path, want.replace("# Managed by n8c ctl;", "# Managed by n8nctl;"));
+  assertEquals(await step(nginxInstallSteps(ctxFor(r)), "nginx vhost n8n").check(), {
+    state: "needed",
+    reason: `only n8c's name in the comments of ${path} changes; nginx is reloaded`,
+    nameOnly: true,
+  });
+  const reports = await runSteps(nginxInstallSteps(ctxFor(r)), { dryRun: false, log: new MemoryLogger() });
+  assertEquals(reports.filter((x) => x.outcome === "applied").map((x) => x.name), ["nginx vhost n8n", "nginx running"]);
+  assertEquals(r.files.get(path), want);
+  assertEquals(lines(r).filter((l) => /^systemctl (reload|restart) nginx/.test(l)), ["systemctl reload nginx"]);
 });

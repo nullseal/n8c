@@ -45,16 +45,16 @@ COPY n8n-standin/server /opt/n8n-standin/server.js
 COPY n8n-standin/package.json /usr/lib/node_modules/n8n/package.json
 COPY n8n-standin/n8n.service /etc/systemd/system/n8n.service
 
-COPY qdrant.service n8nctl-backup.service n8nctl-backup.timer e2e-seed-backup.service \
+COPY qdrant.service n8c-backup.service n8c-backup.timer e2e-seed-backup.service \
      /etc/systemd/system/
 COPY e2e-seed-backup.sh /usr/local/sbin/e2e-seed-backup
 RUN chmod 0755 /usr/local/sbin/e2e-seed-backup \
  && install -d -m 0700 /var/backups/n8n \
- && systemctl enable n8n.service qdrant.service n8nctl-backup.timer e2e-seed-backup.service \
+ && systemctl enable n8n.service qdrant.service n8c-backup.timer e2e-seed-backup.service \
  && systemctl mask systemd-logind.service getty.target console-getty.service \
  && useradd --create-home e2euser
 
-COPY config.yaml /etc/n8nctl/config.yaml
+COPY config.yaml /etc/n8c/config.yaml
 COPY n8c /usr/local/bin/n8c
 
 STOPSIGNAL SIGRTMIN+3

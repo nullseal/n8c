@@ -390,15 +390,15 @@ phase "7. the config without the nginx block and backup.qdrant; the secret setti
 # Without them n8c leaves the qdrant and the nginx of this host alone. backup.qdrant has a phase of its
 # own (12c), with the block that discover wrote.
 # discover leaves schedule and keep commented out; the phases below need the timer and pruning.
-sh_in "install -d -m 700 /etc/n8nctl
+sh_in "install -d -m 700 /etc/n8c
   awk '/^(nginx|  qdrant):/ { skip = 1; next } /^[^ #]/ { skip = 0 } !skip' /root/discovered.yaml |
-    sed 's/^  # \(schedule\|keep\): /  \1: /' >/etc/n8nctl/config.yaml
+    sed 's/^  # \(schedule\|keep\): /  \1: /' >/etc/n8c/config.yaml
   printf \"n8nEnv:\\n  N8N_RUNNERS_AUTH_TOKEN: '%s'\\n\" \"\$(sed -n 's/^token=//p' /root/e2e/markers)\" \
-    >/etc/n8nctl/secrets.yaml
-  chmod 600 /etc/n8nctl/config.yaml /etc/n8nctl/secrets.yaml"
-x "$c" grep -qE '^( *qdrant|nginx):|^[^#]*FILL IN"$' /etc/n8nctl/config.yaml &&
+    >/etc/n8c/secrets.yaml
+  chmod 600 /etc/n8c/config.yaml /etc/n8c/secrets.yaml"
+x "$c" grep -qE '^( *qdrant|nginx):|^[^#]*FILL IN"$' /etc/n8c/config.yaml &&
   fail "the completed config still has a qdrant or nginx block, or a FILL IN"
-[ "$(x "$c" grep -cE '^  (schedule|keep): ' /etc/n8nctl/config.yaml)" = 2 ] ||
+[ "$(x "$c" grep -cE '^  (schedule|keep): ' /etc/n8c/config.yaml)" = 2 ] ||
   fail "the completed config lacks the schedule or keep"
 
 # --- helpers for adopt ----------------------------------------------------------------------------
@@ -427,7 +427,7 @@ untouched_without_n8n() {
 # temporary file of a write (NAME.tmp-ID) that a kill -9 in that very instant leaves, which nothing reads.
 no_leftovers() {
   local left
-  left="$(q 'ls -d /etc/systemd/system/*.n8c-adopt-* /var/lib/n8nctl/pending/* 2>/dev/null |
+  left="$(q 'ls -d /etc/systemd/system/*.n8c-adopt-* /var/lib/n8c/pending/* 2>/dev/null |
     grep -v "\.tmp-[0-9a-f-]*\$" | tr "\n" " " || true')"
   [ -z "$left" ] || fail "$1 left a file of an unfinished run: $left"
 }
@@ -452,7 +452,7 @@ old_back() {
   [ "$(q 'getent passwd n8n | cut -d: -f6')" = /home/n8n ] || fail "$1: the home of the user n8n is not back"
   [ "$(q 'echo "$(systemctl is-active n8n) $(systemctl is-enabled n8n)"')" = "active enabled" ] ||
     fail "$1: the old n8n is not running, enabled"
-  x "$c" systemctl is-active --quiet n8nctl-backup.timer && fail "$1: the backup timer still runs"
+  x "$c" systemctl is-active --quiet n8c-backup.timer && fail "$1: the backup timer still runs"
   proc_env HOME=/home/n8n || fail "$1: the old n8n does not run with its old home"
   proc_env N8N_USER_FOLDER=/var/lib/n8n && fail "$1: the old n8n runs on ctl's folder"
   no_leftovers "$1"
@@ -500,7 +500,7 @@ signalled() {
 # nothing_of_ctl WHAT: the host is as it was and n8c ctl has put nothing on it.
 nothing_of_ctl() {
   [ "$(snapshot)" = "$before" ] || fail "$1 changed the host"
-  q '[ -z "$(ls -d /var/lib/n8n /var/lib/n8nctl/state.json /var/backups/n8n 2>/dev/null)" ]' ||
+  q '[ -z "$(ls -d /var/lib/n8n /var/lib/n8c/state.json /var/backups/n8n 2>/dev/null)" ]' ||
     fail "$1 left something of n8c ctl's"
 }
 phase "8. adopt --dry-run: the plan"
@@ -547,7 +547,7 @@ refused() {
   nothing_of_ctl "$label"
 }
 # variant NAME SED-SCRIPT: the config with one change, as /root/e2e/NAME.yaml.
-variant() { x "$c" sh -c 'sed "$2" /etc/n8nctl/config.yaml >"/root/e2e/$1.yaml"' _ "$1" "$2"; }
+variant() { x "$c" sh -c 'sed "$2" /etc/n8c/config.yaml >"/root/e2e/$1.yaml"' _ "$1" "$2"; }
 variant version "s/version: $N8N_VERSION/version: 2.49.8/"
 refused other-version "n8n $N8N_VERSION runs here, and n8n.version in the config is 2.49.8" --config /root/e2e/version.yaml
 variant user 's/user: n8n_user/user: someone_else/'
@@ -558,7 +558,7 @@ sh_in "awk '/^nginx:/ { skip = 1; next } /^[^ #]/ { skip = 0 } !skip' /root/disc
   sed -e '/^# qdrant:\$/,/^\$/s/^# //' -e '/^  qdrant:\$/,\$d' -e 's/httpPort: 6333/httpPort: 6335/' >/root/e2e/qdrant.yaml"
 refused qdrant-block "qdrant listens on port 6333, 6334, and qdrant.httpPort in the config is 6335" --config /root/e2e/qdrant.yaml
 variant path 's#^  env:$#  env:\n    N8N_BINARY_DATA_STORAGE_PATH: /home/n8n/.n8n/storage#'
-refused path-setting "N8N_BINARY_DATA_STORAGE_PATH in n8n.env of the config or n8nEnv of /etc/n8nctl/secrets.yaml points into n8n's old folder" \
+refused path-setting "N8N_BINARY_DATA_STORAGE_PATH in n8n.env of the config or n8nEnv of /etc/n8c/secrets.yaml points into n8n's old folder" \
   --config /root/e2e/path.yaml
 sh_in 'mkdir /etc/n8n; echo "SOMEBODY=else" >/etc/n8n/n8n.env'
 refused env-in-the-way "/etc/n8n/n8n.env exists, which is where n8c ctl writes n8n's settings"
@@ -584,11 +584,11 @@ sh_in 'cp -a /root/e2e/unit.orig /etc/systemd/system/n8n.service; systemctl daem
 [ "$(x "$c" sha256sum /etc/systemd/system/n8n.service)" = "$old_unit" ] || fail "the unit is not as it was"
 # Without the secrets file's setting the plan names it as lost, without its value (the secret
 # search at the end reads this output).
-sh_in 'mv /etc/n8nctl/secrets.yaml /root/e2e/secrets.yaml'
+sh_in 'mv /etc/n8c/secrets.yaml /root/e2e/secrets.yaml'
 ctl lost-setting adopt --dry-run
 expect_code "dry run without the secrets file" 0
 has "dry run without the secrets file" "settings that n8n has now and loses: N8N_RUNNERS_AUTH_TOKEN"
-sh_in 'mv /root/e2e/secrets.yaml /etc/n8nctl/secrets.yaml'
+sh_in 'mv /root/e2e/secrets.yaml /etc/n8c/secrets.yaml'
 data_check
 
 # --- 10. a failure after the old n8n was stopped ---------------------------------------------------
@@ -702,11 +702,11 @@ has "a second adopt" "nothing to adopt: this host is already managed by n8c ctl"
 # --- 12b. a full disk -------------------------------------------------------------------------------
 phase "12b. no room at n8c ctl's state: adopt --undo refuses and n8c ctl's n8n runs on"
 # The folder of the state file and of the marks, on a file system of its own that is then filled.
-sh_in 'cp -a /var/lib/n8nctl /root/e2e/n8nctl.aside
-  mount -t tmpfs -o size=256k,mode=$(stat -c %a /var/lib/n8nctl) tmpfs /var/lib/n8nctl
-  cp -a /root/e2e/n8nctl.aside/. /var/lib/n8nctl/
-  dd if=/dev/zero of=/var/lib/n8nctl/e2e-fill bs=4k 2>/dev/null || true
-  [ "$(df --output=avail /var/lib/n8nctl | tail -1)" -eq 0 ]'
+sh_in 'cp -a /var/lib/n8c /root/e2e/n8c.aside
+  mount -t tmpfs -o size=256k,mode=$(stat -c %a /var/lib/n8c) tmpfs /var/lib/n8c
+  cp -a /root/e2e/n8c.aside/. /var/lib/n8c/
+  dd if=/dev/zero of=/var/lib/n8c/e2e-fill bs=4k 2>/dev/null || true
+  [ "$(df --output=avail /var/lib/n8c | tail -1)" -eq 0 ]'
 pid="$(q 'systemctl show -P MainPID n8n')"
 ctl full-disk adopt --undo --yes
 show_run
@@ -715,17 +715,17 @@ expect_code "adopt --undo on a full disk" 1
 has "adopt --undo on a full disk" "the undo could not be recorded in "
 lacks "adopt --undo on a full disk" "run   stop and disable"
 [ "$(q 'systemctl show -P MainPID n8n')" = "$pid" ] || fail "n8n was stopped on a full disk"
-sh_in 'rm /var/lib/n8nctl/e2e-fill
-  cmp /var/lib/n8nctl/state.json /root/e2e/n8nctl.aside/state.json
-  umount /var/lib/n8nctl
-  rm -r /root/e2e/n8nctl.aside'
+sh_in 'rm /var/lib/n8c/e2e-fill
+  cmp /var/lib/n8c/state.json /root/e2e/n8c.aside/state.json
+  umount /var/lib/n8c
+  rm -r /root/e2e/n8c.aside'
 adopted "adopt --undo on a full disk"
 no_leftovers "adopt --undo on a full disk"
 
 # --- 12c. backup.qdrant ------------------------------------------------------------------------------
 phase "12c. backup.qdrant: vector-db.service into a backup, and its data back from it"
 # The block that discover wrote (phase 6), put at the end of the adopted host's config.
-sh_in "{ cat /etc/n8nctl/config.yaml; sed -n '/^  qdrant:\$/,\$p' /root/discovered.yaml; } >/root/e2e/hand-qdrant.yaml
+sh_in "{ cat /etc/n8c/config.yaml; sed -n '/^  qdrant:\$/,\$p' /root/discovered.yaml; } >/root/e2e/hand-qdrant.yaml
   sed 's#^    snapshotsPath: .*#    snapshotsPath: /srv/vector-db#' /root/e2e/hand-qdrant.yaml \
     >/root/e2e/hand-qdrant-wrong.yaml"
 points() {
@@ -782,8 +782,8 @@ grep -qE '^OK +qdrant restore ' <<<"$out" || fail "status does not say that vect
 [ "$(points)" = 1 ] || fail "the restored collection does not hold one point"
 [ "$(hand_files)" = "$hand_before" ] || fail "the restore changed qdrant's unit file, binary or config"
 [ "$(q 'stat -c "%U:%G %a" /srv/vector-db/storage')" = "$owner" ] || fail "the new storage has another owner or mode"
-[ "$(q 'systemctl show -P LoadState n8nctl-qdrant-restore')" = not-found ] || fail "the restore left its loader"
-q '! ls /srv/vector-db/snapshots | grep -q "^n8nctl-restore"' || fail "the restore left its copy of the snapshot"
+[ "$(q 'systemctl show -P LoadState n8c-qdrant-restore')" = not-found ] || fail "the restore left its loader"
+q '! ls /srv/vector-db/snapshots | grep -q "^n8c-restore"' || fail "the restore left its copy of the snapshot"
 q 'ls -d /srv/vector-db/storage.pre-restore-* >/dev/null' || fail "the restore did not keep the old storage"
 # The restart is known now; from here on it is left alone again.
 x "$c" sh -c 'e2e-host untouched >/root/e2e/untouched.before'
@@ -930,7 +930,7 @@ lacks "adopt after a cut-off undo" "copy /home/n8n/.n8n"
 [ "$(q 'ls /var/lib/n8n-before-adopt')" = "$earlier" ] || fail "the folder was moved aside"
 adopted "adopt after a cut-off undo"
 no_leftovers "adopt after a cut-off undo"
-q 'systemctl is-active --quiet n8nctl-backup.timer && systemctl is-enabled --quiet n8nctl-backup.timer' ||
+q 'systemctl is-active --quiet n8c-backup.timer && systemctl is-enabled --quiet n8c-backup.timer' ||
   fail "the backup timer does not run after adopt stayed"
 
 # --- 15c. a cut-off undo and an edited unit ---------------------------------------------------------
@@ -944,7 +944,7 @@ sleep 30
 sh_in "echo '# edited by hand' >>$unit; systemctl daemon-reload"
 # Unit files, mark, unit state and process: what a refusal must leave as they are.
 undo_state() {
-  q "sha256sum $unit* /var/lib/n8nctl/pending/*
+  q "sha256sum $unit* /var/lib/n8c/pending/*
     systemctl show -P ActiveState -P UnitFileState -P MainPID n8n; getent passwd n8n"
 }
 before="$(undo_state)"
@@ -1003,14 +1003,14 @@ no_leftovers "the second adopt"
 phase "16. kill -9 at the start of the new n8n; adopt --undo goes back"
 undo undo-before-kill-2
 killed kill-start '^apply n8n service'
-q 'test -e /var/lib/n8nctl/pending/n8n-restart' || fail "the killed run owes no restart of n8n: not the case to check"
+q 'test -e /var/lib/n8c/pending/n8n-restart' || fail "the killed run owes no restart of n8n: not the case to check"
 ctl undo-killed adopt --undo --yes
 show_run
 expect_code "adopt --undo after a kill" 0
 has "adopt --undo after a kill" "which had not finished"
 has "adopt --undo after a kill" "adopt undone: the old n8n runs again from n8n.service"
 old_back "adopt --undo after a kill"
-q 'test ! -e /var/lib/n8nctl/pending/n8n-restart' || fail "the restart of n8n is still owed"
+q 'test ! -e /var/lib/n8c/pending/n8n-restart' || fail "the restart of n8n is still owed"
 q 'test ! -e /var/lib/n8n/.n8n' || fail "ctl's copy was not set aside by the way back"
 
 # --- 17. upgrade and rollback -----------------------------------------------------------------------

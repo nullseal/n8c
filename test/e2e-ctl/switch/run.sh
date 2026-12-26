@@ -2,7 +2,7 @@
 # Switch e2e of `n8c ctl`: a host installed by n8nctl 0.5.1 moves to the n8c server binary.
 # A real install (Postgres, Node.js, real n8n, qdrant; no nginx block) with the n8nctl binary
 # in a systemd Ubuntu container, a backup made by n8nctl, then /usr/local/bin/n8c in place:
-# `n8c ctl install` has exactly one step to do (the backup units now run n8c), status passes,
+# `n8c ctl install` renames what n8nctl put on the host and restarts nothing, status passes,
 # n8c's backups carry n8c's version, and `n8c ctl restore` restores the backup n8nctl made.
 # Slow (about 10-20 minutes). Every container it starts is removed at the end (KEEP=1 keeps it
 # after a failure).
@@ -31,7 +31,7 @@ qdrant_sum() {
 SMTP_DUMMY='p w#1$x"y\z'
 DIR=/var/backups/n8n
 OLD_VERSION=0.5.1
-# n8c's version, which backup manifests carry in their field n8nctlVersion.
+# n8c's version, which backup manifests carry in their field n8cVersion.
 version="$(node -p 'require("./package.json").version')"
 
 if [ -z "${N8NCTL_BIN:-}" ] || [ ! -x "${N8NCTL_BIN:-}" ]; then
@@ -180,42 +180,54 @@ docker cp -q "$work/n8c" "$c:/usr/local/bin/n8c"
 x "$c" sh -c 'chown root:root /usr/local/bin/n8c && chmod 755 /usr/local/bin/n8c'
 [ "$(x "$c" n8c --version)" = "$version" ] || fail "n8c --version is not $version"
 
-# --- 4. install: one step -------------------------------------------------------------------------
-phase "4. n8c ctl install --dry-run: only the backup timer units"
+# --- 4. install: the rename -----------------------------------------------------------------------
+STEPS="rename the backup timer
+rename /etc/n8nctl
+rename /var/lib/n8nctl
+rename /var/log/n8nctl
+remove the old lock file
+n8n env file
+qdrant env file
+qdrant config
+qdrant unit"
+pids() { x "$c" sh -c 'for u in n8n qdrant "$(systemctl list-units --plain --no-legend "postgresql@*" | cut -d" " -f1)"; do systemctl show -P MainPID "$u"; done' | paste -sd' ' -; }
+
+phase "4. n8c ctl install --dry-run: the rename, and the backup units that still run n8nctl"
 ctl dry-run install --dry-run
 expect_code "n8c ctl install --dry-run" 0
 grep -E '^would ' <<<"$out" || true
 would="$(grep -E '^would ' <<<"$out" | sed -E 's/^would ([^:]+): .*/\1/')"
-[ "$would" = "backup timer units" ] || {
+[ "$would" = "$STEPS
+backup timer units" ] || {
   echo "$out" >&2
-  fail "the dry run should list exactly one step, backup timer units; it lists: $(echo "$would" | paste -sd, -)"
+  fail "the dry run lists other steps: $(echo "$would" | paste -sd, -)"
 }
 has "n8c ctl install --dry-run" "would backup timer units: /etc/systemd/system/n8nctl-backup.service differs from the config"
-has "n8c ctl install --dry-run" "dry run: 1 steps would run, "
 x "$c" grep -qxF 'ExecStart=/usr/local/bin/n8nctl backup --config /etc/n8nctl/config.yaml' \
   /etc/systemd/system/n8nctl-backup.service || fail "the dry run changed the backup service"
 
 phase "4. n8c ctl install --yes applies it"
+before="$(pids)"
 watch_ps
 ctl install install --yes
 stop_ps
 grep -E '^(apply|ERROR|FAIL|WARN|install:|all checks)' <<<"$out" | cut -c1-120
 expect_code "n8c ctl install" 0
 applied="$(grep -E '^apply ' <<<"$out" | sed -E 's/^apply ([^:]+): .*/\1/')"
-[ "$applied" = "backup timer units" ] || {
+[ "$applied" = "$STEPS" ] || {
   echo "$out" >&2
-  fail "install should apply only the backup timer units; it applied: $(echo "$applied" | paste -sd, -)"
+  fail "install applied other steps: $(echo "$applied" | paste -sd, -)"
 }
-has "n8c ctl install" "install: 1 steps applied, "
 grep -E '^FAIL' <<<"$out" && fail "n8c ctl install: a check failed"
+[ "$(pids)" = "$before" ] || fail "the switch restarted a service"
 
 # --- 5. checks ------------------------------------------------------------------------------------
 phase "5a. the backup service runs n8c ctl backup"
-x "$c" grep -qxF 'ExecStart=/usr/local/bin/n8c ctl backup --config /etc/n8nctl/config.yaml' \
-  /etc/systemd/system/n8nctl-backup.service || fail "n8nctl-backup.service does not run n8c ctl backup"
-x "$c" systemctl is-enabled --quiet n8nctl-backup.timer || fail "the backup timer is not enabled"
-x "$c" systemctl is-active --quiet n8nctl-backup.timer || fail "the backup timer is not active"
-echo "  ok   ExecStart=/usr/local/bin/n8c ctl backup --config /etc/n8nctl/config.yaml; timer enabled, active"
+x "$c" grep -qxF 'ExecStart=/usr/local/bin/n8c ctl backup --config /etc/n8c/config.yaml' \
+  /etc/systemd/system/n8c-backup.service || fail "n8c-backup.service does not run n8c ctl backup"
+x "$c" systemctl is-enabled --quiet n8c-backup.timer || fail "the backup timer is not enabled"
+x "$c" systemctl is-active --quiet n8c-backup.timer || fail "the backup timer is not active"
+echo "  ok   ExecStart=/usr/local/bin/n8c ctl backup --config /etc/n8c/config.yaml; timer enabled, active"
 ctl install-again install --yes
 expect_code "n8c ctl install again" 0
 has "n8c ctl install again" "install: 0 steps applied"
@@ -233,19 +245,19 @@ expect_code "n8c ctl backup" 0
 has "n8c ctl backup" "backup complete: "
 b1="$(backups | tail -1)"
 [ "$b1" != "$b0" ] && [ "$(manifest "$b1" status)" = complete ] || fail "n8c wrote no complete backup"
-[ "$(manifest "$b1" n8nctlVersion)" = "$version" ] ||
-  fail "n8c's manifest names version '$(manifest "$b1" n8nctlVersion)', not $version"
-echo "  ok   n8c wrote $b1 (n8nctlVersion $version)"
+[ "$(manifest "$b1" n8cVersion)" = "$version" ] ||
+  fail "n8c's manifest names version '$(manifest "$b1" n8cVersion)', not $version"
+echo "  ok   n8c wrote $b1 (n8cVersion $version)"
 sleep 1
-x "$c" systemctl start n8nctl-backup.service || {
-  x "$c" journalctl -u n8nctl-backup --no-pager | tail -20 >&2
-  fail "n8nctl-backup.service failed"
+x "$c" systemctl start n8c-backup.service || {
+  x "$c" journalctl -u n8c-backup --no-pager | tail -20 >&2
+  fail "n8c-backup.service failed"
 }
 b2="$(backups | tail -1)"
 [ "$b2" != "$b1" ] && [ "$(manifest "$b2" status)" = complete ] &&
-  [ "$(manifest "$b2" n8nctlVersion)" = "$version" ] ||
+  [ "$(manifest "$b2" n8cVersion)" = "$version" ] ||
   fail "the backup service wrote no complete backup of n8c $version"
-echo "  ok   n8nctl-backup.service wrote $b2 with n8c $version"
+echo "  ok   n8c-backup.service wrote $b2 with n8c $version"
 
 phase "5d. n8c ctl restore restores the backup n8nctl made"
 x "$c" e2e-data change
@@ -261,8 +273,12 @@ x "$c" e2e-data check || fail "the restored data is not all there"
 [ "$(x "$c" e2e-data keysum)" = "$keysum" ] || fail "the encryption key changed"
 ctl install-after-restore install --yes
 expect_code "install after restore" 0
-has "install after restore" "install: 0 steps applied"
-echo "  ok   n8nctl's backup restored by n8c; install afterwards applies nothing"
+# The backup brought back n8n's env file with the old name in its comments.
+has "install after restore" "install: 1 steps applied"
+has "install after restore" "apply n8n env file: write /etc/n8n/n8n.env: only n8c's name in its comments changes"
+ctl install-after-that install --yes
+has "install after that" "install: 0 steps applied"
+echo "  ok   n8nctl's backup restored by n8c; install afterwards writes one comment, then nothing"
 
 # --- 6. secrets ---------------------------------------------------------------------------------
 phase "6. no secret in any log, journal, output or ps line"

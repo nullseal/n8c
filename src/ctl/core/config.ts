@@ -2,9 +2,10 @@ import { parse } from "yaml";
 import { z } from "zod";
 import type { Runner } from "./runner.ts";
 import { NotFoundError, PermissionDeniedError } from "./errors.ts";
+import { afterRename, CONFIG_DIR, LOG_DIR, oldFolder, STATE_DIR } from "./places.ts";
 import { looksSecret, nameProblem, NOT_A_MAPPING, settingProblem } from "./extra-env.ts";
 
-export const DEFAULT_CONFIG_PATH = "/etc/n8nctl/config.yaml";
+export const DEFAULT_CONFIG_PATH = `${CONFIG_DIR}/config.yaml`;
 
 const version = z.string().regex(/^\d+\.\d+\.\d+$/, "must be an exact version like 2.49.9");
 const size = z.string().regex(/^[1-9]\d*[KMG]$/, "must be a non-zero size like 512M or 4G");
@@ -53,10 +54,12 @@ const SYSTEM_TOP = [
 const SYSTEM_TREES = [
   "/var/tmp",
   "/var/lib/n8n",
-  "/var/lib/n8nctl",
+  STATE_DIR,
+  oldFolder(STATE_DIR),
   "/var/lib/postgresql",
   "/var/lib/qdrant",
-  "/var/log/n8nctl",
+  LOG_DIR,
+  oldFolder(LOG_DIR),
 ];
 
 const NOT_PLAIN = "must be a plain absolute path: no trailing /, //, . or ..";
@@ -146,7 +149,7 @@ const extraSettings = z.record(z.string(), z.unknown(), {
     const problem = nameProblem(name) ??
       (looksSecret(name)
         ? "looks like a secret, and the config holds none; put it in " +
-          "/etc/n8nctl/secrets.yaml under n8nEnv"
+          "/etc/n8c/secrets.yaml under n8nEnv"
         : settingProblem(name, value));
     if (problem) c.addIssue({ code: z.ZodIssueCode.custom, path: [name], message: problem });
   }
@@ -333,7 +336,7 @@ export class ConfigError extends Error {
 export function parseConfig(text: string): Config {
   let raw: unknown;
   try {
-    // Merge keys (`<<: *anchor`) as n8nctl read them; YAML 1.2 alone keeps `<<` as a key.
+    // Merge keys (`<<: *anchor`) work; YAML 1.2 alone keeps `<<` as a key.
     // No YAML warnings: they quote the file's lines, and messages name keys, never values.
     raw = parse(text, { merge: true, logLevel: "error" });
   } catch (e) {
@@ -361,7 +364,9 @@ export async function loadConfig(runner: Runner, path: string): Promise<Config> 
     text = await runner.readFile(path);
   } catch (e) {
     if (e instanceof NotFoundError) {
-      throw new ConfigError([`config file not found: ${path}`]);
+      const now = afterRename(path);
+      const moved = now !== path && await runner.exists(now);
+      throw new ConfigError([`config file not found: ${path}${moved ? `; install moved it to ${now}` : ""}`]);
     }
     if (e instanceof PermissionDeniedError) {
       throw new ConfigError([`config file not readable: ${path}`]);

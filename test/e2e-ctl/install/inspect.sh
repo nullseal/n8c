@@ -26,24 +26,24 @@ case "${1:-}" in
   snapshot)
     dpkg-query -W -f '${Package} ${Version}\n' | sort | sha256sum
     # Not the run log or the lock file: a refused real run keeps its log, as it should.
-    for p in /var/lib/n8nctl /etc/n8n /etc/qdrant /var/lib/n8n \
+    for p in /var/lib/n8c /etc/n8n /etc/qdrant /var/lib/n8n \
       /var/lib/qdrant /usr/local/bin/qdrant /usr/bin/node /usr/bin/n8n /var/backups/n8n \
       /etc/apt/sources.list.d/nodesource.list /etc/apt/keyrings/nodesource.asc \
       /etc/systemd/system/n8n.service /etc/systemd/system/qdrant.service \
-      /etc/systemd/system/n8nctl-backup.timer /swapfile; do
+      /etc/systemd/system/n8c-backup.timer /swapfile; do
       [ -e "$p" ] && echo "exists $p"
     done
     getent passwd n8n qdrant
-    find /etc /opt /usr/local /var/lib/n8nctl /var/backups -xdev -printf '%p %T@ %m %u:%g\n' \
+    find /etc /opt /usr/local /var/lib/n8c /var/backups -xdev -printf '%p %T@ %m %u:%g\n' \
       2>/dev/null | sort | sha256sum
     systemctl list-unit-files --no-legend --no-pager | sort | sha256sum
     exit 0
     ;;
 
   recorded)
-    [ -f /var/lib/n8nctl/state.json ] || exit 0
+    [ -f /var/lib/n8c/state.json ] || exit 0
     # Folders n8c ctl created are listed under "folders" by path; only components count here.
-    grep -oE '"[A-Za-z0-9]+": \{' /var/lib/n8nctl/state.json | tr -d '":{ ' |
+    grep -oE '"[A-Za-z0-9]+": \{' /var/lib/n8c/state.json | tr -d '":{ ' |
       grep -vxE 'components|folders' |
       sort | paste -sd' ' -
     exit 0
@@ -143,9 +143,9 @@ case "${1:-}" in
       ok "no configuration error in n8n's journal"
     fi
     left="$(du -sm /root/.npm 2>/dev/null | cut -f1)"
-    [ "${left:-0}" -lt 50 ] && ! ls -d /var/tmp/n8nctl-npm.* >/dev/null 2>&1 &&
+    [ "${left:-0}" -lt 50 ] && ! ls -d /var/tmp/n8c-npm.* >/dev/null 2>&1 &&
       ok "no npm download cache left behind (/root/.npm ${left:-0} MB)" ||
-      bad "npm cache left behind: /root/.npm ${left:-0} MB, $(ls -d /var/tmp/n8nctl-npm.* 2>/dev/null)"
+      bad "npm cache left behind: /root/.npm ${left:-0} MB, $(ls -d /var/tmp/n8c-npm.* 2>/dev/null)"
     npm_prefix="$(HOME=/root npm prefix -g)"
     [ "$npm_prefix" = /usr ] && ok "npm prefix -g is /usr" || bad "npm prefix -g is $npm_prefix"
 
@@ -179,12 +179,12 @@ case "${1:-}" in
     mode /etc/qdrant "root:qdrant 750"
     mode /etc/qdrant/api-key "root:qdrant 640"
     mode /etc/qdrant/qdrant.env "root:root 600"
-    mode /etc/n8nctl/secrets.yaml "root:root 600"
-    mode /var/lib/n8nctl "root:root 700"
-    mode /var/lib/n8nctl/state.json "root:root 600"
-    mode /var/log/n8nctl "root:root 700"
+    mode /etc/n8c/secrets.yaml "root:root 600"
+    mode /var/lib/n8c "root:root 700"
+    mode /var/lib/n8c/state.json "root:root 600"
+    mode /var/log/n8c "root:root 700"
     mode /var/backups/n8n "root:root 700"
-    for f in /var/log/n8nctl/*; do mode "$f" "root:root 600"; done
+    for f in /var/log/n8c/*; do mode "$f" "root:root 600"; done
     # n8n gets its settings from systemd, in its environment; the user n8n reads neither file.
     for f in /etc/n8n/encryption-key /etc/n8n/n8n.env; do
       runuser -u n8n -- head -c1 "$f" >/dev/null 2>&1 && bad "the user n8n can read $f" ||
@@ -194,7 +194,7 @@ case "${1:-}" in
     db="$(sed -n 's/^DB_POSTGRESDB_PASSWORD=//p' /etc/n8n/n8n.env)"
     key="$(tr -d '\n' </etc/n8n/encryption-key)"
     qkey="$(tr -d '\n' </etc/qdrant/api-key)"
-    smtp="$(sed -n "s/^smtpPassword: '\(.*\)'\$/\1/p" /etc/n8nctl/secrets.yaml)"
+    smtp="$(sed -n "s/^smtpPassword: '\(.*\)'\$/\1/p" /etc/n8c/secrets.yaml)"
     journalctl -o cat --no-pager >/root/journal.txt
     for name in db key qkey smtp; do
       v="${!name}"
@@ -202,7 +202,7 @@ case "${1:-}" in
         bad "could not read the secret '$name'"
         continue
       }
-      hits="$(grep -rlF -- "$v" /var/log/n8nctl /var/log/postgresql /var/log/nginx /root/captured \
+      hits="$(grep -rlF -- "$v" /var/log/n8c /var/log/postgresql /var/log/nginx /root/captured \
         /root/journal.txt 2>/dev/null)"
       [ -z "$hits" ] && ok "secret '$name' in no log, journal, captured output or ps line" ||
         bad "secret '$name' found in: $(echo "$hits" | paste -sd' ' -)"
@@ -221,7 +221,7 @@ case "${1:-}" in
     # Which paths answer without the API key (printed for the guide), and which must not.
     echo "  without the API key:"
     for p in / /healthz /readyz /livez /dashboard /dashboard/ /dashboard/index.html \
-      /dashboard/favicon.ico /dashboard/openapi.json /dashboard/.n8nctl-web-ui /dashboard/nope \
+      /dashboard/favicon.ico /dashboard/openapi.json /dashboard/.n8c-web-ui /dashboard/nope \
       /dashboard/../collections /collections /cluster /telemetry /metrics /aliases; do
       echo "    $p $(curl -s --path-as-is -o /dev/null -w '%{http_code}' "$base$p")"
     done
@@ -254,7 +254,7 @@ case "${1:-}" in
       ok "qdrant cannot write $dir"
     [ "$(sed -n 's/^  static_content_dir: //p' /etc/qdrant/config.yaml)" = "$dir" ] &&
       ok "/etc/qdrant/config.yaml names $dir" || bad "static_content_dir is not $dir"
-    ls -d /tmp/n8nctl-qdrant-web-ui.* /usr/local/share/qdrant-web-ui/.n8nctl-unpack.* \
+    ls -d /tmp/n8c-qdrant-web-ui.* /usr/local/share/qdrant-web-ui/.n8c-unpack.* \
       >/dev/null 2>&1 && bad "download or unpack folders left behind" ||
       ok "no download or unpack folder left behind"
     pid="$(systemctl show -P MainPID qdrant)"

@@ -23,7 +23,7 @@ export interface NginxVhostValues {
  */
 export function nginxVhost(v: NginxVhostValues): string {
   const v6 = (port: string) => v.ipv6 ? `\n    listen [::]:${port};` : "";
-  return `# Managed by n8nctl; changes here are overwritten by the next install.
+  return `# Managed by n8c ctl; changes here are overwritten by the next install.
 map $http_upgrade $n8n_connection_upgrade {
     default upgrade;
     ''      close;

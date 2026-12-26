@@ -1,4 +1,4 @@
-# Example host config for n8c ctl. Copy to /etc/n8nctl/config.yaml on the server.
+# Example host config for n8c ctl. Copy to /etc/n8c/config.yaml on the server.
 # This file holds no secrets. Secrets are generated on the server at install.
 
 n8n:
@@ -13,14 +13,14 @@ n8n:
   listenAddress: 127.0.0.1
   memoryHigh: 2G # systemd MemoryHigh for the n8n service
   memoryMax: 2500M # systemd MemoryMax for the n8n service
-  smtp: # optional; password is read from /etc/n8nctl/secrets.yaml (smtpPassword)
+  smtp: # optional; password is read from /etc/n8c/secrets.yaml (smtpPassword)
     host: smtp.example.com
     port: 587
     user: mailer@example.com
     sender: n8n@example.com
     ssl: false
   # Optional: more settings of n8n, written to its env file. Values are strings, in quotes.
-  # A secret goes into /etc/n8nctl/secrets.yaml under n8nEnv instead.
+  # A secret goes into /etc/n8c/secrets.yaml under n8nEnv instead.
   # env:
   #   GENERIC_TIMEZONE: 'Europe/Berlin'
 
@@ -75,7 +75,7 @@ backup:
   # keep: 7
   # Optional, and only without the qdrant block above: a qdrant that you installed on this server
   # yourself, as a systemd unit. backup puts its data into the backups, restore and rollback put it
-  # back; nothing else of n8c ctl changes it. An API key goes into /etc/n8nctl/secrets.yaml as
+  # back; nothing else of n8c ctl changes it. An API key goes into /etc/n8c/secrets.yaml as
   # qdrantApiKey.
   # qdrant:
   #   unit: vector-db.service

@@ -8,7 +8,7 @@ import { waitReady } from "../core/systemd.ts";
 import { qdrantApi, qdrantReadyz, type QdrantTarget, qdrantTarget } from "./qdrant-target.ts";
 
 /** The transient unit that loads a full snapshot into an empty storage folder. */
-export const RESTORE_UNIT = "n8nctl-qdrant-restore";
+export const RESTORE_UNIT = "n8c-qdrant-restore";
 
 /** The config's qdrant, for the code that only runs with one. */
 function targetOf(cfg: Config): QdrantTarget {
@@ -205,7 +205,7 @@ export function restoreQdrantActions(
   const q = targetOf(cfg);
   const { label, unit, storage } = q;
   const aside = `${storage}.pre-restore-${ts}`;
-  const copy = `${q.snapshots}/n8nctl-restore-${ts}.snapshot`;
+  const copy = `${q.snapshots}/n8c-restore-${ts}.snapshot`;
   const ready = async () => (await qdrantReadyz(runner, q)).status === 200;
   const want = [...collections].sort();
 

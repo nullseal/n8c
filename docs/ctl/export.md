@@ -24,7 +24,7 @@ What it never does:
 
 - It does not stop or restart n8n, change Postgres (no role, owner or login rule) or install anything.
   The only thing it writes is its own folder. It takes no lock and writes no log.
-- It needs no `/etc/n8nctl/config.yaml`. It reads n8n's settings from the running process and from the
+- It needs no `/etc/n8c/config.yaml`. It reads n8n's settings from the running process and from the
   `.env` in n8n's working folder, as `discover` does.
 - It never prints a secret or puts one on a command line.
 
@@ -68,7 +68,7 @@ dry run: nothing written
 ```
 
    Read every `WARN` line (section 3). To keep a setting that is not in the export, put it in `n8n.env` of
-   the new host's config, or in `n8nEnv` of its `/etc/n8nctl/secrets.yaml` when its value is a secret.
+   the new host's config, or in `n8nEnv` of its `/etc/n8c/secrets.yaml` when its value is a secret.
 
 4. Write the export:
 
@@ -90,7 +90,7 @@ and delete those you no longer need. `export` never deletes an older one.
 ## 2. On the new host
 
 1. Install Ubuntu 22.04 or 24.04, put the binary and the config from section 1 there, and the secrets that
-   `discover` names in its header into `/etc/n8nctl/secrets.yaml` ([install.md](install.md), section 3).
+   `discover` names in its header into `/etc/n8c/secrets.yaml` ([install.md](install.md), section 3).
    The config must keep these values, which the last lines of `export` name:
    - `postgres.database` and `postgres.user`. `restore` refuses another database name. With another user
      n8n cannot log in after the restore, until step 5.

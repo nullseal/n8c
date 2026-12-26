@@ -28,7 +28,7 @@ import {
 } from "./helpers/qdrant-host.ts";
 
 const DIR = `${QDRANT_WEB_UI_ROOT}/0.2.12`;
-const MARKER = `${DIR}/.n8nctl-web-ui`;
+const MARKER = `${DIR}/.n8c-web-ui`;
 const FILES = "qdrant web ui 0.2.12";
 const SERVED = "qdrant web ui served";
 const log = () => new MemoryLogger();
@@ -63,7 +63,7 @@ test("qdrant config template with the web ui names its folder; without it, 0.2.1
     without.replace(
       "  grpc_port: 6334\n",
       `  grpc_port: 6334
-  # The qdrant Web UI (qdrant-web-ui 0.2.12), served at /dashboard; installed by n8nctl.
+  # The qdrant Web UI (qdrant-web-ui 0.2.12), served at /dashboard; installed by n8c ctl.
   enable_static_content: true
   static_content_dir: /usr/local/share/qdrant-web-ui/0.2.12
 `,
@@ -149,12 +149,12 @@ test("files: download over https into a temp folder, sha256 before unpacking, un
   assertEquals(l, [
     "curl --version",
     "unzip -v",
-    "mktemp -d /tmp/n8nctl-qdrant-web-ui.XXXXXX",
+    "mktemp -d /tmp/n8c-qdrant-web-ui.XXXXXX",
     `curl -fsSL --proto =https --tlsv1.2 --retry 3 -o ${WEB_UI_ZIP} ${WEB_UI_URL}`,
     `sha256sum ${WEB_UI_ZIP}`,
     `unzip -Z1 ${WEB_UI_ZIP}`,
     `unzip -Z ${WEB_UI_ZIP}`,
-    `mktemp -d ${QDRANT_WEB_UI_ROOT}/.n8nctl-unpack.XXXXXX`,
+    `mktemp -d ${QDRANT_WEB_UI_ROOT}/.n8c-unpack.XXXXXX`,
     `unzip -q -o ${WEB_UI_ZIP} -d ${STAGING}`,
     `find ${STAGING} ! -type f ! -type d`,
     `chown -R root:root ${STAGING}/dist`,
@@ -321,7 +321,7 @@ test("files: installs unzip through apt when it is missing", async () => {
   assert(await r.exists(MARKER));
 });
 
-test("served: removes the previous n8nctl-created version only after the new one is served", async () => {
+test("served: removes the previous n8c-created version only after the new one is served", async () => {
   const r = await installedHost(WEB_UI);
   const old = DIR;
   // A folder n8c did not create stays, whatever its name.
@@ -420,14 +420,14 @@ test("files: a listing whose entry lines do not match the names is refused", asy
 
 test("files: a temp folder outside the template is refused", async () => {
   const r = await installedHost();
-  answerLine(r, "mktemp -d /tmp/n8nctl-qdrant-web-ui.XXXXXX", { stdout: "/var/tmp/x\n" });
+  answerLine(r, "mktemp -d /tmp/n8c-qdrant-web-ui.XXXXXX", { stdout: "/var/tmp/x\n" });
   await assertRejects(
     () => step(stepsFor(r, log(), WEB_UI), FILES).apply(),
     Error,
     "mktemp gave an odd path: /var/tmp/x",
   );
-  answerLine(r, "mktemp -d /tmp/n8nctl-qdrant-web-ui.XXXXXX", {
-    stdout: "/tmp/n8nctl-qdrant-web-ui.../x\n",
+  answerLine(r, "mktemp -d /tmp/n8c-qdrant-web-ui.XXXXXX", {
+    stdout: "/tmp/n8c-qdrant-web-ui.../x\n",
   });
   await assertRejects(
     () => step(stepsFor(r, log(), WEB_UI), FILES).apply(),
@@ -505,4 +505,16 @@ test("webUiSteps with no options waits with its defaults and applies when served
   const { served } = webUiSteps(ctxFor(r), WEB_UI);
   await served.apply();
   assertEquals(await served.check(), { state: "done" });
+});
+
+test("a web ui folder of 0.11.0 is whole by its old marker; an old unpack leftover goes", async () => {
+  const r = await installedHost();
+  await applied(r);
+  const text = r.files.get(MARKER)!;
+  r.files.delete(MARKER);
+  r.files.set(`${DIR}/.n8nctl-web-ui`, text);
+  assertEquals(await applied(r), []);
+  r.files.set(`${QDRANT_WEB_UI_ROOT}/.n8nctl-unpack.abc123/dist/index.html`, "half");
+  assertEquals(await applied(r), [SERVED]);
+  assert(!under(r).some((p) => p.includes("unpack")));
 });

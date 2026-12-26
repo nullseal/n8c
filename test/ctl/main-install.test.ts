@@ -9,10 +9,10 @@ import { type Deps, main, type RunLog } from "../../src/ctl/main.ts";
 import { EXAMPLE_YAML, freshHost } from "./helpers/helpers.ts";
 import { PermissionDeniedError } from "../../src/ctl/core/errors.ts";
 
-const CONFIG = "/etc/n8nctl/config.yaml";
+const CONFIG = "/etc/n8c/config.yaml";
 
 class FakeLog extends MemoryLogger implements RunLog {
-  path = "/var/log/n8nctl/20261213T030000Z-install.log";
+  path = "/var/log/n8c/20261213T030000Z-install.log";
   details: string[] = [];
   closed = false;
   detail(line: string) {
@@ -201,14 +201,14 @@ test("install as a normal user that cannot open the lock says to use sudo", asyn
   const h = harness({ lock: () => Promise.reject(new PermissionDeniedError("denied")) });
   assertEquals(await main(["install", "--yes"], h.deps), 1);
   assertEquals(h.lines, [
-    "install must run as root (use sudo): cannot open the lock /run/n8nctl.lock",
+    "install must run as root (use sudo): cannot open the lock /run/n8c.lock",
   ]);
 });
 
 test("install hands the --config path to the steps, made absolute", async () => {
   const cases: [string, string][] = [
     [CONFIG, CONFIG],
-    ["/srv/n8nctl/prod.yaml", "/srv/n8nctl/prod.yaml"],
+    ["/srv/ctl/prod.yaml", "/srv/ctl/prod.yaml"],
     ["./conf.yaml", `${process.cwd()}/conf.yaml`],
   ];
   for (const [given, want] of cases) {
@@ -397,7 +397,7 @@ test("an unfinished restore whose record cannot be read is still an unfinished o
     assertEquals(h.lines, [
       `ERROR a restore or rollback has not finished, and its record ${UNFINISHED_PATH} cannot be read`,
       "ERROR n8n is kept from starting until the host is put back, also after a reboot",
-      "ERROR look at the newest restore or rollback log in /var/log/n8nctl, and at the databases and " +
+      "ERROR look at the newest restore or rollback log in /var/log/n8c, and at the databases and " +
       "folders with pre_restore or pre-restore in their name, which hold what it replaced",
       "ERROR once the data is right, run as root: " +
       `rm -f ${UNFINISHED_PATH} ${HOLD_PATH} && systemctl daemon-reload, then systemctl start n8n`,
@@ -428,7 +428,7 @@ function withSnapshot(h: Harness, config = EXAMPLE_YAML): Harness {
     formatVersion: 1,
     status: "complete",
     createdAt: "2026-12-13T03:00:00.000Z",
-    n8nctlVersion: "0.12.0",
+    n8cVersion: "0.12.0",
     n8nVersion: "2.49.9",
     nodeVersion: "24.1.0",
     postgresVersion: "16.4",

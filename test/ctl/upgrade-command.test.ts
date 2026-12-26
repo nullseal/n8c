@@ -134,7 +134,7 @@ test("an upgrade needs neither backup.schedule nor backup.keep, and prunes nothi
   assertEquals(r.lastUpgrade()!.backup, NAME);
   assertEquals(ctxOn(r).cfg.backup, { directory: DIR });
   assert(r.files.has(old));
-  assert(!r.calls.some((c) => c.line.includes("n8nctl-backup")));
+  assert(!r.calls.some((c) => c.line.includes("n8c-backup")));
 });
 
 test("an upgrade brings Node.js to the newest release of its major when n8n needs it", async () => {
@@ -708,4 +708,16 @@ test("an upgrade without the qdrant block backs up and checks without qdrant", a
   assert(!res.lines.some((l) => l.includes("qdrant")), res.lines.join("\n"));
   assert(!r.calls.some((c) => c.line.includes("qdrant")));
   assert(!r.fetchLog.some((f) => f.url.includes(":6333")));
+});
+
+test("a file that only has the old name in its comments does not stop an upgrade", async () => {
+  const step = (r: Awaited<ReturnType<Step["check"]>>): Step => ({
+    name: "n8n env file",
+    check: () => Promise.resolve(r),
+    apply: () => Promise.reject(new Error("not here")),
+  });
+  const steps = [step({ state: "needed", reason: "only the name", nameOnly: true })];
+  assertEquals(await hostProblems(ctxOn(new UpgradeHost()), steps), []);
+  steps.push(step({ state: "needed", reason: "another port" }));
+  assertStringIncludes((await hostProblems(ctxOn(new UpgradeHost()), steps))[0], "another port");
 });

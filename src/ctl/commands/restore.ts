@@ -8,9 +8,11 @@ import { runSteps } from "../core/step.ts";
 import {
   HELD,
   hasUnfinished,
+  HOLD_PATH,
   holdN8n,
-  RELEASE_LINE,
+  releaseLine,
   releaseN8n,
+  UNFINISHED_PATH,
   type Unfinished,
 } from "../core/unfinished.ts";
 import { compareVersions, parseVersion } from "../core/version.ts";
@@ -260,7 +262,8 @@ export function stopAndHoldN8nAction(
   rest: Action[],
 ): Action {
   const stop = stopN8nAction(ctx);
-  const undo = [RELEASE_LINE, ...stop.undo!];
+  // For the report of a run that failed; the record on disk has the line of `releaseLine`.
+  const undo = [`rm -f ${UNFINISHED_PATH} ${HOLD_PATH} && systemctl daemon-reload`, ...stop.undo!];
   return {
     ...stop,
     undo,
@@ -278,7 +281,8 @@ export function stopAndHoldN8nAction(
         ],
         undo: [
           ...[...rest].reverse().flatMap((a) => [...a.undo ?? [], ...a.undoIfKilled ?? []]),
-          ...undo,
+          await releaseLine(ctx.runner),
+          ...stop.undo!,
         ],
       });
     },
@@ -383,7 +387,7 @@ export async function reportRestoreFailure(
     } catch (e) {
       log.error(
         `nothing was changed, but n8n is still kept from starting (${(e as Error).message}): run ` +
-          `${RELEASE_LINE}, then systemctl start n8n`,
+          `${await releaseLine(runner)}, then systemctl start n8n`,
       );
       return;
     }

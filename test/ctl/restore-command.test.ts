@@ -25,7 +25,7 @@ function manifest(over: Record<string, unknown> = {}) {
     formatVersion: 1,
     status: "complete",
     createdAt: "2026-12-12T02:30:00Z",
-    n8nctlVersion: "0.3.0",
+    n8cVersion: "0.3.0",
     n8nVersion: "2.49.9",
     nodeVersion: "24.1.0",
     postgresVersion: "16.4",
@@ -610,7 +610,7 @@ test("n8n cannot start while a restore replaces its data, and can again right be
   assertEquals(seen[start].slice(1), [false, false]);
   assertEquals(seen.slice(at(/^rmdir /), start + 1).map(([l]) => l), [
     "rmdir --ignore-fail-on-non-empty /etc/systemd/system/n8n.service.d",
-    "sync /var/lib/n8nctl/pending",
+    "sync /var/lib/n8c/pending",
     "systemctl daemon-reload",
     "systemctl start n8n",
   ]);
@@ -630,8 +630,8 @@ test("a restore that was killed is known by its kept copies and the lines that p
     "pgrep -af '[p]g_restore|[n]pm install|[t]ar -xzpf'",
     "to put the host back as it was, run as root, in this order, and stop at a line that prints an error:",
     "  systemctl stop qdrant",
-    "  systemctl stop 'n8nctl-qdrant-restore*'; systemctl reset-failed 'n8nctl-qdrant-restore*'",
-    `  rm -f /var/lib/qdrant/snapshots/n8nctl-restore-${TS}.snapshot`,
+    "  systemctl stop 'n8c-qdrant-restore*'; systemctl reset-failed 'n8c-qdrant-restore*'",
+    `  rm -f /var/lib/qdrant/snapshots/n8c-restore-${TS}.snapshot`,
     ...folderBack(QDRANT_STORAGE).map((l) => l.slice(6)),
     "  systemctl start qdrant",
     ...folderBack("/var/lib/n8n").map((l) => l.slice(6)),

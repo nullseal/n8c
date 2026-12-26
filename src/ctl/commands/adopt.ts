@@ -32,7 +32,7 @@ import type { Step } from "../core/step.ts";
 import { parseSsProcesses } from "../core/host-probe.ts";
 import { ALL_INTERFACES } from "../core/config.ts";
 import { UNIT_DIR, waitReady } from "../core/systemd.ts";
-import { BACKUP_SERVICE, BACKUP_TIMER, backupTimerInstallSteps } from "../modules/backup.ts";
+import { BACKUP_SERVICE, BACKUP_TIMER, backupTimerInstallSteps, backupUnits } from "../modules/backup.ts";
 import {
   installedN8nVersion,
   N8N_BIN,
@@ -99,7 +99,12 @@ const SECRET_FILE = { mode: 0o600, owner: "root:root" };
 const DATA = `${N8N_HOME}/.n8n`;
 /** Where the copy of n8n's files grows, so that `DATA` is only ever a whole one. */
 const GROWING = `${N8N_HOME}/.n8n.adopting`;
-const TIMER_PATH = `${UNIT_DIR}/${BACKUP_TIMER}`;
+/** The backup timer of this host and its file; the name changed after 0.11.0. */
+async function timerOf(runner: Runner): Promise<{ timer: string; path: string }> {
+  // Without an answer the lines and actions name today's; each asks again whether the file is there.
+  const { timer } = await backupUnits(runner).catch(() => ({ timer: BACKUP_TIMER }));
+  return { timer, path: `${UNIT_DIR}/${timer}` };
+}
 /**
  * Where copies of n8n's files from adoptions that were undone go: n8n may have written files there that
  * are nowhere else. Beside n8n's folder, so that it is a rename; not in it, as `backup` archives all of
@@ -221,10 +226,10 @@ async function addressTaken(runner: Runner, a: Adoption): Promise<boolean> {
 const CTL_IN_PLACE = `grep -qsx ${CTL_LINE} ${CTL_UNIT_PATH}`;
 
 /** The shell lines that take ctl's n8n and its backups out of service. */
-function installUndo(a: Adoption): string[] {
+function installUndo(a: Adoption, timer: string): string[] {
   return [
     `systemctl disable --now ${CTL_UNIT}`,
-    `[ ! -e ${TIMER_PATH} ] || systemctl disable --now ${BACKUP_TIMER}`,
+    `[ ! -e ${UNIT_DIR}/${timer} ] || systemctl disable --now ${timer}`,
     // The old unit is no longer hidden by a file at ctl's place.
     ...(a.files.some((f) => f.path === CTL_UNIT_PATH)
       ? []
@@ -280,15 +285,16 @@ const foldersUndo = (a: Adoption) =>
  * - The home of the user n8n changes after the copy: `usermod` needs disk space, which a copy that
  *   filled the disk leaves none of for the way back.
  */
-function adoptActions(
+async function adoptActions(
   plain: InstallContext,
   a: Adoption,
   fresh: AdoptPlan["fresh"] | null,
   resumed: boolean,
-): Action[] {
+): Promise<Action[]> {
   // Also for what runs before the stop: it changes nothing there but that a call cannot hang.
   const ctx = limited(plain);
   const { runner, cfg, state } = ctx;
+  const { timer } = await timerOf(runner);
   const actions: Action[] = [];
   if (fresh) {
     if (!resumed) {
@@ -362,7 +368,7 @@ function adoptActions(
     },
     {
       name: "install: every step that is not done yet",
-      undo: installUndo(a),
+      undo: installUndo(a, timer),
       async run() {
         const problems = await installProblems(ctx);
         if (problems.length > 0) throw new Error(problems.join("; "));
@@ -626,8 +632,9 @@ async function backActions(
 ): Promise<BackAction[]> {
   const { runner, state } = ctx;
   // The config may have lost its schedule since the take-over, and the timer still runs then.
+  const backups = await timerOf(runner);
   const timer = ctx.cfg.backup.schedule !== undefined ||
-    await runner.exists(TIMER_PATH).catch(() => true);
+    await runner.exists(backups.path).catch(() => true);
   const mark: BackAction = {
     name: MARK_UNDO,
     // Without it, a finished adoption that is half undone would look finished: `install` would start
@@ -756,10 +763,10 @@ async function backActions(
     },
     ...(timer
       ? [{
-        name: `disable ${BACKUP_TIMER}`,
+        name: `disable ${backups.timer}`,
         async run() {
-          if (await runner.exists(TIMER_PATH)) {
-            await runChecked(runner, "systemctl", ["disable", "--now", BACKUP_TIMER]);
+          if (await runner.exists(backups.path)) {
+            await runChecked(runner, "systemctl", ["disable", "--now", backups.timer]);
           }
         },
       }]
@@ -838,13 +845,14 @@ async function startOldUnit(ctx: InstallContext, a: Adoption, timeoutMs: number)
  * `/var/lib/n8n/.n8n` holds what n8n wrote since the take-over: so nothing is copied, whatever the old
  * unit's state is, and the config is not compared with the one of that day.
  */
-function ctlActions(
+async function ctlActions(
   ctx: InstallContext,
   a: Adoption,
   timeoutMs: number,
   notDone: NotDone,
-): BackAction[] {
+): Promise<BackAction[]> {
   const { runner, cfg, state } = ctx;
+  const backups = await timerOf(runner);
   const timer = cfg.backup.schedule !== undefined;
   return [
     {
@@ -908,11 +916,11 @@ function ctlActions(
       run: () => startCtlUnit(ctx, timeoutMs),
     },
     {
-      name: `enable ${CTL_UNIT}${timer ? ` and ${BACKUP_TIMER}` : ""}`,
+      name: `enable ${CTL_UNIT}${timer ? ` and ${backups.timer}` : ""}`,
       async run() {
         await runChecked(runner, "systemctl", ["enable", CTL_UNIT]);
-        if (timer && await runner.exists(TIMER_PATH)) {
-          await runChecked(runner, "systemctl", ["enable", "--now", BACKUP_TIMER]);
+        if (timer && await runner.exists(backups.path)) {
+          await runChecked(runner, "systemctl", ["enable", "--now", backups.timer]);
         }
       },
     },
@@ -1019,7 +1027,7 @@ async function goBack(plain: InstallContext, a: Adoption, opts: AdoptOptions): P
     log.info("putting n8c ctl's n8n back");
     const still = new NotDone(ctx);
     try {
-      await runNeeded(ctx, ctlActions(ctx, a, timeoutMs, still), still);
+      await runNeeded(ctx, await ctlActions(ctx, a, timeoutMs, still), still);
       return still.count > 0 ? "ctl, not done" : "ctl";
     } catch (e) {
       if (!(e instanceof ActionError)) throw e;
@@ -1030,7 +1038,7 @@ async function goBack(plain: InstallContext, a: Adoption, opts: AdoptOptions): P
   }
   log.error(`to put the old n8n back ${BY_HAND}`);
   // The undo lines of the run itself, last action first.
-  const lines = adoptActions(ctx, a, null, true).reverse().flatMap((x) => x.undo ?? []);
+  const lines = (await adoptActions(ctx, a, null, true)).reverse().flatMap((x) => x.undo ?? []);
   for (const l of lines) log.error(`  ${l}`);
   log.error(`then run \`${UNDO}\`, also when n8n runs again: it goes on from here and clears the record`);
   return "none";
@@ -1097,6 +1105,8 @@ async function leftLines(ctx: InstallContext, a: Adoption): Promise<string[]> {
   const there = (path: string) => runner.exists(path).catch(() => true);
   const left = await leftBehind(ctx, a).catch(() => null);
   const { database, loginRules } = ofPostgres(ctx, a);
+  const { timer, service } = await backupUnits(runner)
+    .catch(() => ({ timer: BACKUP_TIMER, service: BACKUP_SERVICE }));
   // Only the pg_hba step makes this file, and it runs only when it adds a rule.
   const hba = loginRules.length === 0 ? null : await hbaOriginal(runner).catch(() => null);
   const swap = await ctx.state.has("swap").catch(() => false) && await there(SWAP_FILE);
@@ -1119,10 +1129,10 @@ async function leftLines(ctx: InstallContext, a: Adoption): Promise<string[]> {
     ...(await earlierCopies(runner).catch(() => [])).map((p) =>
       `  n8n's files from a take-over that was taken back (${ONLY_COPY}): rm -rf ${p}`
     ),
-    ...(await there(TIMER_PATH)
+    ...(await there(`${UNIT_DIR}/${timer}`)
       ? [
-        `  ${BACKUP_SERVICE} and ${BACKUP_TIMER} (disabled; the state file still names backupTimer): ` +
-        `rm -f ${UNIT_DIR}/${BACKUP_SERVICE} ${TIMER_PATH} && systemctl daemon-reload`,
+        `  ${service} and ${timer} (disabled; the state file still names backupTimer): ` +
+        `rm -f ${UNIT_DIR}/${service} ${UNIT_DIR}/${timer} && systemctl daemon-reload`,
       ]
       : []),
     ...(a.packageDir !== N8N_PACKAGE_DIR && await there(N8N_PACKAGE_DIR)
@@ -1133,7 +1143,7 @@ async function leftLines(ctx: InstallContext, a: Adoption): Promise<string[]> {
       : []),
     ...(left === null
       ? ["  Postgres gave no answer, so what adopt changed there is not listed: the plan in the log of " +
-        `the run that began at ${a.startedAt}, in /var/log/n8nctl, names it`]
+        `the run that began at ${a.startedAt}, in /var/log/n8c, names it`]
       : [
         ...(left.rights.length === 0 ? [] : [
           `  the rights the role ${left.user} lost (${left.rights.join(", ")}); to give them back: ` +
@@ -1238,7 +1248,7 @@ function planLines(
     `settings that n8n has now and loses: ${list(settings.dropped) || "none"}`,
     ...(settings.dropped.length === refused.length ? [] : [
       "  to keep one, stop here and put it in n8n.env of the config, or in n8nEnv of " +
-      "/etc/n8nctl/secrets.yaml when its value is a secret",
+      "/etc/n8c/secrets.yaml when its value is a secret",
     ]),
     ...refused,
     `left as they are: ${a.userFolder}/.n8n, the unit file ${
@@ -1299,7 +1309,7 @@ export async function runAdopt(given: InstallContext, opts: AdoptOptions): Promi
     return 1;
   };
   const mark = await isRoot(runner) ? await markOf(ctx) : null;
-  if (mark === "unreadable") return stopped(ctx, "adopt", unreadableAdoptionLines(ctx.cfg.backup.directory));
+  if (mark === "unreadable") return stopped(ctx, "adopt", await unreadableAdoptionLines(ctx.runner, ctx.cfg.backup.directory));
   if (isProblem(mark)) return refuse([mark.problem]);
   const unknown = mark ? await unknownUnit(ctx, mark) : [];
   if (unknown.length > 0) return refuse(unknown);
@@ -1308,7 +1318,7 @@ export async function runAdopt(given: InstallContext, opts: AdoptOptions): Promi
   try {
     if (mark === null) {
       const begun = await isRoot(runner) ? await qdrantMarkOf(ctx) : null;
-      if (begun === "unreadable") return refuseUnreadable(ctx, "adopt");
+      if (begun === "unreadable") return await refuseUnreadable(ctx, "adopt");
       if (begun) return await runQdrantAdopt(ctx, await handQdrant(ctx, begun), begun, opts);
     }
     hand = await handQdrant(ctx, null);
@@ -1380,7 +1390,7 @@ export async function runAdopt(given: InstallContext, opts: AdoptOptions): Promi
   for (const line of planLines(ctx, a, plan, mark !== null, hand !== null)) log.info(line);
   // What install will use, before it puts its own package there.
   const wasPackage = a.packageDir === N8N_PACKAGE_DIR;
-  const actions = adoptActions(ctx, a, plan.fresh ?? null, mark !== null);
+  const actions = await adoptActions(ctx, a, plan.fresh ?? null, mark !== null);
   if (opts.dryRun) {
     await runActions(actions, { dryRun: true, log });
     if (hand) {
@@ -1519,7 +1529,7 @@ async function stayWithCtl(plain: InstallContext, a: Adoption, opts: AdoptOption
   }
   log.info(STILL_RUNNING);
   const notDone = new NotDone(ctx);
-  const actions = ctlActions(ctx, a, opts.listenTimeoutMs ?? 5 * 60_000, notDone);
+  const actions = await ctlActions(ctx, a, opts.listenTimeoutMs ?? 5 * 60_000, notDone);
   if (opts.dryRun) {
     await runActions(actions, { dryRun: true, log });
     log.info("dry run: nothing changed");
@@ -1621,14 +1631,14 @@ export async function runAdoptUndo(ctx: InstallContext, opts: AdoptOptions): Pro
   const what = "adopt --undo";
   if (!(await isRoot(runner))) return stopped(ctx, what, [`${what} must run as root (use sudo)`]);
   const mark = await markOf(ctx);
-  if (mark === "unreadable") return stopped(ctx, what, unreadableAdoptionLines(cfg.backup.directory));
+  if (mark === "unreadable") return stopped(ctx, what, await unreadableAdoptionLines(runner, cfg.backup.directory));
   if (isProblem(mark)) return stopped(ctx, what, [`preflight: ${mark.problem}`]);
   // The last take-over goes back first: qdrant's came after n8n's, or alone.
   let a: Adoption | null;
   try {
     if (mark === null) {
       const begun = await qdrantMarkOf(ctx);
-      if (begun === "unreadable") return refuseUnreadable(ctx, what);
+      if (begun === "unreadable") return await refuseUnreadable(ctx, what);
       const qdrant = begun ?? await state.qdrantAdoption();
       if (qdrant && !begun && await state.adoption() && await oldQdrantGone(runner, qdrant)) {
         log.info("the old qdrant was removed, so qdrant stays with n8c ctl, and n8n's take-over is the last one");

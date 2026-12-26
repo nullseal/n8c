@@ -1177,7 +1177,8 @@ parser, messages and exit codes (0, 1, 2). The server binary starts from `src/se
 - `src/ctl/main.ts`: the usage text, `parseCommandLine`, the checks of each command's options, the
   refusal on Node.js (`SERVER_BINARY_ONLY`), and `mutating`, the flow every command that changes the
   host shares: a dry run, or the lock, the plan and the question, the run log, the run.
-- `src/ctl/commands/`: one file per command. `install` runs steps; `backup`, `restore`, `upgrade`,
+- `src/ctl/commands/`: one file per command. `install` runs steps, on a
+  host of 0.11.0 or earlier first those of `rename.ts`; `backup`, `restore`, `upgrade`,
   `rollback`, `adopt` and `export` run actions; `status` and `discover` only read. `adopt-preflight.ts`
   holds what `adopt` reads and refuses before it changes anything, and the part of it that `export` shares.
   `adopt-qdrant.ts` and `adopt-qdrant-preflight.ts` are the same pair for a qdrant, and `adopt-common.ts`
@@ -1190,9 +1191,13 @@ parser, messages and exit codes (0, 1, 2). The server binary starts from `src/se
   - `FakeRunner`: files, folders and commands in memory; the unit tests run against it only.
   - `LoggingRunner`: wraps a Runner and writes every command line, exit code and file change to the run
     log; never stdin, environment values or file contents.
-  - The lock (`lock.ts`): an exclusive `flock` on `/run/n8nctl.lock`, taken through util-linux's
+  - The lock (`lock.ts`): an exclusive `flock` on `/run/n8c.lock`, taken through util-linux's
     `flock` on a shared descriptor, since Node.js has none of its own.
-  - State (`state.ts`): `/var/lib/n8nctl/state.json`, the components and folders `n8c ctl` created, the
+  - `places.ts`: the folders `/etc/n8c`, `/var/lib/n8c` and `/var/log/n8c`, and where each one is now. Up
+    to 0.11.0 they had the name n8nctl: `place` gives the new folder, or the old one while only that has
+    something in it, and refuses both. Every reader asks it, so each folder is found by itself, also after
+    a rename that was cut off.
+  - State (`state.ts`): `/var/lib/n8c/state.json`, the components and folders `n8c ctl` created, the
     last upgrade, and an adoption of n8n and one of qdrant. `pending.ts` keeps the restarts a run still owes a service, and the
     record of an unfinished restore or rollback (`unfinished.ts`) and of an unfinished adopt
     (`adoption.ts`).
@@ -1216,9 +1221,18 @@ parser, messages and exit codes (0, 1, 2). The server binary starts from `src/se
 `check()`: a step that is done is skipped, one that is needed is applied and checked again. So a second
 run applies nothing.
 
+On a host with the names of 0.11.0, `renameSteps` (`commands/rename.ts`) come first. The timer goes first,
+because the old service names the old config path; the new one names the new path, which `inPlace` looks up
+in the old folder until that is renamed. Each folder is one `rename`, so it is always in one of its two
+places. The two timers share one stamp (a hard link), and the new timer has `Conflicts=` with the old one
+for the moment of the swap, so systemd changes them in one transaction and no slot is lost or run twice. A
+file whose only change is the name in its comments is written without a restart (`onlyNameDiffers`).
+
 ```mermaid
 flowchart TD
     PRE["preflight: Ubuntu 22.04 or 24.04, root, certificates,<br/>the SMTP password, no encryption key that<br/>systemd would change, nothing foreign (ports, Postgres,<br/>n8n, qdrant, nginx, another Node.js major or n8n version),<br/>the backup folder. Reads only"] -->|"a problem"| STOP(["exit 1, nothing changed"])
+    PRE -->|"none, and a host of 0.11.0 or earlier"| REN["rename: the backup timer, /etc/n8nctl,<br/>/var/lib/n8nctl, /var/log/n8nctl, the lock file"]
+    REN --> SYS
     PRE -->|"none"| SYS["system: swap file (unless swapSize is 0),<br/>Node.js from NodeSource"]
     SYS --> PG["postgres: packages, running, role, database,<br/>schema public, pg_hba, login test"]
     PG --> N8N["n8n: user, folders, package (npm install -g),<br/>encryption key, env file, unit, service, readiness"]
@@ -1268,7 +1282,7 @@ flowchart TD
 - `upgrade`, `restore` and `rollback` hold a `RunGuard` from before the lock to the end: SIGHUP is
   ignored, and SIGINT or SIGTERM stops the run before the next action, with the report of a failure.
 - `restore` and `rollback` keep n8n from starting from its stop until right before its start: a marker
-  in `/var/lib/n8nctl/pending/` and a drop-in of `n8n.service` that asserts its absence. A run that
+  in `/var/lib/n8c/pending/` and a drop-in of `n8n.service` that asserts its absence. A run that
   ends well or changed nothing removes both. After a run that was cut off or failed half-way the marker
   stays: `mutating` then runs no command, dry runs included, and prints how to put the host back.
   `status` fails with `unfinished restore`.
@@ -1283,7 +1297,7 @@ flowchart TD
     PRE["preflight (adopt-preflight.ts): root, the unit that runs n8n,<br/>n8n from npm in the config's version, its Postgres (Ubuntu<br/>packages, this host, port 5432), role and database, the settings<br/>that are carried, changed or lost, disk for the dump and the copy"] -->|"a problem"| STOP(["exit 1: every problem; nothing changed"])
     PRE --> PLAN["the plan and the question (--dry-run ends here)"]
     PLAN --> SAFE["safety copy backup.directory/adopt-&lt;UTC time&gt;, root 700:<br/>db.dump, the unit file and drop-ins, the unit's settings files"]
-    SAFE --> MARK["mark: /var/lib/n8nctl/pending/adopt"]
+    SAFE --> MARK["mark: /var/lib/n8c/pending/adopt"]
     MARK --> CARRY["encryption key and database password to /etc/n8n;<br/>swap, Node.js, postgresql-contrib, the n8n package"]
     CARRY --> STOPU["stop and disable the old unit"]
     STOPU --> FILES["n8n user and folders; copy the old .n8n to<br/>/var/lib/n8n/.n8n; home of an existing user n8n"]
@@ -1334,11 +1348,11 @@ flowchart TD
     Q -->|"yes, n8n is n8c ctl's"| PRE
     BOTH --> PRE["preflight (adopt-qdrant-preflight.ts): the unit, the settings, the address<br/>and ports, the version, the key tried on the running qdrant, free places, disk"]
     PRE -->|"a problem"| STOP(["exit 1: every problem"])
-    PRE --> SAFE["safety copy backup.directory/adopt-qdrant-&lt;UTC time&gt;: the unit's files;<br/>mark: /var/lib/n8nctl/pending/adopt-qdrant"]
+    PRE --> SAFE["safety copy backup.directory/adopt-qdrant-&lt;UTC time&gt;: the unit's files;<br/>mark: /var/lib/n8c/pending/adopt-qdrant"]
     SAFE --> READY["the program, the user, the folders, the API key"]
     READY --> STOPQ["stop and disable the old unit"]
-    STOPQ --> SNAP["n8nctl-qdrant-source: the old qdrant on private ports;<br/>a full snapshot into the safety copy"]
-    SNAP --> LOAD["n8nctl-qdrant-restore loads it into /var/lib/qdrant/storage"]
+    STOPQ --> SNAP["n8c-qdrant-source: the old qdrant on private ports;<br/>a full snapshot into the safety copy"]
+    SNAP --> LOAD["n8c-qdrant-restore loads it into /var/lib/qdrant/storage"]
     LOAD --> INST["install's qdrant steps: qdrant.service on the old ports"]
     INST --> FIN(["state gets qdrant and its adoption, the mark goes"])
     SAFE & READY -->|"a failure"| SAME(["the old qdrant runs as before; exit 1"])

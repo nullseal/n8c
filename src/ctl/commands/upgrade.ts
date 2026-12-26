@@ -66,7 +66,7 @@ export async function hostProblems(
   for (const step of steps) {
     try {
       const r = await step.check();
-      if (r.state === "needed") {
+      if (r.state === "needed" && !r.nameOnly) {
         problems.push(`install step "${step.name}" is not done: ${r.reason}`);
       }
     } catch (e) {
