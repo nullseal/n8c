@@ -32,7 +32,10 @@ function host(): FakeRunner {
   r.files.set(`${QDRANT_SNAPSHOTS}/${SNAP}.checksum`, SUM);
   r.files.set(`${QDRANT_SNAPSHOTS}/docs/docs-123-2026-12-20-02-30-05.snapshot.checksum`, "x");
   r.files.set(`${QDRANT_SNAPSHOTS}/docs/docs-123-2026-12-19-02-30-05.snapshot.checksum`, "old");
-  r.files.set(`${QDRANT_SNAPSHOTS}/a/a-9-2026-12-20-02-30-05.snapshot.checksum`, "x");
+  // qdrant names a collection's snapshot when it writes it, which can be seconds after the full one's name.
+  r.files.set(`${QDRANT_SNAPSHOTS}/a/a-9-2026-12-20-02-30-06.snapshot.checksum`, "x");
+  r.files.set(`${QDRANT_SNAPSHOTS}/a/a-9-2026-12-20-02-31-40.snapshot.checksum`, "x");
+  r.files.set(`${QDRANT_SNAPSHOTS}/a/a-notes.txt`, "an operator's own file");
   r.on(`mv ${QDRANT_SNAPSHOTS}/${SNAP} ${FILE}`).on(/^chmod /).on(/^chown /)
     .on(`sha256sum ${FILE}`, { stdout: `${SUM}  ${FILE}\n` });
   return r;
@@ -65,6 +68,7 @@ test("snapshotQdrant moves the snapshot into the backup, checks it, and cleans u
   );
   assertEquals(left, [
     `${QDRANT_SNAPSHOTS}/docs/docs-123-2026-12-19-02-30-05.snapshot.checksum`,
+    `${QDRANT_SNAPSHOTS}/a/a-notes.txt`,
   ]);
   assert(!r.fetchLog.some((f) => f.method === "DELETE"));
   assert(r.calls.every((c) => !c.line.includes(KEY)));

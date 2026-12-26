@@ -120,6 +120,19 @@ export function parseManifest(text: string): Manifest {
   return m as unknown as Manifest;
 }
 
+/**
+ * What a backup holds, in one line for a run's output: when it was made, with which n8n, and the size
+ * of each file; for the database also how large it was on the server.
+ */
+export function backupSummary(manifest: Manifest): string {
+  const mb = (bytes: number) => `${Math.ceil(bytes / 1048576)} MB`;
+  const files = BACKUP_FILES.filter((f) => manifest.files[f]).map((f) =>
+    `${f} ${mb(manifest.files[f]!.size)}` +
+    (f === "db.dump" && manifest.databaseBytes ? ` (the database was ${mb(manifest.databaseBytes)})` : "")
+  );
+  return `made ${manifest.createdAt} with n8n ${manifest.n8nVersion}: ${files.join(", ")}`;
+}
+
 /** The manifest of a backup folder; throws a one-line reason naming the file. */
 export async function readManifest(runner: Runner, folder: string): Promise<Manifest> {
   const path = `${folder}/${MANIFEST}`;

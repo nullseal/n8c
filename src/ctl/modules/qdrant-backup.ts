@@ -39,6 +39,8 @@ export async function collectionsOf(runner: Runner, q: QdrantTarget): Promise<st
 }
 
 const SNAPSHOT_NAME = /^full-snapshot-([0-9-]+)\.snapshot$/;
+/** The time in the name of the checksum file of a collection's snapshot. */
+const CHECKSUM_STAMP = /-(\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2})\.snapshot\.checksum$/;
 
 /** `takeSnapshot` of the config's qdrant. */
 export const snapshotQdrant = (
@@ -96,9 +98,11 @@ async function removeChecksumFiles(
   for (const c of collections) {
     const dir = `${snapshots}/${c}`;
     for (const n of await runner.listDir(dir).catch(() => [] as string[])) {
-      if (n.startsWith(`${c}-`) && n.endsWith(`-${stamp}.snapshot.checksum`)) {
-        await runner.remove(`${dir}/${n}`).catch(() => {});
-      }
+      // qdrant names a collection's snapshot when it writes it, which for a large collection is
+      // well after it named the full one: every checksum file from `stamp` on is of this run. The
+      // stamps sort as text.
+      const at = n.startsWith(`${c}-`) ? CHECKSUM_STAMP.exec(n)?.[1] : undefined;
+      if (at !== undefined && at >= stamp) await runner.remove(`${dir}/${n}`).catch(() => {});
     }
   }
 }

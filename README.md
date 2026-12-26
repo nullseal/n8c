@@ -1253,6 +1253,10 @@ left alone, and `adopt --undo` goes back to the old n8n. With the `qdrant` block
 also takes over a qdrant that a systemd unit of yours runs; `backup.qdrant` instead only puts such a
 qdrant into the backups.
 
+To copy a server that `n8c ctl` runs to another machine, `sudo n8c ctl snapshot` writes one file with a
+new backup, the config and the secrets file, and `sudo n8c ctl install --from <file>` on the other
+machine installs n8n and puts the data in ([docs/ctl/snapshot.md](docs/ctl/snapshot.md)).
+
 To move a hand-installed n8n to a clean host instead, `n8c ctl export` writes a backup of it without
 changing that host, and `n8c ctl restore` takes it on the new one
 ([docs/ctl/export.md](docs/ctl/export.md)).

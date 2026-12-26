@@ -190,8 +190,7 @@ export function ctxFor(
 }
 
 /** A host where every status check passes with the example config. */
-export function healthyRunner(): FakeRunner {
-  const r = new FakeRunner();
+export function healthyRunner(r = new FakeRunner()): FakeRunner {
   r.files.set("/usr/lib/node_modules/n8n/package.json", JSON.stringify({ version: "2.49.9" }));
   r.files.set(
     "/proc/meminfo",

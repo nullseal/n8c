@@ -1,4 +1,5 @@
 import type { Logger } from "./log.ts";
+import { type Pace, timed } from "./progress.ts";
 
 /**
  * One thing a backup or restore does. Unlike a Step it is never "already done": a backup
@@ -74,11 +75,12 @@ export interface ActionWatch {
  * Runs the actions in order and logs `run   <name>` before each; stops at the first failure
  * with an ActionError that lists the actions that finished. When `watch` says a signal asked
  * to stop, the run stops before the next action with an ActionError for that action. A dry
- * run logs `would <name>` for each and runs none.
+ * run logs `would <name>` for each and runs none. An action that takes long says so while it runs,
+ * and how long it took (`timed`).
  */
 export async function runActions(
   actions: Action[],
-  opts: { dryRun: boolean; log: Logger; watch?: ActionWatch },
+  opts: { dryRun: boolean; log: Logger; watch?: ActionWatch; pace?: Pace },
 ): Promise<void> {
   const done: Action[] = [];
   let held = false;
@@ -98,7 +100,7 @@ export async function runActions(
     }
     opts.log.info(`run   ${a.name}`);
     try {
-      await a.run();
+      await timed(opts.log, a.name, () => a.run(), opts.pace);
     } catch (e) {
       const detail = e instanceof Error ? e.message : String(e);
       throw new ActionError(a.name, detail, done, e, a.leftChanged ? a : undefined);

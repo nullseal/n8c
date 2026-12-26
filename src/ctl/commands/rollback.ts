@@ -1,7 +1,7 @@
 import { type Action, ActionError, type ActionWatch, runActions } from "../core/action.ts";
 import { ConfigEditError, setN8nVersion, writeN8nVersion } from "../core/config-edit.ts";
 import type { InstallContext } from "../core/context.ts";
-import { BACKUP_NAME, listBackups, type Manifest, readManifest } from "../modules/backup.ts";
+import { BACKUP_NAME, backupSummary, listBackups, type Manifest, readManifest } from "../modules/backup.ts";
 import {
   installedN8nVersion,
   N8N_PACKAGE_JSON,
@@ -245,11 +245,13 @@ export async function runRollback(
 
   if (opts.dryRun) {
     log.info(`rollback from ${folder} (dry run)`);
+    log.info(`backup holds: ${backupSummary(manifest)}`);
     await runActions(actions, { dryRun: true, log });
     log.info("dry run: nothing changed");
     return 0;
   }
   log.info(`rollback from ${folder}`);
+  log.info(`backup holds: ${backupSummary(manifest)}`);
   try {
     await runActions(actions, { dryRun: false, log, watch: opts.watch });
   } catch (e) {

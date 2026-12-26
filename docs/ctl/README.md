@@ -15,6 +15,7 @@ The guides, in the order of work:
 - [install.md](install.md): a new server, with nginx on this host or on another one.
 - [backup-restore.md](backup-restore.md): backups, the timer, retention, restore.
 - [upgrade-rollback.md](upgrade-rollback.md): another n8n version, and back.
+- [snapshot.md](snapshot.md): copy a server to another machine, in one file.
 - [adopt.md](adopt.md): take over an n8n and its Postgres, and a qdrant, that were installed by hand.
 - [export.md](export.md): move an n8n that was installed by hand to a clean host.
 - [discover.md](discover.md): a config from an n8n stack that `n8c ctl` did not install.
@@ -104,8 +105,10 @@ and `export` run either way too.
 
 ```text
 n8c ctl install [--dry-run] [-y] [--config PATH]
+n8c ctl install --from FILE [--dry-run] [-y] [--config PATH]
 n8c ctl status [--json] [--config PATH]
 n8c ctl backup [--dry-run] [--config PATH]
+n8c ctl snapshot [--dry-run] [--output FOLDER] [--config PATH]
 n8c ctl restore BACKUP [--db-only] [--dry-run] [-y] [--config PATH]
 n8c ctl upgrade VERSION [--allow-major] [--dry-run] [-y] [--config PATH]
 n8c ctl rollback [BACKUP] [--dry-run] [-y] [--config PATH]
@@ -123,6 +126,8 @@ n8c's options (`-e`, `--allow-shell-env`, `--pipe`, `--debug`) go with n8c's own
 | `install` | Preflight, then every install step not yet done, then the status report |
 | `status` | One line per check: services, versions, ports, memory caps, disk, swap, the newest backup, and an unfinished restore, rollback or adopt. A `WARN` line fails nothing. Changes nothing |
 | `backup` | Writes a backup into `backup.directory`, then, with `backup.keep`, deletes the backups beyond it |
+| `snapshot` | Makes a backup and writes it, the config and the secrets file into one file, for `install --from` on another machine. Changes nothing else ([snapshot.md](snapshot.md)) |
+| `install --from FILE` | On another machine: writes the snapshot's config when there is none, installs, and restores the snapshot's backup |
 | `restore BACKUP` | Puts back the database, n8n's files and qdrant from a backup. `BACKUP` is a folder name in `backup.directory`, not a path |
 | `upgrade VERSION` | Stops n8n, makes a backup, installs n8n `VERSION` and writes it into the config |
 | `rollback [BACKUP]` | Goes back to the n8n version and the data of a backup, by default the one the last upgrade made |
@@ -130,6 +135,25 @@ n8c's options (`-e`, `--allow-shell-env`, `--pipe`, `--debug`) go with n8c's own
 | `export` | Writes a backup of an n8n that was installed by hand, in the form of `backup`, for `restore` on a clean host. Changes nothing else |
 | `adopt` | Takes over an n8n and its Postgres that were installed by hand: a safety copy, then `n8c ctl`'s n8n on the same database. With the `qdrant` block also a qdrant, whose data moves as a snapshot; on a host whose n8n is `n8c ctl`'s already, that alone |
 | `adopt --undo` | Goes back to what `adopt` took over last, the qdrant or the n8n, also after an adopt that was cut off |
+
+**What a run prints.** Every command that changes the host prints one line per step before it runs it
+(`run   <action>`, or `apply <step>: <reason>` for `install`), and the same lines go into its log
+`/var/log/n8nctl/<time>-<command>.log`. A step that takes long is never silent:
+
+```text
+run   postgres: db.dump
+      still running after 30s: postgres: db.dump
+      still running after 1m 0s: postgres: db.dump
+      took 1m 12s: postgres: db.dump
+```
+
+`still running` comes every 30 seconds; `took` comes at the end of every step that ran 10 seconds or
+longer, also one that failed. `backup`, `export`, `upgrade`, `restore` and `rollback` also print what
+the backup holds:
+
+```text
+backup holds: made 2026-12-26T14:38:55.000Z with n8n 2.49.9: db.dump 223 MB (the database was 427 MB), etc-n8n.tar.gz 1 MB, var-lib-n8n.tar.gz 9 MB, qdrant.snapshot 1 MB
+```
 
 Options:
 

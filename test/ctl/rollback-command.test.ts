@@ -84,6 +84,7 @@ test("rollback takes the last upgrade's backup, reinstalls its n8n and restores 
     TAKEN,
     "preflight passed",
     `rollback from ${F}`,
+    "backup holds: made 2026-12-12T02:30:00Z with n8n 2.49.9: db.dump 1 MB, etc-n8n.tar.gz 1 MB, var-lib-n8n.tar.gz 1 MB, qdrant.snapshot 1 MB",
     "run   n8n: stop",
     `run   ${NPM}`,
     `run   ${CONFIG}`,
@@ -140,11 +141,12 @@ test("a rollback dry run checks everything and changes nothing", async () => {
   const log = new MemoryLogger();
   const res = { code: await runRollback(ctxOn(r, log), null, { dryRun: true }), lines: log.lines };
   assertEquals(res.code, 0, res.lines.join("\n"));
-  assertEquals(res.lines.slice(0, 7), [
+  assertEquals(res.lines.slice(0, 8), [
     `rollback to n8n ${FROM} from ${NAME}`,
     TAKEN,
     "preflight passed",
     `rollback from ${F} (dry run)`,
+    "backup holds: made 2026-12-12T02:30:00Z with n8n 2.49.9: db.dump 1 MB, etc-n8n.tar.gz 1 MB, var-lib-n8n.tar.gz 1 MB, qdrant.snapshot 1 MB",
     "would n8n: stop",
     `would ${NPM}`,
     `would ${CONFIG}`,

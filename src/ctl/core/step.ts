@@ -1,4 +1,5 @@
 import type { Logger } from "./log.ts";
+import { type Pace, timed } from "./progress.ts";
 
 export type CheckResult = { state: "done" } | { state: "needed"; reason: string };
 
@@ -38,10 +39,13 @@ async function checkStep(step: Step): Promise<CheckResult> {
   }
 }
 
-/** Runs steps in order. Stops at the first failure. */
+/**
+ * Runs steps in order. Stops at the first failure. A step that takes long says so while it runs, and
+ * how long it took (`timed`).
+ */
 export async function runSteps(
   steps: Step[],
-  opts: { dryRun: boolean; log: Logger },
+  opts: { dryRun: boolean; log: Logger; pace?: Pace },
 ): Promise<StepReport[]> {
   const reports: StepReport[] = [];
   for (const step of steps) {
@@ -58,7 +62,7 @@ export async function runSteps(
     }
     opts.log.info(`apply ${step.name}: ${before.reason}`);
     try {
-      await step.apply();
+      await timed(opts.log, step.name, () => step.apply(), opts.pace);
     } catch (e) {
       throw new StepError(step.name, message(e));
     }

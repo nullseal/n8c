@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.12.0
+
+`n8c ctl` only: a server can be copied to another machine in two commands, and every run says what it
+is doing while it does it.
+
+### New: `n8c ctl snapshot` and `n8c ctl install --from`
+
+- **`sudo n8c ctl snapshot`** makes a new backup and writes it, the config and the secrets file into
+  one root-only file, `/var/backups/n8c-snapshot/n8c-snapshot-<backup name>.tar` (`--output` names
+  another folder). n8n keeps running and nothing else on the server changes.
+- **`sudo n8c ctl install --from <file>`** on another machine writes the snapshot's config and secrets
+  file when the machine has none (it keeps and uses the ones that are there), installs, unpacks the
+  backup and restores it. Before any change it checks that the snapshot fits the config and that
+  there is room. A run that stopped is repeated with the same command.
+- The old server is left as it is: stop its n8n yourself before you switch, or both run the same
+  schedules and webhooks.
+- The file holds the encryption key and the passwords: treat it like a backup.
+
+Guide: [docs/ctl/snapshot.md](docs/ctl/snapshot.md).
+
+### Progress in every run
+
+- A step that takes long is no longer silent. `install`, `backup`, `export`, `restore`, `upgrade`,
+  `rollback`, `adopt` and the two new commands print `      still running after 1m 0s: <step>` every
+  30 seconds, and `      took 1m 12s: <step>` after every step of 10 seconds or more, also a failed
+  one. The lines are in the run log too, so it shows where the time went.
+- `backup`, `export`, `upgrade`, `restore` and `rollback` print one line on what the backup holds:
+  `backup holds: made <time> with n8n <version>: db.dump 223 MB (the database was 427 MB), ...`.
+- The output of quick steps is unchanged. Scripts that compare the whole output see the new lines.
+
+### Fixed
+
+- **`backup` could leave a small file in qdrant's snapshot folder.** After a snapshot, n8c removes the
+  `.checksum` files that qdrant leaves for each collection, but it only found those named with the
+  same second as the full snapshot. qdrant names a collection's file when it writes it, which can be
+  a second or more later, and that file then stayed in `/var/lib/qdrant/snapshots/<collection>/`.
+  It is harmless and a few bytes; n8c now removes every one from that backup.
+
 ## 0.11.1
 
 `n8c ctl` only: `restore` and `rollback` no longer refuse for lack of disk when there is room.

@@ -133,6 +133,7 @@ test("a full restore runs every action in order and keeps what it replaced", asy
   assertEquals(upToStatus(res.lines), [
     "preflight passed",
     `restore from ${F}`,
+    "backup holds: made 2026-12-12T02:30:00Z with n8n 2.49.9: db.dump 1 MB, etc-n8n.tar.gz 1 MB, var-lib-n8n.tar.gz 1 MB, qdrant.snapshot 1 MB",
     "run   n8n: stop",
     `run   postgres: keep n8n as n8n_pre_restore_${TS}, restore db.dump into a new n8n`,
     `run   n8n files: keep /etc/n8n as /etc/n8n.pre-restore-${TS}, unpack etc-n8n.tar.gz`,
@@ -365,6 +366,7 @@ test("a --db-only dry run names what earlier restores kept and plans the databas
     `NOTE an earlier restore kept ${QDRANT_STORAGE}.pre-restore-${old}`,
     "preflight passed",
     `restore from ${F} (database only) (dry run)`,
+    "backup holds: made 2026-12-12T02:30:00Z with n8n 2.49.9: db.dump 1 MB, etc-n8n.tar.gz 1 MB, var-lib-n8n.tar.gz 1 MB, qdrant.snapshot 1 MB",
     "would n8n: stop",
     `would postgres: keep n8n as n8n_pre_restore_${TS}, restore db.dump into a new n8n`,
     "would n8n: start and wait until ready",
@@ -725,6 +727,7 @@ test("a backup with a qdrant snapshot and no qdrant block restores all but qdran
     `NOTE ${NAME} holds a qdrant snapshot, but the config has no qdrant block; qdrant is left as it is`,
     "preflight passed",
     `restore from ${F}`,
+    "backup holds: made 2026-12-12T02:30:00Z with n8n 2.49.9: db.dump 1 MB, etc-n8n.tar.gz 1 MB, var-lib-n8n.tar.gz 1 MB, qdrant.snapshot 1 MB",
     ...WITHOUT_QDRANT_RUNS,
     `restore complete from ${NAME}`,
     `kept  the old database as n8n_pre_restore_${TS}: remove with: runuser -u postgres -- psql -c "DROP DATABASE n8n_pre_restore_${TS}"`,
@@ -749,10 +752,11 @@ test("a backup without a qdrant snapshot restores all but qdrant, with exit 0", 
   // With the block the restore leaves qdrant alone; status then checks it as always.
   r.on(/^systemctl show (n8n|qdrant) /, { stdout: "LoadState=loaded\nActiveState=active\n" });
   const res = await restore(r);
-  assertEquals(upToStatus(res.lines).slice(0, 10), [
+  assertEquals(upToStatus(res.lines).slice(0, 11), [
     `NOTE ${NAME} holds no qdrant snapshot; qdrant is left as it is`,
     "preflight passed",
     `restore from ${F}`,
+    "backup holds: made 2026-12-12T02:30:00Z with n8n 2.49.9: db.dump 1 MB, etc-n8n.tar.gz 1 MB, var-lib-n8n.tar.gz 1 MB",
     ...WITHOUT_QDRANT_RUNS,
     `restore complete from ${NAME}`,
   ]);

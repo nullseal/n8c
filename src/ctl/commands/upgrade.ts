@@ -12,6 +12,7 @@ import {
   n8nPackageAction,
   npmSpaceNeeds,
 } from "../modules/n8n.ts";
+import { backupSummary } from "../modules/backup.ts";
 import { schemaDumpCheck } from "../modules/postgres.ts";
 import { qdrantRestoreWarnings } from "../modules/qdrant-target.ts";
 import {
@@ -360,6 +361,7 @@ export async function runUpgrade(
   }
 
   await recordResult(ctx, { ...record, result: "complete" });
+  log.info(`backup holds: ${backupSummary(backup.manifest)}`);
   log.info(`upgrade complete: n8n ${target} (was ${from}); backup ${backup.name}`);
   log.info("status:");
   // The config as the run left it: setN8nVersion proved the file now parses to this.

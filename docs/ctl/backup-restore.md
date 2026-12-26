@@ -350,6 +350,9 @@ Backups made by n8nctl 0.3.0 to 0.5.1 restore the same way
 
 ## 5. Restore onto a rebuilt server
 
+`n8c ctl snapshot` and `n8c ctl install --from` do the steps of this section in two commands, with
+the config in the same file: [snapshot.md](snapshot.md). By hand:
+
 1. Install the new server with `n8c ctl install` and the same `config.yaml` ([install.md](install.md)).
    It gets a new encryption key and new passwords.
 2. Copy the backup folder into `backup.directory` on the new server and make it root's:

@@ -5,6 +5,7 @@ import type { Runner } from "../core/runner.ts";
 import {
   type BackupFile,
   backupFiles,
+  backupSummary,
   backupFolderName,
   listBackups,
   MANIFEST,
@@ -332,7 +333,7 @@ export async function backupActions(
  */
 export async function runBackup(
   ctx: InstallContext,
-  opts: { dryRun: boolean; version: string },
+  opts: { dryRun: boolean; version: string; made?: (name: string) => void },
 ): Promise<number> {
   const { runner, cfg, log } = ctx;
   const problems = await backupPreflight(ctx);
@@ -365,6 +366,7 @@ export async function runBackup(
     if (e.done.length > 0) log.error(`backup incomplete: ${folder}`);
     return 1;
   }
+  opts.made?.(name);
   for (const w of manifest.warnings) log.info(`WARN ${w}`);
   const needs = () => restoreNeeds(ctx, manifest, { dbOnly: false, qdrant: manifest.files["qdrant.snapshot"] !== undefined });
   for (const w of await restoreRoomWarnings(ctx, needs, name)) log.info(`WARN ${w}`);
@@ -396,6 +398,7 @@ export async function runBackup(
   }
   // Every file has its entry here: the last action set them all, or the run returned 1.
   const total = Object.values(manifest.files).reduce((n, f) => n + f!.size, 0);
+  log.info(`backup holds: ${backupSummary(manifest)}`);
   log.info(`backup complete: ${name}, ${Math.ceil(total / 1048576)} MB`);
   return code;
 }

@@ -18,7 +18,7 @@ import { withoutAdvice } from "../core/extra-env.ts";
 import type { Proc } from "../core/host-probe.ts";
 import type { Runner } from "../core/runner.ts";
 import { OPERATOR_SECRETS_PATH } from "../core/secrets.ts";
-import { type BackupFile, backupFolderName, type Manifest } from "../modules/backup.ts";
+import { type BackupFile, backupFolderName, backupSummary, type Manifest } from "../modules/backup.ts";
 import { N8N_HOME } from "../modules/n8n.ts";
 import { archiveForeignN8nFiles } from "../modules/n8n-backup.ts";
 import { type DumpFacts, dumpDatabase, dumpFacts, preRestoreName } from "../modules/postgres.ts";
@@ -520,6 +520,7 @@ export async function runExport(ctx: ExportContext, opts: ExportOptions): Promis
   }
   for (const w of manifest.warnings) log.info(`WARN ${w}`);
   const total = Object.values(manifest.files).reduce((n, f) => n + f!.size, 0);
+  log.info(`backup holds: ${backupSummary(manifest)}`);
   log.info(`export complete: ${folder}, ${Math.ceil(total / 1048576)} MB; n8n runs as before`);
   for (const l of nextLines(plan, folder, name)) log.info(l);
   return 0;

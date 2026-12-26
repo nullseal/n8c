@@ -99,6 +99,7 @@ test("a backup writes the four files and a complete manifest, in order", async (
     "run   n8n files: etc-n8n.tar.gz, var-lib-n8n.tar.gz",
     "run   qdrant: qdrant.snapshot",
     "run   manifest: sizes, sha256, complete",
+    "backup holds: made 2026-12-13T03:00:00.000Z with n8n 2.49.9: db.dump 1 MB (the database was 8 MB), etc-n8n.tar.gz 1 MB, var-lib-n8n.tar.gz 1 MB, qdrant.snapshot 1 MB",
     `backup complete: ${NAME}, 1 MB`,
   ]);
   assertEquals(r.dirs.get(F), { mode: 0o700, owner: "root:root" });
@@ -446,8 +447,9 @@ test("a backup that cannot prune an old one says so and exits 1", async () => {
   r.remove = (p) => p.endsWith(old) ? Promise.reject(new Error("device busy")) : remove(p);
   const res = await backup(r);
   assertEquals(res.code, 1);
-  assertEquals(res.lines.slice(-2), [
+  assertEquals(res.lines.slice(-3), [
     `ERROR could not prune ${old}: device busy`,
+    "backup holds: made 2026-12-13T03:00:00.000Z with n8n 2.49.9: db.dump 1 MB (the database was 8 MB), etc-n8n.tar.gz 1 MB, var-lib-n8n.tar.gz 1 MB, qdrant.snapshot 1 MB",
     `backup complete: ${NAME}, 1 MB`,
   ]);
   assert(r.files.has(`${DIR}/${old}/manifest.json`));
@@ -487,6 +489,7 @@ test("without the qdrant block a backup holds no snapshot and is complete withou
     "run   postgres: db.dump",
     "run   n8n files: etc-n8n.tar.gz, var-lib-n8n.tar.gz",
     "run   manifest: sizes, sha256, complete",
+    "backup holds: made 2026-12-13T03:00:00.000Z with n8n 2.49.9: db.dump 1 MB (the database was 8 MB), etc-n8n.tar.gz 1 MB, var-lib-n8n.tar.gz 1 MB",
     `backup complete: ${NAME}, 1 MB`,
   ]);
   const m = JSON.parse(r.files.get(`${F}/manifest.json`)!);

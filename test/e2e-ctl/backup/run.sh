@@ -405,6 +405,59 @@ echo "  ok   the restore fits in what restore asks for"
 docker rm -f "$third" >/dev/null
 x "$main" e2e-data sql "DELETE FROM workflow_entity WHERE id = 'e2e-bulk'" >/dev/null || fail "could not remove the executions"
 
+# --- 12b. snapshot, install --from ------------------------------------------------------------------
+phase "12b. snapshot on the first host; a bare fourth host installs from the file"
+st="$(stamps "$main")"
+before="$(x "$main" sh -c "ls -la $DIR; ls /var/backups")"
+ctl "$main" snapshot-dry snapshot --dry-run
+expect_code "snapshot dry run" 0
+has "snapshot dry run" "dry run: no snapshot written"
+[ "$(x "$main" sh -c "ls -la $DIR; ls /var/backups")" = "$before" ] || fail "the snapshot dry run wrote something"
+ctl "$main" snapshot snapshot
+expect_code "snapshot" 0
+grep -E '^(snapshot|backup (holds|complete)|  )' <<<"$out" | cut -c1-160
+snap="$(sed -n 's/^snapshot complete: \(.*\), [0-9]* MB$/\1/p' <<<"$out")"
+[ -n "$snap" ] || fail "the snapshot did not say its file"
+sname="$(sed -n 's/^backup complete: \(.*\), [0-9]* MB$/\1/p' <<<"$out")"
+[ "$(stamps "$main")" = "$st" ] || fail "the snapshot restarted a service"
+[ "$(x "$main" stat -c '%U:%G %a' "$snap")" = 'root:root 600' ] || fail "the snapshot file is not root:root 600"
+[ "$(x "$main" stat -c '%U:%G %a' "$(dirname "$snap")")" = 'root:root 700' ] || fail "the snapshot folder is not root:root 700"
+[ "$(x "$main" sh -c "ls -A $(dirname "$snap")")" = "$(basename "$snap")" ] || fail "something else is left beside the snapshot file"
+listing="$(x "$main" tar -tf "$snap")"
+for e in snapshot.json config.yaml secrets.yaml "$sname/manifest.json" "$sname/db.dump" "$sname/qdrant.snapshot"; do
+  grep -qxF "$e" <<<"$listing" || fail "the snapshot file lacks $e"
+done
+echo "  ok   $(basename "$snap"): root-only, with the backup $sname, the config and the secrets file"
+
+fourth="$tag-fourth"
+boot fourth
+x "$fourth" rm /etc/n8nctl/config.yaml /etc/n8nctl/secrets.yaml
+docker cp -q "$main:$snap" "$work/snapshot.tar"
+docker cp -q "$work/snapshot.tar" "$fourth:/root/snapshot.tar"
+x "$fourth" chmod 600 /root/snapshot.tar
+ctl "$fourth" from-dry install --from /root/snapshot.tar --dry-run
+expect_code "install --from dry run" 0
+has "install --from dry run" "dry run: nothing changed"
+x "$fourth" sh -c '[ -z "$(ls -A /etc/n8nctl)" ] && [ ! -e /etc/n8n ]' || fail "the install --from dry run changed the host"
+ctl "$fourth" from-noyes install --from /root/snapshot.tar
+expect_code "install --from without --yes" 2
+watch_ps "$fourth"
+ctl "$fourth" from install --from /root/snapshot.tar --yes
+stop_ps "$fourth"
+grep -E '^(install --from|snapshot|config:|wrote|unpacked|restore|backup holds|ERROR|FAIL|all checks|      )' <<<"$out" | cut -c1-160
+expect_code "install --from" 0
+has "install --from" "install --from complete: this host runs n8n with the data of the snapshot /root/snapshot.tar"
+has "install --from" "all checks passed"
+[ "$(x "$fourth" e2e-data rows)" = 3 ] || fail "the fourth host lacks the rows of the first"
+[ "$(x "$fourth" e2e-data keysum)" = "$keysum" ] || fail "the fourth host has another encryption key"
+[ "$(x "$fourth" sha256sum </dev/null /etc/n8nctl/config.yaml | cut -d' ' -f1)" = "$(x "$main" sha256sum /etc/n8nctl/config.yaml | cut -d' ' -f1)" ] ||
+  fail "the fourth host's config is not the first host's"
+[ "$(x "$fourth" stat -c '%U:%G %a' /etc/n8nctl/secrets.yaml)" = 'root:root 600' ] || fail "the secrets file is not root:root 600"
+ctl "$fourth" from-status status
+expect_code "status on the fourth host" 0
+echo "  ok   the fourth host runs n8n with the first host's config, key and data"
+docker rm -f "$fourth" >/dev/null
+
 # --- 13. no schedule, no keep -------------------------------------------------------------------------
 phase "13. without schedule and keep: no timer, no pruning; put back, the timer is there again"
 timer_files() { x "$main" sh -c 'ls /etc/systemd/system | grep n8nctl-backup || true' | paste -sd' ' -; }

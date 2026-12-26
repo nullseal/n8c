@@ -21,6 +21,7 @@ import {
   listBackups,
   type Manifest,
   readManifest,
+  backupSummary,
 } from "../modules/backup.ts";
 import { installedN8nVersion, waitForN8n } from "../modules/n8n.ts";
 import { restoreN8nFilesActions } from "../modules/n8n-backup.ts";
@@ -446,11 +447,13 @@ export async function runRestore(
 
   if (opts.dryRun) {
     log.info(`restore from ${folder}${opts.dbOnly ? " (database only)" : ""} (dry run)`);
+    log.info(`backup holds: ${backupSummary(plan.manifest!)}`);
     await runActions(actions, { dryRun: true, log });
     log.info("dry run: nothing changed");
     return 0;
   }
   log.info(`restore from ${folder}${opts.dbOnly ? " (database only)" : ""}`);
+  log.info(`backup holds: ${backupSummary(plan.manifest!)}`);
   try {
     await runActions(actions, { dryRun: false, log, watch: opts.watch });
   } catch (e) {

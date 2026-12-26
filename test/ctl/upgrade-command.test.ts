@@ -89,6 +89,7 @@ test("an upgrade stops n8n, backs up, records, installs, writes the config, star
     `run   ${NPM}`,
     `run   ${CONFIG}`,
     "run   n8n: start and wait until ready",
+    "backup holds: made 2026-12-13T03:00:00.000Z with n8n 2.49.9: db.dump 1 MB (the database was 8 MB), etc-n8n.tar.gz 1 MB, var-lib-n8n.tar.gz 1 MB, qdrant.snapshot 1 MB",
     `upgrade complete: n8n ${TO} (was ${FROM}); backup ${NAME}`,
   ]);
   assertEquals(r.installed(), TO);
@@ -658,9 +659,10 @@ test("an upgrade whose result cannot be recorded still completes and says so", a
     stopRequested: () => null,
   };
   const res = await upgrade(r, { watch });
-  assertEquals(upToStatus(res.lines).slice(-3), [
+  assertEquals(upToStatus(res.lines).slice(-4), [
     "run   n8n: start and wait until ready",
     "ERROR could not record the upgrade's result in the state file: No space left on device",
+    "backup holds: made 2026-12-13T03:00:00.000Z with n8n 2.49.9: db.dump 1 MB (the database was 8 MB), etc-n8n.tar.gz 1 MB, var-lib-n8n.tar.gz 1 MB, qdrant.snapshot 1 MB",
     `upgrade complete: n8n ${TO} (was ${FROM}); backup ${NAME}`,
   ]);
   assertEquals(r.installed(), TO);

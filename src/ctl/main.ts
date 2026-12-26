@@ -4,6 +4,13 @@ import { runBackup } from "./commands/backup.ts";
 import { runDiscover } from "./commands/discover.ts";
 import { DEFAULT_OUTPUT, runExport } from "./commands/export.ts";
 import { runInstall } from "./commands/install.ts";
+import {
+  DEFAULT_SNAPSHOT_OUTPUT,
+  readSnapshot,
+  runInstallFrom,
+  runSnapshot,
+  type SnapshotSource,
+} from "./commands/snapshot.ts";
 import { runRestore } from "./commands/restore.ts";
 import { runRollback } from "./commands/rollback.ts";
 import { runStatus } from "./commands/status.ts";
@@ -33,8 +40,15 @@ const USAGE = `n8c ctl ${VERSION} - install and operate a self-hosted n8n server
 
 Usage:
   n8c ctl install [--dry-run] [-y] [--config PATH]  set up this host; safe to re-run
+  n8c ctl install --from FILE [--dry-run] [-y] [--config PATH]
+                                                    set up this host from a snapshot file of
+                                                    another host: its config, then its data
   n8c ctl status [--json] [--config PATH]           check the host; changes nothing
   n8c ctl backup [--dry-run] [--config PATH]        write a backup into backup.directory
+  n8c ctl snapshot [--dry-run] [--output FOLDER] [--config PATH]
+                                                    make a backup and write it, the config and
+                                                    the secrets file into one file, for
+                                                    install --from on another host
   n8c ctl restore BACKUP [--db-only] [--dry-run] [-y] [--config PATH]
                                                     put the host back to a backup (BACKUP is
                                                     a folder name in backup.directory)
@@ -58,7 +72,9 @@ Options:
   --config PATH   host config (default ${DEFAULT_CONFIG_PATH})
   --output PATH   discover: write the config to PATH, which must not exist (default: print it);
                   export: the folder in which it makes the backup's own folder (default
-                  ${DEFAULT_OUTPUT})
+                  ${DEFAULT_OUTPUT}); snapshot: the folder for its file (default
+                  ${DEFAULT_SNAPSHOT_OUTPUT})
+  --from FILE     install: a file that snapshot wrote on another host
   --dry-run       show what the command would change, change nothing
   -y, --yes       do not ask before changing the host (install, restore, upgrade,
                   rollback, adopt)
@@ -76,6 +92,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   status: ["json"],
   install: ["dry-run", "yes"],
   backup: ["dry-run"],
+  snapshot: ["dry-run"],
   restore: ["dry-run", "yes", "db-only"],
   upgrade: ["dry-run", "yes", "allow-major"],
   rollback: ["dry-run", "yes"],
@@ -84,7 +101,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   adopt: ["dry-run", "yes", "undo"],
 };
 const BOOLEAN_FLAGS = ["json", "dry-run", "yes", "db-only", "allow-major", "undo"] as const;
-const STRING_OPTIONS = ["config", "output"] as const;
+const STRING_OPTIONS = ["config", "output", "from"] as const;
 const SHORT: Record<string, string> = { h: "help", y: "yes" };
 
 /** The options that take a value; the others are booleans. */
@@ -125,11 +142,12 @@ interface Args {
   undo: boolean;
   config?: string;
   output?: string;
+  from?: string;
 }
 
 /**
  * Reads the command line the way n8nctl did: its argument loop follows `parseArgs` of
- * @std/cli 1.0.32 with ctl's booleans, `config` and `output` as strings, and `-h`, `-y` as
+ * @std/cli 1.0.32 with ctl's booleans, `config`, `output` and `from` as strings, and `-h`, `-y` as
  * aliases, so every message stays the same. In short: `--opt=value` and `--opt value`; a string
  * option with no value, or one followed by an option, is ""; a long boolean takes `=value`
  * (anything but "false" is true) or a following `true` or `false`; `-hy` is `-h -y`; a short
@@ -234,6 +252,7 @@ export function parseCommandLine(argv: string[]): { args: Args; unknown: string 
       undo: booleans.undo ?? false,
       config: strings.config,
       output: strings.output,
+      from: strings.from,
     },
     unknown,
   };
@@ -355,7 +374,7 @@ async function run(
     out(`unknown option: ${unknown}`);
     return 2;
   }
-  for (const option of ["config", "output"] as const) {
+  for (const option of STRING_OPTIONS) {
     if (args[option] === "") {
       out(`--${option} needs a path`);
       return 2;
@@ -383,8 +402,13 @@ async function run(
     }
   }
   // discover and export run on a host with no config yet, and write where they are told.
-  const wrong = command === "discover" || command === "export" ? "config" : "output";
-  if (args[wrong] !== undefined) {
+  const noConfig = command === "discover" || command === "export";
+  const wrong = [
+    ...(noConfig ? ["config" as const] : []),
+    ...(noConfig || command === "snapshot" ? [] : ["output" as const]),
+    ...(command === "install" ? [] : ["from" as const]),
+  ].find((option) => args[option] !== undefined);
+  if (wrong !== undefined) {
     out(`${command} does not take --${wrong}`);
     return 2;
   }
@@ -413,7 +437,8 @@ async function run(
 
   // The children of a long run get sessions of their own, so a hangup or Ctrl-C reaches only
   // n8c (see GUARDED).
-  const runner = deps.runner ?? new RealRunner({ detached: GUARDED.includes(String(command)) });
+  const runner = deps.runner ??
+    new RealRunner({ detached: GUARDED.includes(String(command)) || args.from !== undefined });
   if (command === "discover") {
     // Read-only, and run on a host with no config yet: no config, lock or run log.
     return await runDiscover(runner, { output: args.output, version: VERSION, now: now() }, out);
@@ -427,8 +452,13 @@ async function run(
   }
   const configFile = args.config ?? DEFAULT_CONFIG_PATH;
   let cfg: Config;
+  // install --from: the config may come from the snapshot file.
+  let source: SnapshotSource | null = null;
   try {
-    cfg = await loadConfig(runner, configFile);
+    if (args.from !== undefined) {
+      source = await readSnapshot(runner, absolute(args.from), absolute(configFile));
+      cfg = source.cfg;
+    } else cfg = await loadConfig(runner, configFile);
   } catch (e) {
     if (e instanceof ConfigError) {
       for (const problem of e.problems) out(`config: ${problem}`);
@@ -442,6 +472,17 @@ async function run(
   const configPath = absolute(configFile);
   const full: Deps = { ...defaults, ...deps, runner, out, now };
   const opts = { dryRun: args["dry-run"], yes: args.yes, configPath };
+  if (command === "install" && source !== null) {
+    const from = source;
+    // It ends in a restore, so it runs as one: the same guard against a dropped connection.
+    return await mutating(
+      "install",
+      cfg,
+      { ...opts, ask: true, guarded: true },
+      full,
+      (ctx, dryRun, watch) => runInstallFrom(ctx, from, { dryRun, steps: full.installSteps, watch }),
+    );
+  }
   if (command === "install") {
     return await mutating(
       "install",
@@ -449,6 +490,16 @@ async function run(
       { ...opts, ask: true },
       full,
       (ctx, dryRun) => runInstall(ctx, { dryRun, steps: full.installSteps?.(ctx) }),
+    );
+  }
+  if (command === "snapshot") {
+    const output = absolute(args.output ?? DEFAULT_SNAPSHOT_OUTPUT);
+    return await mutating(
+      "snapshot",
+      cfg,
+      { ...opts, ask: false },
+      full,
+      (ctx, dryRun) => runSnapshot(ctx, { dryRun, output, version: VERSION }),
     );
   }
   if (command === "backup") {
@@ -528,7 +579,7 @@ function absolute(path: string): string {
 async function mutating(
   command: string,
   cfg: Config,
-  opts: { dryRun: boolean; yes: boolean; ask: boolean; configPath: string },
+  opts: { dryRun: boolean; yes: boolean; ask: boolean; configPath: string; guarded?: boolean },
   deps: Deps,
   runCommand: (ctx: InstallContext, dryRun: boolean, watch?: ActionWatch) => Promise<number>,
 ): Promise<number> {
@@ -560,7 +611,7 @@ async function mutating(
 
   // Lines of the guard go to the run log once it is open, else to the console.
   let runLog: RunLog | null = null;
-  const guard = GUARDED.includes(command)
+  const guard = opts.guarded || GUARDED.includes(command)
     ? deps.guard((line) => runLog ? runLog.error(line) : out(`ERROR ${line}`))
     : undefined;
   try {

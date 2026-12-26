@@ -416,3 +416,109 @@ test("without root, an unfinished restore cannot be seen and the command's own r
   h.runner.exists = () => Promise.reject(new Error("disk gone"));
   assertEquals(await main(["install", "--dry-run"], h.deps), 2);
 });
+
+// --- snapshot, install --from -------------------------------------------------------------------
+
+const SNAPSHOT = "/root/n8c-snapshot.tar";
+const SNAPSHOT_BACKUP = "20261213T030000Z_2.49.9";
+
+/** The harness host with a snapshot file that tar lists and prints. */
+function withSnapshot(h: Harness, config = EXAMPLE_YAML): Harness {
+  const manifest = {
+    formatVersion: 1,
+    status: "complete",
+    createdAt: "2026-12-13T03:00:00.000Z",
+    n8nctlVersion: "0.12.0",
+    n8nVersion: "2.49.9",
+    nodeVersion: "24.1.0",
+    postgresVersion: "16.4",
+    qdrantVersion: "none",
+    database: "n8n",
+    databaseBytes: 8_000_000,
+    n8nRunning: true,
+    files: Object.fromEntries(
+      ["db.dump", "etc-n8n.tar.gz", "var-lib-n8n.tar.gz"].map((f) => [f, { size: 7, sha256: "a".repeat(64) }]),
+    ),
+    qdrantCollections: [],
+    warnings: [],
+  };
+  const info = { formatVersion: 1, createdAt: "2026-12-13T03:00:00.000Z", n8cVersion: "0.12.0", backup: SNAPSHOT_BACKUP };
+  h.runner.files.set(SNAPSHOT, "tar");
+  h.runner
+    .on(`tar -tf ${SNAPSHOT}`, { stdout: `snapshot.json\nconfig.yaml\n${SNAPSHOT_BACKUP}/manifest.json\n` })
+    .on(`tar -xOf ${SNAPSHOT} snapshot.json`, { stdout: JSON.stringify(info) })
+    .on(`tar -xOf ${SNAPSHOT} config.yaml`, { stdout: config })
+    .on(`tar -xOf ${SNAPSHOT} ${SNAPSHOT_BACKUP}/manifest.json`, { stdout: JSON.stringify(manifest) })
+    .on(/^df -Pk /, {
+      stdout: "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 25000000 1 20000000 9% /\n",
+    });
+  return h;
+}
+
+test("--from belongs to install and --output to discover, export and snapshot", async () => {
+  const h = harness();
+  const refused: [string[], string][] = [
+    [["status", "--from", SNAPSHOT], "status does not take --from"],
+    [["snapshot", "--from", SNAPSHOT], "snapshot does not take --from"],
+    [["install", "--output", "/x"], "install does not take --output"],
+    [["install", "--from"], "--from needs a path"],
+    [["snapshot", "--yes"], "snapshot does not take --yes"],
+  ];
+  for (const [argv, line] of refused) {
+    h.lines.length = 0;
+    assertEquals(await main(argv, h.deps), 2);
+    assertEquals(h.lines, [line]);
+  }
+  assertEquals(h.events, []);
+});
+
+test("snapshot runs like backup: the lock and a log, no question; its dry run takes neither", async () => {
+  const h = harness();
+  // The bare host of the harness is no host of n8c: backup's own preflight refuses.
+  assertEquals(await main(["snapshot", "--output", "/srv/out"], h.deps), 1);
+  assertEquals(h.events, ["lock", "log snapshot", "unlock"]);
+  assertEquals(h.logs[0].lines.at(-1), "ERROR snapshot stopped before writing anything");
+  h.events.length = 0;
+  assertEquals(await main(["snapshot", "--dry-run"], h.deps), 1);
+  assertEquals(h.events, []);
+});
+
+test("install --from with a file that is no snapshot, or whose config is not valid, exits 2 and changes nothing", async () => {
+  const h = harness();
+  assertEquals(await main(["install", "--from", "/root/none.tar", "--yes"], h.deps), 2);
+  assertEquals(h.lines, ["error: /root/none.tar (--from) is not a file"]);
+
+  const bad = withSnapshot(harness(), "n8n: 3\n");
+  bad.runner.files.delete(CONFIG);
+  assertEquals(await main(["install", "--from", SNAPSHOT, "--yes"], bad.deps), 2);
+  assert(bad.lines.length > 0 && bad.lines.every((l) => l.startsWith(`config: config.yaml in ${SNAPSHOT}: `)), bad.lines.join("\n"));
+  assertEquals(bad.events, []);
+});
+
+test("install --from --dry-run plans the install and the restore without a lock, from the snapshot's config", async () => {
+  const h = withSnapshot(harness({ fakeSteps: true }));
+  h.runner.files.delete(CONFIG);
+  assertEquals(await main(["install", "--from", SNAPSHOT, "--dry-run"], h.deps), 0, h.lines.join("\n"));
+  assertEquals(h.events, []);
+  assertEquals(h.lines.slice(-5), [
+    "install --from step 3 of 4: unpack the backup (dry run)",
+    `would unpack the backup ${SNAPSHOT_BACKUP} (1 MB) into /var/backups/n8n`,
+    "install --from step 4 of 4: restore the data (dry run)",
+    `would restore ${SNAPSHOT_BACKUP}: the database (8 MB), n8n's files`,
+    "dry run: nothing changed",
+  ]);
+  assert(h.lines.includes(`config: the one in the snapshot; it is written to ${CONFIG}`));
+  assert(!h.runner.files.has(CONFIG));
+});
+
+test("install --from asks once like install and runs guarded like restore", async () => {
+  const h = withSnapshot(harness({ fakeSteps: true, tty: true, answer: "y" }));
+  // The fake step installs nothing, so the status report fails and nothing is restored.
+  assertEquals(await main(["install", "--from", SNAPSHOT], h.deps), 1);
+  assertEquals(h.events, ["guard", "lock", "ask", "log install", "applied", "unlock", "dispose"]);
+  assertEquals(
+    h.logs[0].lines.at(-1),
+    "ERROR the install did not finish, so nothing was restored; fix what it names, then run the same command " +
+      `again: sudo n8c ctl install --from ${SNAPSHOT}`,
+  );
+});
