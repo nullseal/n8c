@@ -273,8 +273,12 @@ x "$c" e2e-data check || fail "the restored data is not all there"
 [ "$(x "$c" e2e-data keysum)" = "$keysum" ] || fail "the encryption key changed"
 ctl install-after-restore install --yes
 expect_code "install after restore" 0
-has "install after restore" "install: 0 steps applied"
-echo "  ok   n8nctl's backup restored by n8c; install afterwards applies nothing"
+# The backup brought back n8n's env file with the old name in its comments.
+has "install after restore" "install: 1 steps applied"
+has "install after restore" "apply n8n env file: write /etc/n8n/n8n.env: only n8c's name in its comments changes"
+ctl install-after-that install --yes
+has "install after that" "install: 0 steps applied"
+echo "  ok   n8nctl's backup restored by n8c; install afterwards writes one comment, then nothing"
 
 # --- 6. secrets ---------------------------------------------------------------------------------
 phase "6. no secret in any log, journal, output or ps line"
